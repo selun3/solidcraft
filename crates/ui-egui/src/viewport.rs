@@ -14900,7 +14900,9 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
     refresh_layout(app, ui.ctx());
     if crate::navigation_bar_view::canvas_caps(app).orbit {
         axis_view(app, ui, rect, true);
-        if !crate::render_workspace::active(app) {
+        if app.preferences.camera_poster_enabled {
+            crate::camera_poster_host::show(app, ui, rect);
+        } else if !crate::render_workspace::active(app) {
             crate::view_angles::show(app, ui, rect);
         }
     }
@@ -15046,6 +15048,9 @@ fn gizmo_menu(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
 
 /// The view gizmo (whichever type is shown) is under `p`: a right-click there opens its menu.
 pub(crate) fn view_gizmo_at(app: &SolveApp, p: Pos2) -> bool {
+    if app.preferences.camera_poster_enabled {
+        return false;
+    }
     app.viewport.rect.is_some_and(|rect| {
         let outer = axis_rect(app, rect);
         outer.is_positive() && outer.contains(p) && !crate::shell::covered(app, p)
@@ -15053,6 +15058,12 @@ pub(crate) fn view_gizmo_at(app: &SolveApp, p: Pos2) -> bool {
 }
 
 pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_view: bool) {
+    if app.preferences.camera_poster_enabled {
+        app.viewport.axis_drag = None;
+        app.viewport.axis_warp = None;
+        crate::camera_poster_host::paint(app, ui, axis_rect(app, rect));
+        return;
+    }
     if !compass_enabled(app) {
         return;
     }

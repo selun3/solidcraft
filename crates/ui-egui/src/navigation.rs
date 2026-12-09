@@ -1006,11 +1006,13 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // The right button belongs to the marking menu while it is open.
     let secondary_down = secondary_raw && app.viewport.context_menu.is_none();
     // The axis view handles its own clicks; the model underneath must not see them.
-    let axes = if caps.orbit { axis_rect(app, input_rect) } else { Rect::NOTHING };
+    let axes = if caps.orbit && !app.preferences.camera_poster_enabled { axis_rect(app, input_rect) } else { Rect::NOTHING };
+    let flat_camera = if caps.orbit { crate::camera_poster_host::controls_rect(app, input_rect) } else { Rect::NOTHING };
     // So is the View angles readout under it (#6032).
-    let readout = crate::view_angles::readout_rect(ui.ctx(), input_rect).filter(|_| caps.orbit && app.preferences.show_view_angles);
+    let readout = crate::view_angles::readout_rect(ui.ctx(), input_rect)
+        .filter(|_| caps.orbit && app.preferences.show_view_angles && !app.preferences.camera_poster_enabled);
     let nav_bar = app.viewport.layout.as_ref().filter(|layout| layout.viewport == input_rect).map_or(Rect::NOTHING, |layout| layout.navigation);
-    let on_control = |p| axes.contains(p) || nav_bar.contains(p) || readout.is_some_and(|r| r.contains(p));
+    let on_control = |p| axes.contains(p) || flat_camera.contains(p) || nav_bar.contains(p) || readout.is_some_and(|r| r.contains(p));
     // Floating windows and menus own input over the model, including wheel navigation. egui's
     // hit test also counts the model as under the pointer a few points past its own edge and
     // inside a window's or a list's edge (#678), so the pointer must be in the viewport too,

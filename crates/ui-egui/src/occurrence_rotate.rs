@@ -98,7 +98,8 @@ pub fn track(app: &mut SolveApp, ui: &egui::Ui, rect: Rect) {
             && !others
             && free(app)
             && rect.contains(a)
-            && !crate::viewport::axis_rect(app, rect).contains(a)
+            && (app.preferences.camera_poster_enabled || !crate::viewport::axis_rect(app, rect).contains(a))
+            && !crate::camera_poster_host::controls_rect(app, rect).contains(a)
             && !crate::shell::covered(app, a)
         {
             begin(app, rect, a);

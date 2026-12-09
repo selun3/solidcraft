@@ -419,6 +419,7 @@ fn paint_signed_axes(p: &egui::Painter, rect: egui::Rect) {
 
 fn view(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     ui_kit::settings_section(ui, "navigation_view", tr!(app, "ui.tab_view"), |ui| {
+        crate::camera_poster_host::preferences(app, ui);
         let options = [
             ui_kit::PictureChoice { key: "Signed axes", label: tr!(app, "prefs.navigation.axes_signed"), figure: paint_signed_axes },
             ui_kit::PictureChoice { key: "Custom", label: solidcraft_ui_text::tr_label("Custom"), figure: ui_kit::paint_navigation_custom },
