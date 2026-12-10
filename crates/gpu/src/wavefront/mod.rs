@@ -15,6 +15,7 @@ mod core;
 mod film;
 pub use automatic::automatic_host;
 mod hdr_environment;
+mod surface_emission;
 pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
@@ -858,7 +859,7 @@ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
         ));
     }
     if request.integrator != Integrator::Raster
-        || request.raytrace.is_some()
+        || request.raytrace.as_ref().is_some_and(|rt| !rt.surface_emissions_only())
         || request.studio_weights.is_some()
         || o.texture_filtering
         || o.caustics.is_some()
@@ -1767,7 +1768,14 @@ impl ImageExecutor for Executor {
             scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 192, output_bytes_per_pixel: 20, encoding_bytes_per_pixel: 24 },
         })
     }
+    fn supports_surface_emission(&self) -> bool {
+        matches!(self.workload, Workload::Standard | Workload::TiledFinal) && self.caustic.is_none() && self.brush.is_empty()
+    }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions) -> Result<Admission> {
+        if request.raytrace.is_some() && !self.supports_surface_emission() {
+            return Err(invalid("surface emission requires an ordinary Penumbra film"));
+        }
+        let _ = surface_emission::resolve(scene, request)?;
         if !self.gpu.available() {
             return Err(device_error("experimental Render v2 device is unavailable"));
         }
@@ -2099,7 +2107,7 @@ impl ImageExecutor for Executor {
         }
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(scene, request, o, self.workload)?;
-        let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+        let _ = core::pack_studio(Some(&studio), &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(
             scene,
             request.camera.target,
@@ -2131,7 +2139,7 @@ impl ImageExecutor for Executor {
         }
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
-        let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+        let lights = core::pack_studio(Some(&studio), &surface_emission::resolve(&scene, &request)?).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(
             &scene,
             request.camera.target,

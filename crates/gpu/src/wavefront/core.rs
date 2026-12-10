@@ -282,6 +282,13 @@ impl LayoutCache {
 }
 
 pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
+    pack_studio(studio, &[])
+}
+
+pub(super) fn pack_studio(studio: Option<&Studio>, emissions: &[super::surface_emission::Packed]) -> Result<Vec<u8>> {
+    if emissions.len() > super::surface_emission::CAP {
+        return Err("studio surface emission binding overflow".into());
+    }
     let mut data = Vec::new();
     if let Some(studio) = studio {
         let bounded = |v: V3| v.into_iter().all(|v| v.is_finite() && v.abs() <= 10_000.0);
@@ -337,6 +344,13 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
     }
     data.resize(64 * LIGHT_CAP, 0);
     data.extend_from_slice(include_bytes!("ggx-energy.bin"));
+    let end = data.len() + 16 * super::surface_emission::CAP;
+    for emission in emissions {
+        vec4(&mut data, emission.rgb, emission.signed_occurrence);
+    }
+    data.resize(end, 0);
+    data.extend_from_slice(&(emissions.len() as u32).to_le_bytes());
+    data.extend_from_slice(&[0; 12]);
     Ok(data)
 }
 

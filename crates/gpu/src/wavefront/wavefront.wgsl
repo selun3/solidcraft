@@ -41,7 +41,12 @@ struct Light {
     u: vec4<f32>,
     v: vec4<f32>,
 };
-struct Studio { lights: array<Light,16>, energy: array<vec4<f32>,545> };
+struct Studio {
+    lights: array<Light,16>,
+    energy: array<vec4<f32>,545>,
+    authored_emission: array<vec4<f32>,32>,
+    emission_meta: vec4<u32>,
+};
 struct Queue { size: atomic<u32>, ids: array<u32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> triangles: array<Triangle>;
@@ -1289,6 +1294,19 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let unflipped=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
     let back=dot(unflipped,ray.d.xyz)>0.0;
     let ng=select(unflipped,-unflipped,back);
+    // An authored emitter adds outgoing radiance without changing the existing
+    // material. Unlike a sampled studio lamp, it is visible to an ordinary
+    // path; do not terminate the scattering branch or rewrite its albedo.
+    let front=dot(unflipped,ray.d.xyz)<0.0;
+    for(var k=0u;k<studio.emission_meta.x;k++) {
+        let emission=studio.authored_emission[k];
+        if abs(emission.w)==occurrence {
+            if front || emission.w<0.0 {
+                ray.value=vec4(ray.value.xyz+ray.weight.xyz*emission.xyz,ray.value.w);
+            }
+            break;
+        }
+    }
     if t.color.w <= -2.0 {
         if camera.optical[0].planes[0].w<2.0 {ray.state.w|=16u;rays[i]=ray;return;}
         let abs_n=abs(ng);

@@ -63,6 +63,9 @@ impl ImageExecutor for Automatic {
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         Ok(automatic_descriptor(self.tiled.descriptor()?, self.whole.descriptor()?))
     }
+    fn supports_surface_emission(&self) -> bool {
+        true
+    }
     fn supports_aging(&self) -> bool {
         true
     }

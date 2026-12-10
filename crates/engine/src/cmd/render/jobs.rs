@@ -551,7 +551,10 @@ pub(crate) fn form_refusal(params: &Value, progressive: bool) -> Option<&'static
     let raytrace = params.get("raytrace").and_then(Value::as_object);
     let environment = params.get("environment");
     if progressive {
-        let cpu_raytrace = raytrace.is_some_and(|o| o.keys().any(|key| !matches!(key.as_str(), "dielectrics" | "clear_coats" | "textures")));
+        let penumbra = params.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2");
+        let cpu_raytrace = raytrace.is_some_and(|o| {
+            o.keys().any(|key| !matches!(key.as_str(), "dielectrics" | "clear_coats" | "textures") && !(penumbra && key == "emissions"))
+        });
         let refused = params.get("integrator").is_some_and(|v| v.as_str() != Some("raster"))
             || cpu_raytrace
             || params.get("led_strip").is_some()
@@ -1454,7 +1457,7 @@ fn prepare_progressive(
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         integrator: Default::default(),
-        raytrace: None,
+        raytrace: input.raytrace.emissions.map(|emissions| RaytraceOptions { emissions: Some(emissions), ..Default::default() }),
         environment,
         camera: settings.camera,
         width: settings.width,

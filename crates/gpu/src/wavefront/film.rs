@@ -139,7 +139,7 @@ fn prepare_run(
     if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
         retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
     }
-    let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+    let lights = core::pack_studio(Some(&studio), &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
     let textures = request
         .textures
         .as_deref()
@@ -198,6 +198,9 @@ impl TiledExecutor {
     }
 }
 impl ImageExecutor for TiledExecutor {
+    fn supports_surface_emission(&self) -> bool {
+        true
+    }
     fn supports_aging(&self) -> bool {
         true
     }
@@ -260,7 +263,7 @@ impl ImageExecutor for TiledExecutor {
         if self.base.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
         }
-        let _ = core::pack_lights(Some(&studio)).map_err(device_error)?;
+        let _ = core::pack_studio(Some(&studio), &surface_emission::resolve(scene, request)?).map_err(device_error)?;
         let [fw, fh] = plan.sampled_size();
         let _ = camera_window(&tile, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
         if let Some(hdr) = request.environment.as_deref() {

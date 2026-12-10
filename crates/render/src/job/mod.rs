@@ -399,6 +399,10 @@ pub trait ImageExecutor: Send + Sync {
     fn supports_glass_models(&self) -> bool {
         false
     }
+    /// Supports the shared typed, emission-only surface binding for a raster job.
+    fn supports_surface_emission(&self) -> bool {
+        false
+    }
     fn supports_caustics(&self) -> bool {
         false
     }
@@ -790,7 +794,7 @@ impl SurfaceEmission {
     }
 }
 
-fn bounded_emissions<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<Vec<SurfaceEmission>>, D::Error> {
+pub fn bounded_emissions<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<Vec<SurfaceEmission>>, D::Error> {
     struct Emitters;
     impl<'de> serde::de::Visitor<'de> for Emitters {
         type Value = Vec<SurfaceEmission>;
@@ -1151,6 +1155,14 @@ fn bounded_area_lights<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std
 }
 
 impl RaytraceOptions {
+    /// A subset of the native options which a registered renderer may also consume.
+    /// No tracing, lighting or post-processing option is silently accepted.
+    pub fn surface_emissions_only(&self) -> bool {
+        self.emissions.as_ref().is_some_and(|values| {
+            values.len() <= 32 && values.capacity() <= 32 && *self == Self { emissions: self.emissions.clone(), ..Self::default() }
+        })
+    }
+
     /// Dynamic dielectric capacities in one task or immutable request copy.
     pub(crate) fn retained_dielectric_bytes(&self) -> Result<u64> {
         let limit = || JobError::new(ErrorCode::LimitExceeded, "dielectric request capacity overflow");
