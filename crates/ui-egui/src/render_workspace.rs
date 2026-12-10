@@ -153,6 +153,8 @@ pub struct State {
     penumbra_host: PathHost,
     #[cfg(not(target_arch = "wasm32"))]
     penumbra_manual: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra_crashed_setup: Option<String>,
     /// How long the last path tracer setup took, in seconds, per viewport adapter
     /// ([`adapter_key`]); kept in the preferences to estimate the next one.
     pub setup_seconds: std::collections::BTreeMap<String, f64>,
@@ -448,6 +450,11 @@ pub struct ViewState {
     framings: std::collections::BTreeMap<u64, ViewFraming>,
     /// The CPU sampling choice was initialised or explicitly selected in this draft.
     cpu_sampling_initialized: bool,
+    /// An explicit method choice also counts when it equals the opening method.
+    explicit_image_method: bool,
+    /// The supported numerical baseline of a genuinely new shot in this document session.
+    #[cfg(not(target_arch = "wasm32"))]
+    automatic_shot: Option<(String, Box<RenderSetup>)>,
     clean_setup: Option<RenderSetup>,
     /// Whether the clean baseline existed in the design, distinguishing Undo removal from
     /// an unsaved initial choice that must survive preference or host changes.
@@ -582,6 +589,9 @@ impl Default for ViewState {
             framing_view: None,
             framings: Default::default(),
             cpu_sampling_initialized: false,
+            explicit_image_method: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            automatic_shot: None,
             clean_setup: None,
             clean_persisted: false,
             clean_name: "Studio".into(),
@@ -627,6 +637,8 @@ impl Default for State {
             penumbra_host: PathHost::default(),
             #[cfg(not(target_arch = "wasm32"))]
             penumbra_manual: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            penumbra_crashed_setup: None,
             pending_setup: None,
             setup_seconds: Default::default(),
             setup_key: None,
@@ -689,6 +701,7 @@ impl State {
         if let Some(key) = &self.crashed_setup {
             log::warn!("the last GPU path tracer setup on {key} did not finish: the app stopped during it");
         }
+        self.penumbra_crashed_setup = path.as_deref().and_then(penumbra::setup_marker_path).as_deref().and_then(marker_adapter);
         self.setup_marker = path;
     }
 
@@ -804,6 +817,8 @@ pub(crate) fn retry_crashed_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// The app is closing normally: a setup still running did not stop it, and a GPU path render
 /// still running, or just cancelled, ends before the GPU is torn down.
 pub fn close(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra::close_setup(&app.render_workspace);
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
         app.render_workspace.clear_setup_marker();
     }
@@ -1143,6 +1158,8 @@ pub fn reset_document(app: &mut SolveApp) {
     let path_host = std::mem::take(&mut app.render_workspace.path_host);
     #[cfg(not(target_arch = "wasm32"))]
     let penumbra_host = std::mem::take(&mut app.render_workspace.penumbra_host);
+    #[cfg(not(target_arch = "wasm32"))]
+    let penumbra_crashed_setup = app.render_workspace.penumbra_crashed_setup.take();
     let setup_seconds = std::mem::take(&mut app.render_workspace.setup_seconds);
     let setup_key = app.render_workspace.setup_key.take();
     let pending_setup = app.render_workspace.pending_setup.take();
@@ -1158,6 +1175,7 @@ pub fn reset_document(app: &mut SolveApp) {
     {
         // The running-setup marker is the application's, like the setup itself.
         app.render_workspace.penumbra_host = penumbra_host;
+        app.render_workspace.penumbra_crashed_setup = penumbra_crashed_setup;
         app.render_workspace.setup_marker = setup_marker;
         app.render_workspace.crashed_setup = crashed_setup;
     }
@@ -1558,6 +1576,15 @@ fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     image_request(app)
 }
 
+/// Only an ordinary single-shot Check / Render can use the new-shot default.
+fn single_image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(request) = penumbra::automatic_request(app) {
+        return request;
+    }
+    image_params(app)
+}
+
 /// Pure request construction is shared with offline setup editing; host checks stay above.
 fn image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
     light::filter_request(app, raw_image_request(app)?)
@@ -1721,6 +1748,7 @@ fn select_image_method(app: &mut SolveApp, method: ImageMethod) {
         }
         return;
     }
+    app.render_workspace.view.explicit_image_method = true;
     app.render_workspace.view.method = method;
     if method == ImageMethod::CpuRaytrace && !app.render_workspace.view.cpu_sampling_initialized {
         let options = &mut app.render_workspace.view.raytrace;
@@ -1753,6 +1781,8 @@ fn method_selector(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn method_dropdown(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
     let current = app.render_workspace.view.method;
     let label = app.tr_by_id(current.label()).to_string();
+    #[cfg(not(target_arch = "wasm32"))]
+    let label = penumbra::automatic_label(app).unwrap_or(label);
     let bounded =
         celestial_switch_active(app) || app.render_workspace.view.studio.volume.is_some() || app.render_workspace.view.studio.caustics.is_some();
     let width = ui.available_width().min(solidcraft_theme::Tokens::get().form_card_width);
