@@ -97,7 +97,7 @@ fn tiled_motion_refit(out: &Path) -> Result<(), Box<dyn Error>> {
         let mut body = source.meshes[0].clone();
         body.name = format!("Plate {i}");
         for v in &mut Arc::make_mut(&mut body.mesh).positions {
-            *v = *v + Vec3::new(f64::from(i * 16), 0.0, 0.0);
+            *v += Vec3::new(f64::from(i * 16), 0.0, 0.0);
         }
         scene.bounds = scene.bounds.union(&body.mesh.bounds());
         scene.meshes.push(body);
@@ -109,7 +109,7 @@ fn tiled_motion_refit(out: &Path) -> Result<(), Box<dyn Error>> {
     hosted(&automatic, 1, &out.join("motion-first"), &scene, &r, o)?;
     for body in &mut scene.meshes[9..] {
         for v in &mut Arc::make_mut(&mut body.mesh).positions {
-            *v = *v + Vec3::new(2.0, 0.0, 0.0);
+            *v += Vec3::new(2.0, 0.0, 0.0);
         }
         scene.bounds = scene.bounds.union(&body.mesh.bounds());
     }
