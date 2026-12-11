@@ -263,8 +263,10 @@ mod temporal_tests {
             let prior = [[right, right, right, 1.0]; N];
             let mut out = [[0.; 4]; N];
             assert_eq!(reconstruct([W, W], view(&current, &guide, EPOCH), view(&prior, &guide, EPOCH), &m, &mut out), Ok(1));
-            a += (left - 1.0).powi(2);
-            b += (out[CENTER][0] - 1.0).powi(2);
+            let raw = left - 1.0;
+            a += raw * raw;
+            let filtered = out[CENTER][0] - 1.0;
+            b += filtered * filtered;
         }
         assert!((b / a - 0.5).abs() < 1e-6);
     }

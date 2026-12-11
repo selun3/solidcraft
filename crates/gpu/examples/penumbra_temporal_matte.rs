@@ -56,8 +56,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         altered += 1;
         for c in 0..3 {
-            raw_error += (f64::from(a[c]) - f64::from(r[c])).powi(2);
-            filtered_error += (f64::from(b[c]) - f64::from(r[c])).powi(2);
+            let raw_delta = f64::from(a[c]) - f64::from(r[c]);
+            raw_error += raw_delta * raw_delta;
+            let filtered_delta = f64::from(b[c]) - f64::from(r[c]);
+            filtered_error += filtered_delta * filtered_delta;
         }
     }
     assert!(altered > 0, "fixture did not exercise nontrivial accepted history");
