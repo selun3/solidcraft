@@ -496,7 +496,8 @@ pub struct MotionStudyParams {
     #[schemars(schema_with = "study_keys_schema")]
     pub keys: Option<Vec<Value>>,
     /// Remove exactly one saved (joint, degree of freedom) track; cannot be combined with `keys`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_study_joint_track", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudyJointTrack")]
     pub remove_joint_track: Option<MotionStudyJointTrack>,
     /// Step-keyed configuration row switches `[{step, config}]`, replacing any the study has.
     #[serde(default, deserialize_with = "study_configs", skip_serializing_if = "Option::is_none")]
@@ -514,6 +515,10 @@ pub struct MotionStudyParams {
 pub struct MotionStudyJointTrack {
     pub joint: u64,
     pub index: usize,
+}
+// Omission is valid; explicit null is not a joint track and the handler rejects it.
+fn present_study_joint_track<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudyJointTrack>, D::Error> {
+    MotionStudyJointTrack::deserialize(d).map(Some)
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its

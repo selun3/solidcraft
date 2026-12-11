@@ -21,13 +21,31 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ContactNoParams>(), &[]);
     assert_keys(input_schema_for::<ContactCreateParams>(), &["name", "occurrences"]);
     assert_keys(input_schema_for::<ContactEditParams>(), &["delete", "name", "occurrences", "set", "suppressed"]);
-    assert_keys(input_schema_for::<MotionStudyParams>(), &["configs", "keys", "name", "params", "steps", "study"]);
+    assert_keys(input_schema_for::<MotionStudyParams>(), &["configs", "keys", "name", "params", "remove_joint_track", "steps", "study"]);
     assert_keys(input_schema_for::<MotionListParams>(), &[]);
     assert_keys(input_schema_for::<MotionStudyDeleteParams>(), &["study"]);
     assert_keys(input_schema_for::<ExplodeCreateParams>(), &["moves", "name", "scale"]);
     assert_keys(input_schema_for::<ExplodeShowParams>(), &["view"]);
     assert_keys(input_schema_for::<ExplodeListParams>(), &[]);
     assert_keys(input_schema_for::<ExplodeDeleteParams>(), &["view"]);
+}
+
+#[test]
+fn remove_joint_track_schema_matches_the_typed_contract() {
+    let contract = input_schema_for::<MotionStudyParams>();
+    let v = contract.as_value();
+    for (params, valid) in [
+        (json!({"study":1}), true),
+        (json!({"study":1,"remove_joint_track":{"joint":4,"index":0}}), true),
+        (json!({"study":1,"remove_joint_track":null}), false),
+        (json!({"study":1,"remove_joint_track":{"joint":4}}), false),
+        (json!({"study":1,"remove_joint_track":{"joint":4,"index":0,"other":true}}), false),
+        (json!({"study":1,"remove_joint_track":{"joint":"Hinge","index":0}}), false),
+        (json!({"study":1,"remove_joint_track":{"joint":4,"index":-1}}), false),
+    ] {
+        assert_eq!(conforms(v, v, &params), valid, "schema: {params}");
+        assert_eq!(serde_json::from_value::<MotionStudyParams>(params.clone()).is_ok(), valid, "typed: {params}");
+    }
 }
 
 #[test]
