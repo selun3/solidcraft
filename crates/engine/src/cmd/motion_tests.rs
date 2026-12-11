@@ -2642,14 +2642,16 @@ fn motion_removing_one_joint_track_preserves_other_tracks_and_is_undoable() {
     let undo = s.undo.len();
     let remove = json!({"study":id,"remove_joint_track":{"joint":joint,"index":0}});
     run(&mut s, "motion.study", remove.clone());
-    let after = &s.doc.assembly.studies[0];
+    let after = s.doc.assembly.studies[0].clone();
     assert_eq!(after.id, id);
     assert_eq!(after.keys, [before.keys[1].clone()]);
     assert_eq!(s.doc.assembly.joints[0].id, joint);
     assert_eq!(s.undo.len(), undo + 1);
     assert!(s.execute("motion.study", &remove).is_err());
+    assert_eq!(s.doc.assembly.studies[0], after);
+    assert_eq!(s.undo.len(), undo + 1);
     let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    assert_eq!(&loaded.assembly.studies[0], after);
+    assert_eq!(loaded.assembly.studies[0], after);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.assembly.studies[0], before);
 }
