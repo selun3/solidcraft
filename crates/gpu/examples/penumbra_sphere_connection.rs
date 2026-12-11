@@ -127,3 +127,84 @@ fn main() -> R<()> {
     validate()?;
     render(Path::new(&output))
 }
+
+#[cfg(test)]
+mod native_visibility {
+    use super::*;
+    use solidcraft_kernel_api::Vec3;
+    use solidcraft_render::{
+        job::CancelToken,
+        raytrace::{BuildLimits, Bvh, BvhBuilder, MAX_BUILD_STEP, Ray, TraceError, Triangle, WorkBudget},
+    };
+
+    // This fixture owns the complete D-T-T-L path family exclusively: no
+    // BSDF continuation, photons, direct shortcut, or second lens estimator.
+    // The certified analytic sphere is NOT also inserted in the BVH.
+    struct Scene {
+        blockers: Bvh,
+        cancel: CancelToken,
+    }
+
+    fn xyz(p: V) -> Vec3 {
+        Vec3::new(p[0], p[1], p[2])
+    }
+
+    fn visible(scene: &Scene, a: V, b: V, work: &mut WorkBudget) -> Result<bool, TraceError> {
+        let d = std::array::from_fn(|i| b[i] - a[i]);
+        let ray = Ray::new(xyz(a), xyz(d), 0.0_f64.next_up(), length(d).next_down())?;
+        scene.blockers.any_hit(&ray, work, &scene.cancel).map(|blocked| !blocked)
+    }
+
+    fn sample(scene: &Scene, xy: [f64; 2], work: &mut WorkBudget) -> R<f64> {
+        let receiver = [0.0, 0.0, -11.6];
+        let emitter = [xy[0], xy[1], SOURCE_Z];
+        // Uniform rectangle, selected with probability one. Conditional
+        // area density is the sole endpoint proposal, in mm^-2.
+        assert!(xy.into_iter().all(|v| v.abs() < SOURCE_HALF));
+        let pdf = (2.0 * SOURCE_HALF).powi(-2);
+        scene.cancel.check()?;
+        let Some(p) = connect_stopped_sphere(CENTER, RADIUS, 1.52, receiver, emitter, SOURCE_NORMAL)? else { return Ok(0.0) };
+        for [a, b] in [[receiver, p.entry], [p.entry, p.exit], [p.exit, emitter]] {
+            if !visible(scene, a, b, work)? {
+                return Ok(0.0);
+            }
+        }
+        Ok(emission(xy[0], xy[1])
+            * first_transmission(p.incidence_cosine, 1.52, p.inside_mm)?
+            * p.receiver_direction[2].max(0.0)
+            * p.solid_angle_per_mm2
+            / pdf)
+    }
+
+    fn scene(blocker_z: f64) -> R<Scene> {
+        let cancel = CancelToken::default();
+        let triangle = Triangle::new([Vec3::new(-4.0, -3.0, blocker_z), Vec3::new(4.0, -3.0, blocker_z), Vec3::new(0.0, 4.0, blocker_z)])?;
+        let mut builder = BvhBuilder::new(vec![triangle], BuildLimits::default(), &cancel)?;
+        while !builder.step(MAX_BUILD_STEP, &cancel)?.complete {}
+        Ok(Scene { blockers: builder.finish()?, cancel })
+    }
+
+    #[test]
+    fn native_triangle_bvh_bounds_all_three_segments_and_propagates_failures() -> R<()> {
+        for z in [-10.8, 0.0, 10.8] {
+            assert_eq!(sample(&scene(z)?, [0.0, 0.0], &mut WorkBudget::new(10000)?)?, 0.0);
+        }
+        let behind = scene(12.0)?;
+        let mut work = WorkBudget::new(100_000)?;
+        let n = 32;
+        let mut mean = 0.0;
+        for row in 0..n {
+            for col in 0..n {
+                let xy = [col, row].map(|i| ((f64::from(i) + 0.5) / f64::from(n) * 2.0 - 1.0) * SOURCE_HALF);
+                mean += sample(&behind, xy, &mut work)?;
+            }
+        }
+        mean /= f64::from(n * n);
+        assert!(mean > 0.0);
+        assert!((mean - endpoint_quadrature([0.0, 0.0, -11.6], 1.52, n)?).abs() < 1e-14);
+        assert!(sample(&scene(10.8)?, [0.0, 0.0], &mut WorkBudget::new(1)?).is_err());
+        behind.cancel.cancel();
+        assert!(sample(&behind, [0.0, 0.0], &mut work).is_err());
+        Ok(())
+    }
+}
