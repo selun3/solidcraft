@@ -156,7 +156,7 @@ fn prepare_run(
         geometry,
         tw * th,
         options.max_depth,
-        None,
+        executor.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty())),
         textures,
         None,
         options.aging.active(),
@@ -212,12 +212,12 @@ impl ImageExecutor for TiledExecutor {
         true
     }
     fn memory_limit_bytes(&self) -> u64 {
-        TILED_HOST_POOL_CEILING
+        self.base.memory_limit_bytes()
     }
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         let mut d = self.base.descriptor()?;
         d.limits =
-            RenderLimits { max_dimension: 8192, max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS, max_scratch_bytes: TILED_HOST_POOL_CEILING };
+            RenderLimits { max_dimension: 8192, max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS, max_scratch_bytes: self.memory_limit_bytes() };
         d.profiles.retain(|p| p.mode == RenderMode::Final);
         for p in &mut d.profiles {
             p.features.retain(|f| *f != RenderFeature::Progressive);
@@ -237,7 +237,7 @@ impl ImageExecutor for TiledExecutor {
             .into_iter()
             .try_fold(0_u64, |sum, term| sum.checked_add(term))
             .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film memory estimate overflow"))?;
-        if a.estimated_total_bytes > TILED_HOST_POOL_CEILING {
+        if a.estimated_total_bytes > self.memory_limit_bytes() {
             return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
         }
         Ok(a)

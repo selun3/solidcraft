@@ -1725,7 +1725,7 @@ impl ImageExecutor for Executor {
         if self.workload == Workload::TiledFinal {
             // The outer image host leases the full checked estimate,
             // including the tiled encoder and retained request.
-            film::TILED_HOST_POOL_CEILING
+            film::TILED_HOST_POOL_CEILING - if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) { core::LAYOUT_RESERVE_BYTES } else { 0 }
         } else if self.workload.larger_budget() {
             LARGE_GEOMETRY_BENCHMARK_BYTES
         } else if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) {

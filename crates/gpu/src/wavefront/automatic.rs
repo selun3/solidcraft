@@ -1,20 +1,15 @@
 //! One Penumbra host selects its film layout before taking a work lease.
 use super::*;
 
-pub(super) fn tiled_executor(gpu: Arc<Device>) -> film::TiledExecutor {
-    film::TiledExecutor::new(Executor { gpu, caustic: None, workload: Workload::TiledFinal, brush: Vec::new(), layout: None })
+fn tiled_executor(gpu: Arc<Device>, layout: Arc<LayoutCache>) -> film::TiledExecutor {
+    film::TiledExecutor::new(Executor { gpu, caustic: None, workload: Workload::TiledFinal, brush: Vec::new(), layout: Some((layout, true)) })
 }
 
 pub fn automatic_host() -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().or_else(|_| Device::open_normal()).map_err(device_error)?);
-    let whole = Executor {
-        gpu: gpu.clone(),
-        caustic: None,
-        workload: Workload::Standard,
-        brush: Vec::new(),
-        layout: Some((Arc::new(LayoutCache::default()), true)),
-    };
-    ImageHost::with_executor(Arc::new(Automatic { whole, tiled: tiled_executor(gpu) }))
+    let layout = Arc::new(LayoutCache::default());
+    let whole = Executor { gpu: gpu.clone(), caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: Some((layout.clone(), true)) };
+    ImageHost::with_executor(Arc::new(Automatic { whole, tiled: tiled_executor(gpu, layout) }))
 }
 
 struct Automatic {
@@ -76,7 +71,7 @@ impl ImageExecutor for Automatic {
         true
     }
     fn memory_limit_bytes(&self) -> u64 {
-        film::TILED_HOST_POOL_CEILING
+        self.tiled.memory_limit_bytes()
     }
     fn preview_max_pixels(&self) -> Option<u64> {
         Some(LIMITS.max_pixels)
@@ -123,7 +118,7 @@ mod tests {
             limits: RenderLimits {
                 max_dimension: 8192,
                 max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS,
-                max_scratch_bytes: film::TILED_WORK_LIMIT,
+                max_scratch_bytes: film::TILED_HOST_POOL_CEILING,
             },
             scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 0, output_bytes_per_pixel: 4, encoding_bytes_per_pixel: 8 },
         };

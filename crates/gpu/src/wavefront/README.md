@@ -25,3 +25,22 @@ readback admission. It is not a GPU/Vulkan RT path, a replacement for the
 existing browser/CPU producer, or a full new Render workspace. Live previews,
 glass, caustics, analytic CAD surface intersections, native materials beyond
 this subset, and migration of saved render setups remain separate gates.
+
+
+## Exact scene-layout reuse
+
+The automatic image host shares one bounded opaque layout cache between
+whole-film and tiled renders. Static captures still require bit-identical
+geometry. When vertices move, the host may instead reuse only the previous
+BVH topology and permutation. It certifies the current centroid ordering
+including ties, refits bounds from current vertices, and verifies that the
+canonical builder would select the same split axis at every internal node.
+If any check fails it rebuilds. Current triangles, including authored
+material and normals, are always repacked.
+
+This conservative rule preserves the canonical byte order of primitives and
+bounds, including the choice at equal-distance hits. It follows the
+constant-topology refit idea in [Wald, Boulos & Shirley (2007), §3.2](https://graphics.stanford.edu/~boulos/papers/togbvh.pdf),
+but does not relax the canonical layout or infer stable CAD occurrence IDs
+from proximity. Optical workloads and captures above the existing bounded
+cache size bypass reuse. The host tracks static hits and refits separately.

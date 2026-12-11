@@ -95,10 +95,10 @@ pub(super) fn vec4(v: &mut Vec<u8>, a: V3, w: f32) {
     words(v, a.into_iter().chain([w]));
 }
 
-fn build_node(tri: &mut [Triangle], nodes: &mut Vec<Node>, at: usize, base: u32) {
+fn triangle_bounds<'a>(tri: impl IntoIterator<Item = &'a Triangle>) -> (V3, V3) {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    for t in tri.iter() {
+    for t in tri {
         for v in t.vertices {
             for k in 0..3 {
                 lo[k] = lo[k].min(v[k]);
@@ -106,18 +106,28 @@ fn build_node(tri: &mut [Triangle], nodes: &mut Vec<Node>, at: usize, base: u32)
             }
         }
     }
+    (lo, hi)
+}
+fn split_axis(lo: V3, hi: V3) -> usize {
+    let span = sub(hi, lo);
+    let mut axis = 0;
+    for i in 1..3 {
+        if span[i] > span[axis] {
+            axis = i;
+        }
+    }
+    axis
+}
+fn centroid(t: &Triangle, axis: usize) -> f32 {
+    t.vertices.iter().map(|v| v[axis]).sum::<f32>()
+}
+fn build_node(tri: &mut [Triangle], nodes: &mut Vec<Node>, at: usize, base: u32) {
+    let (lo, hi) = triangle_bounds(tri.iter());
     let mut node = Node { lo, hi, start: base, count: tri.len() as u32 };
     if tri.len() > 4 {
-        let span = sub(hi, lo);
-        let mut axis = 0;
-        for i in 1..3 {
-            if span[i] > span[axis] {
-                axis = i;
-            }
-        }
-        let centroid = |t: &Triangle| t.vertices.iter().map(|v| v[axis]).sum::<f32>();
+        let axis = split_axis(lo, hi);
         let m = tri.len() / 2;
-        tri.select_nth_unstable_by(m, |a, b| centroid(a).total_cmp(&centroid(b)));
+        tri.select_nth_unstable_by(m, |a, b| centroid(a, axis).total_cmp(&centroid(b, axis)));
         node.start = nodes.len() as u32;
         node.count = 0;
         nodes.extend([Node::default(); 2]);
@@ -187,6 +197,7 @@ pub(super) const LAYOUT_RESERVE_BYTES: u64 = 2 * LAYOUT_BYTES as u64;
 pub struct LayoutStats {
     pub bvh_builds: u64,
     pub layout_hits: u64,
+    pub refits: u64,
     pub bypasses: u64,
     pub triangle_records_packed: u64,
     pub tree_buffers_prepared: u64,
@@ -205,6 +216,7 @@ struct LayoutEntry {
     key: Vec<[u32; 10]>,
     order: Vec<u32>,
     tree: Vec<u8>,
+    ranked: Option<[Vec<u32>; 3]>,
 }
 fn geometry_key(t: &Triangle) -> [u32; 10] {
     [
@@ -220,6 +232,102 @@ fn geometry_key(t: &Triangle) -> [u32; 10] {
         t.vertices[2][2].to_bits(),
     ]
 }
+// A refit is accepted only if it reproduces the fresh builder's traversal
+// order, not merely a valid geometric superset. Equal-distance opaque hits
+// can depend on that order, so the unstable median partition must see the
+// same comparisons (including ties), and each node must choose the same axis.
+// Constant-topology refit: Wald, Boulos & Shirley, ACM TOG 26(1), section 3.2.
+const SAME_CENTROID_AS_PREVIOUS: u32 = 1 << 31;
+
+fn rank_centroids(key: &[[u32; 10]]) -> Result<[Vec<u32>; 3]> {
+    let mut ranked = std::array::from_fn(|_| Vec::new());
+    for (axis, order) in ranked.iter_mut().enumerate() {
+        order.try_reserve_exact(key.len())?;
+        order.extend(0..key.len() as u32);
+        let value = |i: u32| -> f32 { [1, 4, 7].into_iter().map(|j| f32::from_bits(key[i as usize][j + axis])).sum() };
+        order.sort_unstable_by(|&a, &b| value(a).total_cmp(&value(b)));
+        for i in (1..order.len()).rev() {
+            if value(order[i - 1]).total_cmp(&value(order[i])).is_eq() {
+                order[i] |= SAME_CENTROID_AS_PREVIOUS;
+            }
+        }
+    }
+    Ok(ranked)
+}
+
+fn same_centroid_order(tri: &[Triangle], ranked: &[Vec<u32>; 3]) -> bool {
+    ranked.iter().enumerate().all(|(axis, order)| {
+        let mut previous: Option<f32> = None;
+        for &encoded in order {
+            let at = (encoded & !SAME_CENTROID_AS_PREVIOUS) as usize;
+            let value = centroid(&tri[at], axis);
+            if let Some(prior) = previous {
+                let relation = prior.total_cmp(&value);
+                let tied = encoded & SAME_CENTROID_AS_PREVIOUS != 0;
+                if if tied { !relation.is_eq() } else { !relation.is_lt() } {
+                    return false;
+                }
+            }
+            previous = Some(value);
+        }
+        true
+    })
+}
+
+fn compatible_capture(entry: &LayoutEntry, tri: &[Triangle]) -> bool {
+    !(tri.len() != entry.key.len()
+        || tri.iter().zip(&entry.key).any(|(t, key)| {
+            t.occurrence != key[0]
+                // Min/max of signed zero can depend on scan order. Fail closed
+                // instead of changing a bit of the canonical node buffer.
+                || t.vertices.iter().flatten().any(|v| v.to_bits() == (-0.0_f32).to_bits() || !v.is_finite())
+        }))
+}
+
+fn refit_same_splits(entry: &LayoutEntry, tri: &[Triangle], ranked: &[Vec<u32>; 3]) -> Result<Option<Vec<u8>>> {
+    if !same_centroid_order(tri, ranked) {
+        return Ok(None);
+    }
+    let mut tree = Vec::new();
+    tree.try_reserve_exact(entry.tree.len())?;
+    tree.extend_from_slice(&entry.tree);
+    let (nodes, _) = entry.tree.as_chunks::<{ NODE_BYTES as usize }>();
+    let (refitted, _) = tree.as_chunks_mut::<{ NODE_BYTES as usize }>();
+    let word = |node: &[u8; NODE_BYTES as usize], slot: usize| {
+        let i = slot * 4;
+        u32::from_le_bytes([node[i], node[i + 1], node[i + 2], node[i + 3]])
+    };
+    let bounds = |node: &[u8; NODE_BYTES as usize], slot: usize| -> V3 { std::array::from_fn(|axis| f32::from_bits(word(node, slot + axis))) };
+    // Parent indices are strictly below both child indices in build_node.
+    for i in (0..nodes.len()).rev() {
+        let old = &nodes[i];
+        let start = word(old, 3) as usize;
+        let count = word(old, 7) as usize;
+        let (lo, hi) = if count > 0 {
+            triangle_bounds(entry.order[start..start + count].iter().map(|&j| &tri[j as usize]))
+        } else {
+            let left = &refitted[start];
+            let right = &refitted[start + 1];
+            let low_l = bounds(left, 0);
+            let low_r = bounds(right, 0);
+            let high_l = bounds(left, 4);
+            let high_r = bounds(right, 4);
+            let lo = std::array::from_fn(|k| low_l[k].min(low_r[k]));
+            let hi = std::array::from_fn(|k| high_l[k].max(high_r[k]));
+            if split_axis(lo, hi) != split_axis(bounds(old, 0), bounds(old, 4)) {
+                return Ok(None);
+            }
+            (lo, hi)
+        };
+        let new = &mut refitted[i];
+        for k in 0..3 {
+            new[k * 4..k * 4 + 4].copy_from_slice(&lo[k].to_le_bytes());
+            new[(k + 4) * 4..(k + 4) * 4 + 4].copy_from_slice(&hi[k].to_le_bytes());
+        }
+    }
+    Ok(Some(tree))
+}
+
 impl LayoutCache {
     pub fn snapshot(&self) -> std::result::Result<LayoutStats, &'static str> {
         self.state.lock().map(|s| s.stats).map_err(|_| "Penumbra layout cache poisoned")
@@ -251,6 +359,29 @@ impl LayoutCache {
             s.stats.tree_buffers_prepared += 1;
             return Ok((geom, tree));
         }
+        let retained_bytes = s.stats.retained_bytes;
+        if let Some(e) = s.entry.as_mut()
+            && compatible_capture(e, &triangles)
+        {
+            // Keep the exact static-cache path cheap. Only build the
+            // certificate on the first frame that actually changes vertices.
+            let new_ranks = if e.ranked.is_none() { Some(rank_centroids(&e.key)?) } else { None };
+            let extra_bytes = new_ranks.as_ref().map_or(0, |ranked| ranked.iter().map(|r| r.capacity() * std::mem::size_of::<u32>()).sum::<usize>());
+            if retained_bytes + extra_bytes <= LAYOUT_BYTES
+                && let Some(ranked) = e.ranked.as_ref().or(new_ranks.as_ref())
+                && let Some(tree) = refit_same_splits(e, &triangles, ranked)?
+            {
+                let geom = pack_triangles(n, e.order.iter().map(|&i| triangles[i as usize]))?;
+                if new_ranks.is_some() {
+                    e.ranked = new_ranks;
+                }
+                s.stats.retained_bytes += extra_bytes;
+                s.stats.refits += 1;
+                s.stats.triangle_records_packed += n as u64;
+                s.stats.tree_buffers_prepared += 1;
+                return Ok((geom, tree));
+            }
+        }
         let mut key = Vec::new();
         key.try_reserve_exact(n)?;
         key.extend(triangles.iter().map(geometry_key));
@@ -269,7 +400,7 @@ impl LayoutCache {
             retained_tree.extend_from_slice(&tree);
             let actual = key.capacity() * std::mem::size_of::<[u32; 10]>() + order.capacity() * 4 + retained_tree.capacity();
             if actual <= LAYOUT_BYTES {
-                s.entry = Some(LayoutEntry { key, order, tree: retained_tree });
+                s.entry = Some(LayoutEntry { key, order, tree: retained_tree, ranked: None });
                 s.stats.retained_bytes = actual;
             }
         }
@@ -1087,6 +1218,44 @@ mod layout_tests {
         assert_eq!(s.bvh_builds, 4);
         assert_eq!(s.layout_hits, 0);
     }
+    #[test]
+    fn rigid_subassembly_motion_refits_byte_for_byte_across_frames() {
+        let cache = LayoutCache::default();
+        let base: Vec<_> = (0..60).map(tri).collect();
+        cache.pack(base.clone(), true).unwrap();
+        for frame in 1..=16 {
+            let mut moved = base.clone();
+            for t in &mut moved[30..] {
+                for v in &mut t.vertices {
+                    v[0] += frame as f32 * 0.125;
+                }
+            }
+            moved[31].color = [0.7, 0.6, 0.5, 0.0];
+            assert_eq!(cache.pack(moved.clone(), true).unwrap(), pack(moved).unwrap());
+        }
+        let stats = cache.snapshot().unwrap();
+        assert_eq!((stats.bvh_builds, stats.refits), (1, 16));
+    }
+
+    #[test]
+    fn refit_declines_a_changed_split_axis_or_tie_relation() {
+        let cache = LayoutCache::default();
+        let base: Vec<_> = (0..60).map(tri).collect();
+        cache.pack(base.clone(), true).unwrap();
+        let mut moved = base.clone();
+        for t in &mut moved {
+            for v in &mut t.vertices {
+                v[1] *= 32.0;
+            }
+        }
+        assert_eq!(cache.pack(moved.clone(), true).unwrap(), pack(moved).unwrap());
+        let mut tied = base;
+        tied[1].vertices[0][0] += 0.5;
+        assert_eq!(cache.pack(tied.clone(), true).unwrap(), pack(tied).unwrap());
+        let stats = cache.snapshot().unwrap();
+        assert_eq!((stats.bvh_builds, stats.refits), (3, 0));
+    }
+
     #[test]
     fn bypass_does_not_evict_or_grow_the_resident_entry() {
         let cache = LayoutCache::default();
