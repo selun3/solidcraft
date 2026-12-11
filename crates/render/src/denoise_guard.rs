@@ -270,4 +270,78 @@ mod temporal_tests {
         }
         assert!((b / a - 0.5).abs() < 1e-6);
     }
+    #[test]
+    fn temporal_filter_moving_sequence_reduces_noise_without_trails() {
+        const SIDE: usize = 32;
+        const PIXELS: usize = SIDE * SIDE;
+        const NOISE: [[f32; 3]; PIXELS] = [[0.10; 3]; PIXELS];
+        let mut previous_rgba = [[0.0; 4]; PIXELS];
+        let mut previous_guide = [GUIDE; PIXELS];
+        let mut previous_epoch = None;
+        let mut previous_offset = 0;
+        let mut raw_squared = 0.;
+        let mut filtered_squared = 0.;
+        let mut total_accepted = 0;
+        let mut state = 0x572d_ef13_u32;
+        for frame in 0..24 {
+            let epoch = Some([40, u64::from(frame >= 12)]);
+            let offset = if frame <= 11 { frame } else { 23 - frame };
+            let mut raw = [[0.0; 4]; PIXELS];
+            let mut guide = [TemporalGuide { surface: 0, ..GUIDE }; PIXELS];
+            let mut motion = [None; PIXELS];
+            for y in 7..25 {
+                for x in 3 + offset..17 + offset {
+                    let i = y * SIDE + x;
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let light = if state & 1 == 0 { 0.9 } else { 1.1 };
+                    raw[i] = [light, light, light, 1.0];
+                    guide[i] = GUIDE;
+                    if let Some(px) = x.checked_add(previous_offset).and_then(|u| u.checked_sub(offset)) {
+                        motion[i] = Some(PreviousProjection { center: [px as f32, y as f32], depth: 4.0 });
+                    }
+                }
+            }
+            // One narrow, independently timed emissive feature.
+            let led = 12 * SIDE + 7 + offset;
+            guide[led] = TemporalGuide { diffuse_history_safe: false, surface: 99, ..GUIDE };
+            raw[led] = if frame >= 12 { [0.0, 0.0, 0.0, 1.0] } else { [4.0, 4.0, 4.0, 1.0] };
+            let mut out = [[0.; 4]; PIXELS];
+            let accepted = reconstruct(
+                [SIDE, SIDE],
+                TemporalFrame { rgba: &raw, guide: &guide, standard_error: &NOISE, lighting_epoch: epoch },
+                TemporalFrame { rgba: &previous_rgba, guide: &previous_guide, standard_error: &NOISE, lighting_epoch: previous_epoch },
+                &motion,
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(out[led], raw[led]);
+            if frame == 0 || frame == 12 {
+                assert_eq!(accepted, 0);
+                assert_eq!(out, raw);
+            } else {
+                total_accepted += accepted;
+            }
+            for i in 0..PIXELS {
+                assert_eq!(out[i][3].to_bits(), raw[i][3].to_bits());
+                if raw[i][3] == 0.0 {
+                    assert_eq!(out[i], [0.0; 4]);
+                } else if i != led {
+                    let a = raw[i][0] - 1.0;
+                    let b = out[i][0] - 1.0;
+                    raw_squared += a * a;
+                    filtered_squared += b * b;
+                }
+            }
+            previous_rgba = raw;
+            previous_guide = guide;
+            previous_offset = offset;
+            previous_epoch = epoch;
+        }
+        let ratio = filtered_squared / raw_squared;
+        assert!(ratio < 0.75, "all matte RGB squared-error ratio {ratio}, accepted {total_accepted}");
+        assert!(total_accepted > 3000);
+        println!("moving silhouette and LED sequence: {total_accepted} accepted, all-matte RGB MSE ratio {ratio:.4}");
+    }
 }
