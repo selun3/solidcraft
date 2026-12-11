@@ -6,10 +6,17 @@ fn tiled_executor(gpu: Arc<Device>, layout: Arc<LayoutCache>) -> film::TiledExec
 }
 
 pub fn automatic_host() -> Result<ImageHost> {
+    Ok(automatic_host_layout_diagnostics()?.0)
+}
+
+/// Native acceptance/test constructor for the production automatic route.
+#[doc(hidden)]
+pub fn automatic_host_layout_diagnostics() -> Result<(ImageHost, Arc<LayoutCache>)> {
     let gpu = Arc::new(Device::open_tiled_final().or_else(|_| Device::open_normal()).map_err(device_error)?);
     let layout = Arc::new(LayoutCache::default());
     let whole = Executor { gpu: gpu.clone(), caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: Some((layout.clone(), true)) };
-    ImageHost::with_executor(Arc::new(Automatic { whole, tiled: tiled_executor(gpu, layout) }))
+    let host = ImageHost::with_executor(Arc::new(Automatic { whole, tiled: tiled_executor(gpu, layout.clone()) }))?;
+    Ok((host, layout))
 }
 
 struct Automatic {

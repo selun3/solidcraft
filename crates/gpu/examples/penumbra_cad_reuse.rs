@@ -172,10 +172,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(fifth.bvh_builds, 2);
     assert_eq!(fifth.layout_hits, 3);
     turned["settings"]["camera"]["target"] = json!([14.5, 10.0, 7.0]);
-    capture(&start(&mut scene, &turned)?, &out, "panned")?;
+    let panned = capture(&start(&mut scene, &turned)?, &out, "panned")?;
     let sixth = stats.snapshot()?;
-    assert_eq!(sixth.bvh_builds, 3);
+    assert_eq!((sixth.bvh_builds - fifth.bvh_builds) + (sixth.refits - fifth.refits), 1);
     assert_eq!(sixth.layout_hits, 3);
+    let (mut control, _) = cold(&scene.doc)?;
+    let expected = capture(&start(&mut control, &turned)?, &out, "panned-uncached")?;
+    assert!(panned == expected, "camera-relative refit differs from a fresh build");
 
     fs::write(
         out.join("verified-cad-reuse.json"),

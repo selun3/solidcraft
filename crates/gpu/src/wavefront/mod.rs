@@ -14,7 +14,7 @@ mod automatic;
 mod core;
 mod film;
 mod geometry_admission;
-pub use automatic::automatic_host;
+pub use automatic::{automatic_host, automatic_host_layout_diagnostics};
 mod hdr_environment;
 pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
