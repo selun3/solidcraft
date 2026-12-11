@@ -76,6 +76,15 @@ pub fn capture_matched_matte_preview(
     o: JobOptions,
     cancel: &CancelToken,
 ) -> Result<MatchedMattePreview> {
+    capture_matte(scene, request, o, cancel, false)
+}
+fn capture_matte(
+    scene: &ProductScene,
+    request: &ImageRequest,
+    o: JobOptions,
+    cancel: &CancelToken,
+    stable_scene_catalog: bool,
+) -> Result<MatchedMattePreview> {
     cancel.check()?;
     check_request(request, o)?;
     let pixels = u64::from(request.width) * u64::from(request.height);
@@ -101,7 +110,7 @@ pub fn capture_matched_matte_preview(
     matched.try_reserve_exact(geometry.len()).map_err(|_| invalid("matched geometry allocation failed"))?;
     matched.extend_from_slice(&geometry);
     let gpu = Arc::new(core::Device::open().map_err(device_error)?);
-    let guide = gpu.capture_guide(&params, matched, pixels as u32).map_err(core_setup_error)?;
+    let guide = gpu.capture_guide_catalog(&params, matched, pixels as u32, stable_scene_catalog).map_err(core_setup_error)?;
     cancel.check()?;
     if request.environment.is_some() {
         return Err(invalid("matched matte guide does not support HDRI"));
@@ -150,4 +159,104 @@ mod tests {
         assert!(local.protected_derivative(&cancelled, |_, _| panic!("called")).is_err());
         assert_eq!(local.protected_derivative(&Default::default(), |_, _| panic!("called")).unwrap(), local.master());
     }
+}
+
+/// A matched camera-motion pilot. The independently sampled raw current
+/// master remains immutable; the derivative is selected explicitly.
+#[derive(Debug)]
+pub struct MatchedTemporalMattePair {
+    pub current: MatchedMattePreview,
+    pub previous: MatchedMattePreview,
+    pub derivative: Vec<[f32; 4]>,
+    pub accepted: usize,
+}
+
+/// Isolated, opt-in client of the temporal compositor. One immutable scene,
+/// one world-space lighting rig, pinhole cameras, and one matte bounce certify
+/// that geometry or indirect-light changes cannot contaminate the history.
+/// Each frame uses two independent seeds, up to 16 samples each. A caller must
+/// explicitly identify consecutive frames; never pass a cut or seek as a pair.
+#[doc(hidden)]
+pub fn capture_temporal_matte_pair(
+    scene: &ProductScene,
+    current: &ImageRequest,
+    previous: &ImageRequest,
+    mut options: JobOptions,
+    cancel: &CancelToken,
+) -> Result<MatchedTemporalMattePair> {
+    use solidcraft_geom::Vec3Geom;
+    use solidcraft_render::denoise_guard::temporal::{PreviousProjection, TemporalFrame, TemporalGuide, reconstruct};
+    if current.width != previous.width
+        || current.height != previous.height
+        || current.camera.fov <= 0.0
+        || previous.camera.fov <= 0.0
+        || options.max_depth != 1
+        || !(2..=16).contains(&options.samples)
+        || scene.meshes.iter().any(|m| !m.faces.is_empty())
+    {
+        return Err(invalid("temporal matte preview needs matched perspective frames, one bounce, 2..16 spp and whole-body matte appearances"));
+    }
+    let seed = options.seed;
+    let mut sample = |request, stride: u32| -> Result<_> {
+        options.seed = seed.wrapping_add(stride.wrapping_mul(0x9e37_79b9));
+        let mut a = capture_matte(scene, request, options, cancel, true)?;
+        options.seed = seed.wrapping_add((stride + 1).wrapping_mul(0x9e37_79b9));
+        let b = capture_matte(scene, request, options, cancel, true)?;
+        let mut standard_error = preview_map(&a.master, |_| [0.0f32; 3])?;
+        for ((a, b), e) in a.master.iter_mut().zip(b.master).zip(&mut standard_error) {
+            for ((x, y), error) in a.iter().zip(b.iter()).zip(e) {
+                *error = (0.5 * (f64::from(*x) - f64::from(*y)).abs()) as f32;
+            }
+            for (x, y) in a.iter_mut().zip(b) {
+                *x = (0.5 * (f64::from(*x) + f64::from(y))) as f32;
+            }
+        }
+        Ok((a, standard_error))
+    };
+    let (a, ea) = sample(current, 0)?;
+    let (b, eb) = sample(previous, 2)?;
+    cancel.check()?;
+    let convert =
+        |g: &GuidePixel| TemporalGuide { surface: u64::from(g.surface), depth: g.depth, normal: g.normal, diffuse_history_safe: g.surface != 0 };
+    let ga = preview_map(&a.guide, convert)?;
+    let gb = preview_map(&b.guide, convert)?;
+    let [width, height] = a.dimensions;
+    let (w, h) = (f64::from(current.width), f64::from(current.height));
+    let af = -current.camera.back();
+    let bf = -previous.camera.back();
+    let mut i = 0usize;
+    let map = preview_map(&a.guide, |g| {
+        let index = i;
+        i += 1;
+        if g.surface == 0 {
+            return None;
+        }
+        let (origin, dir) = current.camera.ray((index % width) as f64 + 0.5, (index / width) as f64 + 0.5, w, h);
+        let cosine = dir.dot(af);
+        if cosine <= 0.0 {
+            return None;
+        }
+        let world = origin + dir * (f64::from(g.depth) / cosine);
+        let depth = (world - previous.camera.eye()).dot(bf);
+        let (x, y, _) = previous.camera.to_screen(world, w, h, 1.0)?;
+        Some(PreviousProjection { center: [(x - 0.5) as f32, (y - 0.5) as f32], depth: depth as f32 })
+    })?;
+    let mut derivative = preview_map(&a.master, |_| [0.0; 4])?;
+    let accepted = reconstruct(
+        [width, height],
+        TemporalFrame { rgba: &a.master, guide: &ga, standard_error: &ea, lighting_epoch: Some([0, 0]) },
+        TemporalFrame { rgba: &b.master, guide: &gb, standard_error: &eb, lighting_epoch: Some([0, 0]) },
+        &map,
+        &mut derivative,
+    )
+    .map_err(|e| invalid(format!("unsafe temporal matte preview: {e:?}")))?;
+    cancel.check()?;
+    Ok(MatchedTemporalMattePair { current: a, previous: b, derivative, accepted })
+}
+
+fn preview_map<T, V>(input: &[T], map: impl FnMut(&T) -> V) -> Result<Vec<V>> {
+    let mut output = Vec::new();
+    output.try_reserve_exact(input.len()).map_err(|_| invalid("temporal preview allocation failed"))?;
+    output.extend(input.iter().map(map));
+    Ok(output)
 }

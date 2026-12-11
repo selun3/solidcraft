@@ -547,9 +547,26 @@ impl Device {
         geometry: Vec<Triangle>,
         pixels: u32,
     ) -> Result<Vec<solidcraft_render::denoise_guard::GuidePixel>> {
+        self.capture_guide_catalog(camera, geometry, pixels, false)
+    }
+
+    pub(super) fn capture_guide_catalog(
+        &self,
+        camera: &[u8],
+        geometry: Vec<Triangle>,
+        pixels: u32,
+        stable_scene_catalog: bool,
+    ) -> Result<Vec<solidcraft_render::denoise_guard::GuidePixel>> {
         self.ensure_available()?;
         use solidcraft_render::denoise_guard::GuidePixel;
         use wgpu::BufferUsages as B;
+        // The paired camera pilot shares one immutable capture. A fixed
+        // catalogue from all lowered triangles cannot renumber on occlusion.
+        let mut exact: Vec<[u32; 4]> = Vec::new();
+        if stable_scene_catalog {
+            exact.try_reserve_exact(geometry.len())?;
+            exact.extend(geometry.iter().map(|t| [t.occurrence, t.color[0].to_bits(), t.color[1].to_bits(), t.color[2].to_bits()]));
+        }
         let (geometry, nodes) = pack(geometry)?;
         let bytes = u64::from(pixels) * 32;
         let device = &self.device;
@@ -609,13 +626,14 @@ impl Device {
         output.try_reserve_exact(pixels as usize)?;
         // Collision-free capture-local IDs: compact the exact tuple, never hash
         // truncation or names. A foreign job may not reuse this as an ID map.
-        let mut exact: Vec<[u32; 4]> = Vec::new();
-        exact.try_reserve_exact(pixels as usize)?;
-        for p in records {
-            let words = p.as_chunks::<4>().0;
-            let tuple = [words[4], words[5], words[6], words[7]].map(u32::from_le_bytes);
-            if tuple[0] != 0 {
-                exact.push(tuple)
+        if !stable_scene_catalog {
+            exact.try_reserve_exact(pixels as usize)?;
+            for p in records {
+                let words = p.as_chunks::<4>().0;
+                let tuple = [words[4], words[5], words[6], words[7]].map(u32::from_le_bytes);
+                if tuple[0] != 0 {
+                    exact.push(tuple)
+                }
             }
         }
         exact.sort_unstable();

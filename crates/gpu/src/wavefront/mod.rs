@@ -24,7 +24,7 @@ use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
 #[doc(hidden)]
 pub use core::{LayoutCache, LayoutStats};
 #[doc(hidden)]
-pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
+pub use preview_capture::{MatchedMattePreview, MatchedTemporalMattePair, capture_matched_matte_preview, capture_temporal_matte_pair};
 use solidcraft_geom::{MeshGeom, UnitVec3};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
