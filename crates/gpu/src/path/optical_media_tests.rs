@@ -100,6 +100,28 @@ fn certified_nested_gpu_paths_use_each_true_medium_length_and_support_inside_cam
     }
 }
 #[test]
+fn thin_rough_closed_subsurface_never_rounds_a_positive_rate_to_clear_glass() {
+    let slab = slab_body("Thin rough solid", Vec3::new(1.0, 1.0, 0.02), Vec3::ZERO, 1.45, Vec3::ZERO);
+    let cancel = CancelToken::default();
+    let pack = |rate| {
+        let mut slab = slab.clone();
+        let dielectric = slab.transmission.unwrap();
+        slab.transmission = Some(dielectric.with_subsurface(Subsurface { scattering_per_mm: rate, anisotropy: 0.35 }).unwrap());
+        let source = ProductScene { bounds: slab.mesh.bounds(), meshes: vec![slab] };
+        scene::flatten(&source, Vec3::ZERO, &cancel)
+    };
+    for rate in [0.0, f64::from(f32::MIN_POSITIVE), 0.4, 100.0] {
+        assert!(pack(rate).is_ok(), "qualified thin closed rough material, rate {rate}");
+    }
+    for rate in [f64::MIN_POSITIVE, f64::from(f32::MIN_POSITIVE) * 0.5] {
+        match pack(rate) {
+            Err(error) => assert!(error.to_string().contains("authored subsurface scattering rate is outside GPU precision")),
+            Ok(_) => panic!("a positive rate {rate} was accepted as zero or a subnormal"),
+        }
+    }
+}
+
+#[test]
 fn subsurface_random_walk_preserves_zero_rate_and_matches_energy_and_absorption_bounds() {
     let Some(executor) = executor() else { return };
     let mut source =
