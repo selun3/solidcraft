@@ -15,7 +15,10 @@ mod core;
 mod film;
 pub use automatic::automatic_host;
 mod hdr_environment;
+mod light_tree;
 mod surface_emission;
+#[doc(hidden)]
+pub use automatic::light_tree_qualification_host;
 pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
@@ -85,23 +88,34 @@ pub fn importance_lights_benchmark_host() -> Result<ImageHost> {
 /// The existing 4-light shared CAD schema remains untouched.
 #[doc(hidden)]
 pub fn studio_panels_benchmark_host(panels: Vec<solidcraft_render::job::AreaLight>, weighted: bool) -> Result<ImageHost> {
-    experimental_panel_host(panels, weighted, false)
+    experimental_panel_host(panels, weighted, false, false)
 }
 
 /// Isolated opaque-scene proposal test, with a visibility hint for the dominant panel.
 #[doc(hidden)]
 pub fn studio_occlusion_benchmark_host(panels: Vec<solidcraft_render::job::AreaLight>) -> Result<ImageHost> {
-    experimental_panel_host(panels, true, true)
+    experimental_panel_host(panels, true, true, false)
 }
 
-fn experimental_panel_host(panels: Vec<solidcraft_render::job::AreaLight>, weighted: bool, occlusion_hint: bool) -> Result<ImageHost> {
+/// Native comparison with the same finite-light tree used by ordinary Penumbra jobs.
+#[doc(hidden)]
+pub fn studio_light_tree_benchmark_host(panels: Vec<solidcraft_render::job::AreaLight>) -> Result<ImageHost> {
+    experimental_panel_host(panels, false, false, true)
+}
+
+fn experimental_panel_host(
+    panels: Vec<solidcraft_render::job::AreaLight>,
+    weighted: bool,
+    occlusion_hint: bool,
+    light_tree: bool,
+) -> Result<ImageHost> {
     if panels.is_empty() || panels.len() > core::LIGHT_CAP {
         return Err(invalid("studio benchmark requires 1..16 rectangular panels"));
     }
     for panel in &panels {
         panel.validate()?;
     }
-    let gpu = Arc::new(Device::open_panel_benchmark(panels.into_boxed_slice(), weighted, occlusion_hint).map_err(device_error)?);
+    let gpu = Arc::new(Device::open_panel_benchmark(panels.into_boxed_slice(), weighted, occlusion_hint, light_tree).map_err(device_error)?);
     let layout = Arc::new(LayoutCache::default());
     ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: Some((layout, true)) }))
 }
@@ -2074,7 +2088,8 @@ impl ImageExecutor for Executor {
         } else {
             0
         };
-        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes;
+        let proposal_bytes = if self.gpu.uses_finite_tree() { light_tree::PREPARATION_BYTES } else { 0 };
+        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes + proposal_bytes;
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         let estimated_total_bytes = geometry_bytes + pixel_scratch_bytes + preparation_bytes + encoded_limit + exr;
@@ -2107,7 +2122,7 @@ impl ImageExecutor for Executor {
         }
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(scene, request, o, self.workload)?;
-        let _ = core::pack_studio(Some(&studio), &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
+        let _ = self.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(
             scene,
             request.camera.target,
@@ -2139,7 +2154,7 @@ impl ImageExecutor for Executor {
         }
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
-        let lights = core::pack_studio(Some(&studio), &surface_emission::resolve(&scene, &request)?).map_err(|e| invalid(e.to_string()))?;
+        let lights = self.gpu.pack_studio(&studio, &surface_emission::resolve(&scene, &request)?).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(
             &scene,
             request.camera.target,

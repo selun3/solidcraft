@@ -364,6 +364,7 @@ pub(super) struct BondDiagnosticHit {
 pub(super) struct Device {
     importance_lights: bool,
     occlusion_hint: bool,
+    light_tree: bool,
     pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
     pub(super) info: wgpu::AdapterInfo,
     healthy: Arc<AtomicBool>,
@@ -385,12 +386,35 @@ impl Device {
         engine.importance_lights = true;
         Ok(engine)
     }
-    pub(super) fn open_panel_benchmark(panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool) -> Result<Self> {
+    pub(super) fn open_panel_benchmark(
+        panels: Box<[solidcraft_render::job::AreaLight]>,
+        weighted: bool,
+        occlusion_hint: bool,
+        light_tree: bool,
+    ) -> Result<Self> {
         let mut engine = Self::open_normal()?;
         engine.importance_lights = weighted;
         engine.occlusion_hint = weighted && occlusion_hint;
+        engine.light_tree = light_tree;
         engine.benchmark_panels = Some(panels);
         Ok(engine)
+    }
+    pub(super) fn uses_finite_tree(&self) -> bool {
+        self.light_tree && !self.importance_lights
+    }
+    pub(super) fn pack_studio(&self, studio: &Studio, emissions: &[super::surface_emission::Packed]) -> Result<Vec<u8>> {
+        let mut bytes = pack_studio(Some(studio), emissions)?;
+        if self.uses_finite_tree() {
+            super::light_tree::write(&studio.lights, &mut bytes);
+            if bytes.len() as u64 > u64::from(self.device.limits().max_uniform_buffer_binding_size) {
+                return Err("finite light tree exceeds the uniform binding envelope".into());
+            }
+        }
+        Ok(bytes)
+    }
+    pub(super) fn with_light_tree(mut self) -> Self {
+        self.light_tree = true;
+        self
     }
     pub(super) fn open_optical_fixture() -> Result<Self> {
         Self::open_with_storage_buffers(7)
@@ -428,7 +452,16 @@ impl Device {
             lost.store(false, Ordering::Release);
             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
         });
-        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+        Ok(Self {
+            info: adapter.get_info(),
+            device,
+            queue,
+            healthy,
+            importance_lights: false,
+            occlusion_hint: false,
+            light_tree: false,
+            benchmark_panels: None,
+        })
     }
     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
@@ -760,6 +793,11 @@ impl Run {
                 selected = selected.replace(from, "const OCCLUSION_LIGHTS: bool = true;");
             }
             std::borrow::Cow::Owned(selected)
+        } else {
+            source
+        };
+        let source = if gpu.uses_finite_tree() {
+            std::borrow::Cow::Owned(super::light_tree::compose(source.as_ref()).ok_or("missing finite light tree shader anchors")?)
         } else {
             source
         };

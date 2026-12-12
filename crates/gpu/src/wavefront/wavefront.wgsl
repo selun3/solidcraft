@@ -46,6 +46,7 @@ struct Studio {
     energy: array<vec4<f32>,545>,
     authored_emission: array<vec4<f32>,32>,
     emission_meta: vec4<u32>,
+    // PENUMBRA_FINITE_TREE_MEMBER
 };
 struct Queue { size: atomic<u32>, ids: array<u32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -68,6 +69,7 @@ const IMPORTANCE_LIGHTS: bool = false;
 const OCCLUSION_LIGHTS: bool = false;
 struct LightChoice { index:u32, inverse_pmf:f32 }
 fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32,draw:f32)->LightChoice {
+    // PENUMBRA_FINITE_TREE_CHOICE
     let uniform=LightChoice(min(u32(draw*f32(n)),n-1u),f32(n));
     if !IMPORTANCE_LIGHTS || n<=1u {return uniform;}
     var proxy:array<f32,16>;

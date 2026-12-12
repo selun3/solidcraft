@@ -6,7 +6,18 @@ pub(super) fn tiled_executor(gpu: Arc<Device>) -> film::TiledExecutor {
 }
 
 pub fn automatic_host() -> Result<ImageHost> {
-    let gpu = Arc::new(Device::open_tiled_final().or_else(|_| Device::open_normal()).map_err(device_error)?);
+    open_automatic_host(false)
+}
+
+/// Explicit native finite-light qualification; the ordinary sampler stays unchanged.
+#[doc(hidden)]
+pub fn light_tree_qualification_host() -> Result<ImageHost> {
+    open_automatic_host(true)
+}
+
+fn open_automatic_host(light_tree: bool) -> Result<ImageHost> {
+    let gpu = Device::open_tiled_final().or_else(|_| Device::open_normal()).map_err(device_error)?;
+    let gpu = Arc::new(if light_tree { gpu.with_light_tree() } else { gpu });
     let whole = Executor {
         gpu: gpu.clone(),
         caustic: None,
