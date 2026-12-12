@@ -61,6 +61,8 @@ struct Queue { size: atomic<u32>, ids: array<u32> };
 // PENUMBRA_TEXTURE_BINDING
 const MISS: u32 = 0xffffffffu;
 const EMITTER: u32 = 0xfffffffeu;
+const SUBSURFACE_SCATTER: u32 = 0xfffffffcu;
+const SUBSURFACE_ORIGIN: u32 = 0xfffffffbu; // certified previous event; not a triangle index
 const GLASS_SIDE_BASE: u32 = 0xfffffe00u;
 const EPS: f32 = 1e-5;
 const PI: f32 = 3.141592653589793;
@@ -365,7 +367,15 @@ fn glass_boundary(o:vec3<f32>,d:vec3<f32>,end:f32,inside:bool,slot:u32)->Hit {
     return result;
 }
 // Shared-edge projected intersection for the exact F32 uploaded shell.
-fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool,inside:bool,origin_low:vec3<f32>)->f32 {
+fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool,inside:bool,origin_low:vec3<f32>,volume_origin:bool)->f32 {
+    if volume_origin {
+        // A certified interior collision has no producing primitive to
+        // exclude. Permit the near exit, not a coincident or inward hit.
+        let orientation=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
+        if orientation<=0.0 {return end;}
+        let distance=shell_precise_triangle_distance(t,o,d,origin_low,end);
+        return select(end,distance,distance>0.0 && distance<end);
+    }
     let xy=select(0u,1u,abs(d.y)>abs(d.x));
     let kz=select(xy,2u,abs(d.z)>abs(d[xy]));
     let kx=(kz+1u)%3u;
@@ -420,6 +430,13 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
 }
 fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>, only:f32) -> Hit {
     var result=Hit(end,MISS,0u);
+    let volume_origin=excluded==SUBSURFACE_ORIGIN;
+    if volume_origin {
+        let rate=retained_subsurface(medium).x;
+        if !(medium>0.0 && (camera.optical_meta.y&8u)!=0u && rate>0.0 && rate<=100.0) {
+            return Hit(end,MISS,8u);
+        }
+    }
     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
         if camera.optical[slot].hi.w<0.0 || (only!=0.0 && camera.optical[slot].lo.w!=only) {continue;}
         // With disjoint supports, an interior ray must first exit its own volume.
@@ -443,7 +460,7 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
             previous_shell=prev.a.w;
         }
     }
-    let near_shell=previous_shell>0.0;
+    let near_shell=previous_shell>0.0 || volume_origin;
     var best_shell=0.0;
     var best_orientation=false;
     var stack: array<u32,32>; var count=1u;stack[0]=0u;
@@ -473,7 +490,7 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                     // crossing or overrides an opaque hit.
                     let tie=4.8e-7*max(1.0,result.distance);
                     let limit=min(end,result.distance+select(0.0,tie,same_best));
-                    dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0,origin_low);
+                    dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0,origin_low,volume_origin);
                     if dist>=limit {continue;}
                     let side=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
                     orientation=select((side<0.0),(side>0.0),medium>0.0);
@@ -503,6 +520,76 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
         }
     }
     return result;
+}
+// A retained closed shell has already passed topology and separation checks.
+// Recheck the first real boundary with the compensated predicate when the
+// normal traversal contradicts the ray's state. Accept only the expected
+// orientation strictly before the contradictory event and not an edge tie.
+// Never synthesize a crossing or retry an admitted authored contact.
+fn recover_retained_crossing(o:vec3<f32>,d:vec3<f32>,end:f32,id:f32,excluded:u32,low:vec3<f32>,expect_exit:bool)->Hit {
+    var result=Hit(end,MISS,0u);
+    var old_plane=0.0;
+    var outward=false;
+    var conflicting=false;
+    if excluded<arrayLength(&triangles) {
+        let p=triangles[excluded];
+        if p.a.w==id {old_plane=p.brush.x;}
+    }
+    var stack:array<u32,32>; var count=1u;stack[0]=0u;
+    while count>0u {
+        count--;let node=nodes[stack[count]];
+        if !box_hit(node,o,d,end,true,true){continue;}
+        if node.count==0u {
+            if count+2u>32u{return Hit(end,MISS,1u);}
+            stack[count]=node.start;stack[count+1u]=node.start+1u;count+=2u;
+            continue;
+        }
+        for(var i=0u;i<node.count;i++){
+            let j=node.start+i;
+            let t=triangles[j];
+            if t.a.w!=id || t.glass.w<=0.0 || t.brush.x<=0.0 || j==excluded || t.brush.x==old_plane {continue;}
+            let side=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
+            if side==0.0 {continue;}
+            // Evaluate strictly against the original blocker so that an
+            // equally rounded opposite crossing is seen, not discarded.
+            let distance=shell_precise_triangle_distance(t,o,d,low,end);
+            if !(distance>0.0 && distance<end){continue;}
+            if distance<result.distance {
+                result=Hit(distance,j,0u);
+                outward=side>0.0;
+                conflicting=false;
+            } else if distance==result.distance && outward!=(side>0.0) {
+                conflicting=true;
+            }
+        }
+    }
+    if result.index==MISS || outward!=expect_exit || conflicting {return Hit(end,MISS,0u);}
+    return result;
+}
+fn retained_subsurface(occurrence:f32)->vec2<f32> {
+    for(var k=0u;k<camera.optical_meta.x;k++){
+        if camera.optical[k].lo.w==occurrence && camera.optical[k].hi.w<=0.0 {
+            return camera.optical[k].planes[4].yz;
+        }
+    }
+    return vec2(0.0);
+}
+fn retained_hg_cosine(u:f32,g:f32)->f32 {
+    // Algebraic form of the inverse Henyey-Greenstein CDF, continuous at g=0.
+    if abs(g)<0.1 {
+        let t=2.0*u-1.0;
+        let den=1.0+g*t;
+        return clamp((t+0.5*g*(3.0+t*t)+g*g*t+0.5*g*g*g*(t*t-1.0))/(den*den),-1.0,1.0);
+    }
+    let ratio=(1.0-g*g)/(1.0-g+2.0*g*u);
+    return clamp((1.0+g*g-ratio*ratio)/(2.0*g),-1.0,1.0);
+}
+fn retained_hg_direction(d:vec3<f32>,g:f32,rng:ptr<function,u32>)->vec3<f32>{
+    let c=retained_hg_cosine(random(rng),g);
+    let angle=2.0*PI*random(rng);
+    let r=sqrt(max(0.0,1.0-c*c));
+    let t=normalize(cross(select(vec3(0.0,1.0,0.0),vec3(0.0,0.0,1.0),abs(d.z)<0.8),d));
+    return normalize(t*(r*cos(angle))+cross(d,t)*(r*sin(angle))+d*c);
 }
 fn cosine_direction(n:vec3<f32>,rng:ptr<function,u32>) -> vec3<f32> {
     let r=sqrt(random(rng));let a=2.0*PI*random(rng);
@@ -816,7 +903,49 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
     let i=incoming.ids[id.x]; var ray=rays[i];
     let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
-    let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
+    var h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
+    if (camera.optical_meta.y&8u)!=0u && h.error==0u && camera.optical_meta.z>0u {
+        var retry_shell=0.0;
+        if h.index==MISS {
+            retry_shell=ray.medium.w;
+        } else if h.index<arrayLength(&triangles) {
+            let t=triangles[h.index];
+            if t.glass.w<=0.0 {
+                retry_shell=ray.medium.w;
+            } else if t.brush.x>0.0 {
+                let outward=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+                let entering=dot(ray.d.xyz,outward)<0.0;
+                if (entering && ray.medium.w==t.a.w) || (!entering && ray.medium.w==0.0) {
+                    retry_shell=t.a.w;
+                }
+            }
+        }
+        if retry_shell>0.0 && retained_subsurface(retry_shell).x>0.0 {
+            for(var k=0u;k<camera.optical_meta.x;k++){
+                if camera.optical[k].lo.w==retry_shell && camera.optical[k].hi.w<0.0 {
+                    let recovered=recover_retained_crossing(ray.o.xyz,ray.d.xyz,h.distance,retry_shell,ray.state.y,low,ray.medium.w>0.0);
+                    if recovered.error==0u && recovered.index!=MISS {h=recovered;}
+                    break;
+                }
+            }
+        }
+    }
+    if (camera.optical_meta.y&8u)!=0u && h.error==0u && h.index!=MISS && ray.medium.w>0.0 {
+        let scattering=retained_subsurface(ray.medium.w);
+        if scattering.x>0.0 {
+            var rng=ray.state.x;
+            let u=max(random(&rng),1.0/33554432.0);
+            ray.state.x=rng;
+            // Evaluate -log(1-u) without losing short flights to cancellation.
+            let optical_depth=select(-log(1.0-u),u*(1.0+u*(0.5+u/3.0)),u<0.001);
+            let distance=optical_depth/scattering.x;
+            if distance<h.distance {
+                ray.state.y=SUBSURFACE_SCATTER;
+                ray.hit.w=distance;
+                rays[i]=ray;return;
+            }
+        }
+    }
     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
     // The diffuse/rough continuations already account for directly visible
@@ -1101,6 +1230,31 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let i=incoming.ids[id.x];var ray=rays[i];ray.state.z=0u;
     let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
     ray.shadow_segment=vec4(0.0);
+    if ray.state.y==SUBSURFACE_SCATTER {
+        let g=retained_subsurface(ray.medium.w).y;
+        let d=ray.d.xyz;
+        var rng=ray.state.x;
+        let span=d*ray.hit.w;
+        var hi=vec3(0.0);
+        var residual=vec3(0.0);
+        for(var k=0u;k<3u;k++){
+            let p=shell_precise_dp_add(vec2(ray.o[k],low[k]),vec2(span[k],fma(d[k],ray.hit.w,-span[k])));
+            hi[k]=p.x;residual[k]=p.y;
+        }
+        ray.o=vec4(hi,ray.o.w);
+        ray.shadow_segment=vec4(residual,-1.0);
+        ray.d=vec4(retained_hg_direction(d,g,&rng),1.0);
+        ray.state.x=rng;
+        ray.state.y=SUBSURFACE_ORIGIN; // The collision excludes no triangle; retain its provenance.
+        // Analog sampling already accounts for scattering probability, so
+        // only absorption damps throughput along this physical segment.
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w),ray.weight.w);
+        if any(ray.weight.xyz>vec3(0.0)){
+            let q=atomicAdd(&outgoing.size,1u);
+            if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        }
+        rays[i]=ray;return;
+    }
     if ray.state.y==EMITTER {
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*ray.shadow.xyz,ray.value.w);
         rays[i]=ray;return;

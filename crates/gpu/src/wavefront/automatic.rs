@@ -54,6 +54,9 @@ fn select<T>(scale: u32, whole: impl FnOnce() -> Result<T>, tiled: impl FnOnce()
 
 impl Automatic {
     fn plan(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(Film, Admission)> {
+        if scene.has_transmission() && scene_uses_subsurface(scene) {
+            return self.tiled.admit(scene, request, options).map(|admission| (Film::Tiled, admission));
+        }
         select(options.supersampling, || self.whole.admit(scene, request, options), || self.tiled.admit(scene, request, options))
     }
 }
@@ -87,6 +90,9 @@ impl ImageExecutor for Automatic {
         true
     }
     fn supports_glass_models(&self) -> bool {
+        true
+    }
+    fn supports_subsurface(&self) -> bool {
         true
     }
     fn memory_limit_bytes(&self) -> u64 {

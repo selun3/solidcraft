@@ -1036,6 +1036,7 @@ struct OpticalVolume {
     mesh: bool,
     straight_shadow: bool,
     finite_slab: bool,
+    subsurface: [f32; 2],
     authored_large: bool,
     extended_placement: bool,
     tiled_placement: bool,
@@ -1046,6 +1047,11 @@ const LEGACY_OPTICAL_ARRAY_CAP: usize = 32;
 const OPTICAL_VOLUME_CAP: usize = 50;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
 const _: () = assert!(OPTICAL_VOLUME_CAP <= 64 && 0xffff_fe00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
+fn scene_uses_subsurface(scene: &ProductScene) -> bool {
+    let active =
+        |transmission: Option<solidcraft_render::transmission::Transmission>| transmission.and_then(|m| m.subsurface()).is_some_and(|s| s.active());
+    scene.meshes.iter().any(|b| active(b.transmission) || b.faces.iter().any(|f| active(f.transmission)))
+}
 fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<Vec<OpticalVolume>> {
     if !scene.has_transmission() {
         return Ok(Vec::new());
@@ -1111,13 +1117,34 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
     if !mesh && !matches!(n, 8 | 12) {
         return Err(scene_error("Penumbra glass requires a certified cuboid, triangular prism, or bounded closed mesh"));
     }
+    let scattering = dielectric.subsurface().filter(|medium| medium.active());
+    // An authored scattering medium uses the same qualified closed-boundary
+    // transport. Ordinary non-scattering mesh admission remains unchanged.
+    let scattering_final = workload == Workload::TiledFinal && scattering.is_some();
     if mesh
+        && !scattering_final
         && ((model.roughness != 0.0 && workload != Workload::RoughClosedMesh)
             || (indices[0] != indices[2] && workload != Workload::DispersiveClosedMesh))
     {
         return Err(scene_error("Penumbra closed mesh currently requires polished nondispersive glass"));
     }
     let finite_slab = workload == Workload::FiniteSlabTransmission;
+    let mut subsurface = [0.0; 2];
+    if let Some(scattering) = scattering {
+        // The extra coefficients reuse unused plane words in closed boxes and
+        // meshes. Prism planes and other qualified fixtures retain their ABI.
+        if workload != Workload::TiledFinal || n == 8 || indices[0] != indices[2] || dielectric.shadow_transmission() {
+            return Err(scene_error(
+                "Penumbra subsurface scattering requires a nondispersive closed box or mesh without straight transparent shadows",
+            ));
+        }
+        let rate = scattering.scattering_per_mm as f32;
+        let anisotropy = scattering.anisotropy as f32;
+        if !rate.is_normal() || !(-1.0 < anisotropy && anisotropy < 1.0) {
+            return Err(scene_error("Penumbra subsurface scattering parameters are outside GPU precision"));
+        }
+        subsurface = [rate, anisotropy];
+    }
     if request.transparent_background
         || (request.camera.fov <= 0.0 && !extended_placement)
         || o.lens.is_some()
@@ -1134,17 +1161,20 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
                     | Workload::CombinedOpticalPlacement
                     | Workload::TiledFinal
             ) || !mesh))
-        || dielectric.subsurface().is_some()
         || b.faces.iter().any(|f| f.transmission != Some(dielectric) || f.surface.is_none_or(|fs| !valid_surface(fs) || fs.dielectric_ior() != ior))
     {
         return Err(scene_error(
-            "Penumbra glass requires a certified boundary, supported camera, 3+ bounces and opaque output; no volume scattering or unqualified straight transparent shadows",
+            "Penumbra glass requires a certified boundary, supported camera, 3+ bounces and opaque output; no unqualified straight transparent shadows",
         ));
     }
     let bounds = b.mesh.bounds();
     let target = request.camera.target;
     let lo = bounded(bounds.min - target)?;
     let hi = bounded(bounds.max - target)?;
+    let relative_scale = lo.into_iter().chain(hi).map(f32::abs).fold(1.0, f32::max);
+    if subsurface[0] > 0.0 && subsurface[0].recip() < relative_scale / 1_048_576.0 {
+        return Err(scene_error("Penumbra subsurface mean free path falls below camera-relative GPU position precision"));
+    }
     for (j, other) in scene.meshes.iter().enumerate() {
         if index == j || other.mesh.triangle_count() == 0 {
             continue;
@@ -1179,6 +1209,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         mesh,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
         finite_slab,
+        subsurface,
         authored_large,
         extended_placement,
         tiled_placement: workload == Workload::TiledFinal,
@@ -1647,7 +1678,8 @@ fn camera_window_aspect(
         glass.len() as u32,
         u32::from(glass.iter().any(|g| g.indices[0] != g.indices[2]))
             | (u32::from(glass.iter().any(|g| g.mesh && g.alpha > 0.0)) << 1)
-            | (u32::from(glass.iter().any(|g| g.finite_slab)) << 2),
+            | (u32::from(glass.iter().any(|g| g.finite_slab)) << 2)
+            | (u32::from(glass.iter().any(|g| g.subsurface[0] > 0.0)) << 3),
         glass.iter().filter(|g| g.mesh).count() as u32,
         shadow_slots[0],
     ] {
@@ -1694,6 +1726,10 @@ fn camera_window_aspect(
                 _ => {}
             }
         }
+        if let Some(g) = g.filter(|g| g.subsurface[0] > 0.0) {
+            planes[4][1] = g.subsurface[0];
+            planes[4][2] = g.subsurface[1];
+        }
         for [x, y, z, offset] in planes {
             vec4(&mut b, [x, y, z], offset);
         }
@@ -1725,6 +1761,9 @@ impl ImageExecutor for Executor {
     }
     fn supports_glass_models(&self) -> bool {
         self.caustic.as_ref().is_none_or(|f| f.allows_glass()) && !self.workload.opaque_only()
+    }
+    fn supports_subsurface(&self) -> bool {
+        self.workload == Workload::TiledFinal
     }
     fn preview_samples(&self, o: JobOptions) -> Option<u32> {
         (o.samples > 3).then_some(o.samples)

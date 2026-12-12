@@ -213,6 +213,9 @@ impl ImageExecutor for TiledExecutor {
     fn supports_glass_models(&self) -> bool {
         true
     }
+    fn supports_subsurface(&self) -> bool {
+        true
+    }
     fn memory_limit_bytes(&self) -> u64 {
         TILED_WORK_LIMIT
     }
