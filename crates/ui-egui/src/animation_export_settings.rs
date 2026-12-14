@@ -27,7 +27,7 @@ pub(crate) struct ExportSettings {
 
 impl Default for ExportSettings {
     fn default() -> Self {
-        Self::with_legacy_initial_resolution(false)
+        Self::with_legacy_initial_resolution(true)
     }
 }
 
@@ -304,10 +304,10 @@ mod tests {
     #[test]
     fn quality_and_environment_do_not_change_resolution() {
         let mut s = ExportSettings::default();
-        assert_eq!(s.penumbra_options(), json!({"width":1920,"height":1080,"quality":"Q-002","environment":null}));
+        assert_eq!(s.penumbra_options(), json!({"width":800,"height":500,"quality":"Q-002","environment":null}));
         s.quality = 2;
         s.environment = Some("NATIVE-STUDIO-025".into());
-        assert_eq!(s.penumbra_options(), json!({"width":1920,"height":1080,"quality":"Q-003","environment":"NATIVE-STUDIO-025"}));
+        assert_eq!(s.penumbra_options(), json!({"width":800,"height":500,"quality":"Q-003","environment":"NATIVE-STUDIO-025"}));
         s.size = (7680, 4320);
         assert!(!s.accepts_cad_size());
     }

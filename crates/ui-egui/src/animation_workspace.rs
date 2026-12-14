@@ -1021,6 +1021,7 @@ mod tests {
     #[test]
     fn fresh_workspace_resolution_respects_preference_without_overwriting_active_export() {
         let mut state = State::default();
+        assert_eq!(state.export.size, (800, 500));
         state.enter_owner((7, 12), false);
         assert_eq!(state.export.size, (1920, 1080));
         state.export.size = (1366, 768);
