@@ -64,7 +64,27 @@ fn interior(frame: &TemporalFrame<'_>, index: usize, width: usize, height: usize
         return false;
     }
     let g = frame.guide[index];
-    [index, index - 1, index + 1, index - width, index + width].into_iter().all(|i| frame.rgba[i][3] == 1.0 && compatible(g, frame.guide[i], g.depth))
+    // Certified center samples alone do not prove subpixel coverage. In
+    // particular, the four axial neighbors can all be matte beside a diagonal
+    // silhouette or specular edge. Require matching guides and opaque alpha
+    // across the complete one-pixel footprint in both frames.
+    (y - 1..=y + 1).all(|row| {
+        (x - 1..=x + 1).all(|col| {
+            let neighbor = row * width + col;
+            frame.rgba[neighbor][3] == 1.0 && compatible(g, frame.guide[neighbor], g.depth)
+        })
+    })
+}
+
+// Fractional reprojection can erase detail even within a single matte
+// surface. Only transfer the low-frequency correction from that history;
+// retain the current frame's residual. The separable binomial footprint
+// annihilates alternating rows or columns and uses only certified taps.
+fn low_pass(frame: &TemporalFrame<'_>, index: usize, width: usize) -> [f64; 3] {
+    let offsets =
+        [index - width - 1, index - width, index - width + 1, index - 1, index, index + 1, index + width - 1, index + width, index + width + 1];
+    let weights = [1., 2., 1., 2., 4., 2., 1., 2., 1.];
+    std::array::from_fn(|c| offsets.into_iter().zip(weights).map(|(i, weight)| weight * f64::from(frame.rgba[i][c])).sum::<f64>() / 16.)
 }
 
 /// Writes a separate display derivative for explicitly opted-in clients.
@@ -115,6 +135,7 @@ pub fn reconstruct(
         // reject an unrelated zero-weight tap beyond the image or silhouette.
         let (fx, fy) = (f64::from(x - ix as f32), f64::from(y - iy as f32));
         let taps = [(ix, iy, (1.0 - fx) * (1.0 - fy)), (ix + 1, iy, fx * (1.0 - fy)), (ix, iy + 1, (1.0 - fx) * fy), (ix + 1, iy + 1, fx * fy)];
+        let fractional = fx != 0.0 || fy != 0.0;
         let mut history = [0.0; 3];
         let mut error = [0.0; 3];
         let mut safe = true;
@@ -148,10 +169,30 @@ pub fn reconstruct(
             (raw - history[c]).abs() <= epsilon
         });
         if consistent {
-            for (dst, old) in output[i][..3].iter_mut().zip(history) {
-                *dst = (0.5 * (f64::from(*dst) + old)) as f32;
+            let rgb: [f64; 3] = if fractional {
+                // Only reconstruct after every tap and radiance check passes.
+                // Reuse the same tap/accumulation order for bit-exact results.
+                let mut low_history = [0.0; 3];
+                for (u, v, weight) in taps {
+                    if weight != 0.0 {
+                        for (total, sample) in low_history.iter_mut().zip(low_pass(&previous, v * width + u, width)) {
+                            *total += weight * sample;
+                        }
+                    }
+                }
+                let low_current = low_pass(&current, i, width);
+                std::array::from_fn(|c| f64::from(current.rgba[i][c]) + 0.75 * (low_history[c] - low_current[c]))
+            } else {
+                std::array::from_fn(|c| 0.5 * (f64::from(current.rgba[i][c]) + history[c]))
+            };
+            // Do not clamp a signed reconstruction or silently overflow a
+            // radiance channel. An unsafe correction leaves the raw pixel.
+            if rgb.iter().all(|v| (0.0..=f64::from(f32::MAX)).contains(v)) {
+                for (dst, v) in output[i][..3].iter_mut().zip(rgb) {
+                    *dst = v as f32;
+                }
+                accepted += 1;
             }
-            accepted += 1;
         }
     }
     Ok(accepted)

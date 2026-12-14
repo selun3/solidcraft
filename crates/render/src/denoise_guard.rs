@@ -184,7 +184,9 @@ mod temporal_tests {
         let n =
             reconstruct([W, W], view(&current, &guides, EPOCH), view(&prior, &old_guides, EPOCH), &motion([2.25, 3.0], 8.0), &mut result).unwrap();
         assert_eq!(n, 1);
-        assert_eq!(result[CENTER], [0.9375, 0.9375, 0.9375, 1.0]);
+        // Binomial low-pass at the two prior taps: 0.65625 and 0.71875.
+        // Their 3:1 reprojection is 0.671875; apply 0.75 of its difference from the current mean.
+        assert_eq!(result[CENTER], [0.75390625, 0.75390625, 0.75390625, 1.0]);
         assert_eq!(current[CENTER], [1.0; 4]);
         assert_eq!(result[CENTER + 1], current[CENTER + 1]);
     }
