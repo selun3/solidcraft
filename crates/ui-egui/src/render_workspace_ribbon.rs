@@ -443,6 +443,7 @@ pub(super) fn follow_started(app: &mut SolveApp, reply: &serde_json::Value) -> R
     let job = serde_json::from_value(reply["job"].clone()).map_err(|e| tr!("render.error_job_identity", error = &e.to_string()))?;
     app.render_workspace.view.job = Some(job);
     app.render_workspace.view.job_shot = Some(app.render_workspace.view.name.clone());
+    super::failure::watch(app, job);
     // An explicit UI Render action must show the image being computed. Otherwise
     // complete passes remain hidden behind the unchanged integrated model preview.
     // Keep an intentional comparison open and retain the compatibility workflow.

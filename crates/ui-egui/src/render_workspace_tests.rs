@@ -7456,6 +7456,9 @@ fn auto_opened_image_cancel_returns_to_model_and_preserves_previous_or_explicit_
         cache_render_images(&mut h.app, &h.ctx);
         assert_eq!(h.app.render_workspace.view.result, !matches!(case, "first" | "legacy"), "{case}");
         assert!(h.app.render_workspace.view.auto_result_job.is_none());
+        failure::poll(&mut h.app, &h.ctx);
+        assert!(h.app.render_workspace.view.explicit_failure_watch.is_none());
+        assert!(h.app.render_workspace.view.failure_notice.is_none(), "cancellation must not show a failure notice");
         assert_eq!(h.app.render_workspace.view.completed, previous, "{case}: cancelling must not change the retained image");
         assert_eq!(h.app.session.render_selected_result(), previous);
         assert_eq!(h.app.render_workspace.view.compare.is_some(), case == "comparison");
@@ -7531,7 +7534,27 @@ fn gpu_preparation_shows_shader_warning_then_reports_job_failure() {
     assert!(!h.app.render_workspace.view.result);
     assert!(h.app.render_workspace.view.auto_result_job.is_none());
     assert!(h.app.status.as_ref().is_some_and(|status| status.0.contains("controlled image failure")));
+    failure::poll(&mut h.app, &h.ctx);
+    assert!(h.app.render_workspace.view.explicit_failure_watch.is_none());
+    assert!(h.app.render_workspace.view.failure_notice.is_some());
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    assert!(h.app.render_workspace.view.failure_notice.is_none());
+    failure::poll(&mut h.app, &h.ctx);
+    assert!(h.app.render_workspace.view.failure_notice.is_none(), "dismissed failures must not reopen");
     assert!(h.app.session.render_retained_results().unwrap().is_empty());
+}
+
+#[test]
+fn render_failure_distinguishes_cancellation_and_capacity_without_guessing_a_user_cap() {
+    use solidcraft_engine::render::job::{ErrorCode, JobError};
+    assert!(failure::Notice::job(&JobError::new(ErrorCode::Cancelled, "cancelled")).is_none());
+    for code in [ErrorCode::LimitExceeded, ErrorCode::AllocationFailed, ErrorCode::Internal] {
+        let error = JobError::new(code, "controlled detail");
+        let notice = failure::Notice::job(&error).unwrap();
+        assert_eq!(notice.capacity, matches!(code, ErrorCode::LimitExceeded | ErrorCode::AllocationFailed));
+        assert_eq!(notice.message, error.to_string());
+    }
 }
 
 #[test]

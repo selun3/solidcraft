@@ -36,6 +36,9 @@ mod compare;
 #[path = "render_workspace_cpu.rs"]
 mod cpu;
 
+#[path = "render_workspace_failure.rs"]
+mod failure;
+
 #[path = "render_workspace_hdr.rs"]
 mod hdr;
 
@@ -469,6 +472,8 @@ pub struct ViewState {
     follow_job: bool,
     /// Only a UI Render action that opened the viewer may automatically return to live.
     auto_result_job: Option<AutoResultJob>,
+    explicit_failure_watch: Option<failure::Watch>,
+    failure_notice: Option<failure::Notice>,
     compare: Option<compare::View>,
     transparent: bool,
     method: ImageMethod,
@@ -607,6 +612,8 @@ impl Default for ViewState {
             retained: Vec::new(),
             follow_job: true,
             auto_result_job: None,
+            explicit_failure_watch: None,
+            failure_notice: None,
             compare: None,
             transparent: false,
             method: ImageMethod::Raster,
@@ -1122,9 +1129,14 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         cache_render_images(app, ctx);
     }
     prepare::tick(app, ctx);
+    failure::poll(app, ctx);
     if active(app) || tiled(app) || !app.view_windows.has_render() {
         tick_live(app, ctx);
     }
+}
+
+pub(crate) fn show_failure(app: &mut SolveApp, ctx: &egui::Context) {
+    failure::show(app, ctx);
 }
 
 pub(crate) fn tick_live(app: &mut SolveApp, ctx: &egui::Context) {
