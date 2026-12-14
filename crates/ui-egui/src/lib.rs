@@ -32,6 +32,7 @@ pub(crate) mod assemble_snap;
 pub mod bench_support;
 pub use solidcraft_ui_kit::blur;
 mod animation_export_settings;
+mod animation_video;
 mod animation_workspace;
 pub mod bom_panel;
 mod boundary_curves;

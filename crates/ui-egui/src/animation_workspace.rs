@@ -92,6 +92,7 @@ pub(crate) struct State {
     selected: Option<Clip>,
     export: ExportSettings,
     ribbon_export: Option<(u64, Clip, animation_export_settings::Action)>,
+    pub(crate) video: Option<crate::animation_video::Task>,
     back: bool,
     cursor: f64,
     playing: bool,
@@ -111,6 +112,7 @@ impl State {
             *self = Self {
                 owner: Some(owner),
                 pending: self.pending.take(),
+                video: self.video.take(),
                 timeline_panel: self.timeline_panel,
                 export: ExportSettings::with_legacy_initial_resolution(legacy_size),
                 ..Self::default()
@@ -497,7 +499,7 @@ pub(crate) fn export_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::R
         .or_else(|| {
             sources.studies.first().map(|study| Clip::Study(study.id)).or_else(|| sources.exploded.first().map(|view| Clip::Exploded(view.id)))
         });
-    let enabled = actions_enabled(app) && !state.playing && clip.is_some();
+    let enabled = actions_enabled(app) && !state.playing && clip.is_some() && state.video.is_none();
     let scope = ui.scope_id().with(("animation:export:ribbon", owner));
     let rect = rect.shrink(Tokens::get().space_8);
     let mut body = ui.new_child(egui::UiBuilder::new().id_salt(scope).max_rect(rect));
@@ -505,10 +507,52 @@ pub(crate) fn export_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::R
     if let Some((clip, action)) = clip.zip(action) {
         state.ribbon_export = Some((app.session.revision, clip, action));
     }
+    if let Some(task) = &state.video {
+        show_video_progress(app, &mut body, task);
+    }
     app.animation_workspace_state = state;
     crate::scenario::publish_rect("animation:export:ribbon", body.min_rect());
 }
 
+fn show_video_progress(app: &SolveApp, ui: &mut egui::Ui, task: &crate::animation_video::Task) {
+    let progress = task.progress();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Penumbra MP4 · {} / {}", progress.done, progress.total));
+        let state = if progress.cancelling {
+            tr!(app, "animation.workspace.video_cancelling")
+        } else if progress.encoding {
+            tr!(app, "animation.workspace.video_encoding")
+        } else if progress.pausing && progress.paused {
+            tr!(app, "animation.workspace.video_paused")
+        } else if progress.pausing {
+            tr!(app, "animation.workspace.video_pausing")
+        } else {
+            ""
+        };
+        if !state.is_empty() {
+            ui.label(state);
+        }
+        if let Some(eta) = progress.remaining {
+            let s = eta.as_secs_f64().ceil() as u64;
+            let time = if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) };
+            ui.label(format!("{} ≈ {time}", tr!(app, "animation.workspace.video_remaining")));
+        }
+        let (label, icon) =
+            if progress.pausing { (tr!(app, "animation.workspace.video_resume"), "play") } else { (tr!(app, "ui.point_cloud_pause"), "pause") };
+        let pause = ui_kit::compact_icon_label_button(ui, label, icon, !progress.encoding && !progress.cancelling);
+        crate::scenario::publish_target("animation:video:pause", pause.rect);
+        if pause.clicked() {
+            task.set_paused(!progress.pausing);
+        }
+        let cancel = ui_kit::compact_icon_label_button(ui, tr!(app, "ui.cancel"), "cancel", !progress.cancelling);
+        crate::scenario::publish_target("animation:video:cancel", cancel.rect);
+        if cancel.clicked() {
+            task.cancel();
+        }
+    });
+    ui_kit::progress(ui, "animation:video:progress", progress.fraction);
+    ui.ctx().request_repaint_after(Duration::from_millis(100));
+}
 /// Join the timeline to the bottom of the measured command ribbon. Only
 /// intersecting ribbon cards at the top of this view can shift its second band.
 fn timeline_ribbon_bottom(domain: egui::Rect, cards: &[egui::Rect]) -> f32 {
@@ -543,6 +587,13 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let id = ui.scope_id().with(("native_animation", owner));
     let mut state = std::mem::take(&mut app.animation_workspace_state);
     state.enter_owner(owner, app.preferences.animation_legacy_export_resolution);
+    if let Some(result) = state.video.as_ref().and_then(|task| task.poll()) {
+        state.video = None;
+        match result {
+            Ok(path) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
+            Err(error) => app.set_status(error, true),
+        }
+    }
     let prior = state.selected;
     let was_back = state.back;
     state.selected = choose(&clips, prior);
@@ -885,7 +936,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rect = ui.available_rect_before_wrap();
     let selected = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id));
     let export = state.ribbon_export.take().and_then(|(revision, clip, action)| {
-        (app.ui.tab == EXPORT_TAB && idle && !state.playing && revision == app.session.revision)
+        (app.ui.tab == EXPORT_TAB && idle && !state.playing && state.video.is_none() && revision == app.session.revision)
             .then(|| selected.filter(|(selected, _)| *selected == clip))
             .flatten()
             .map(|(_, name)| (action, clip.selector(state.back), name.clone(), state.export.size))
@@ -901,8 +952,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::viewport::show(app, &mut viewport);
     app.animation_preview = None;
     app.animation_workspace_state = state;
-    if let Some((animation_export_settings::Action::Cad, selector, name, size)) = export {
-        crate::dialogs_motion::export_saved_animation(app, selector, &name, size);
+    if let Some((action, selector, name, size)) = export {
+        match action {
+            animation_export_settings::Action::Cad => crate::dialogs_motion::export_saved_animation(app, selector, &name, size),
+            animation_export_settings::Action::Video(options) => crate::animation_video::open_picker(app, selector, &name, steps as usize, options),
+        }
     }
 }
 

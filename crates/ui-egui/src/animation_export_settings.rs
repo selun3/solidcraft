@@ -21,6 +21,7 @@ pub(crate) struct ExportSettings {
     custom: bool,
     quality: usize,
     environment: Option<String>,
+    shot: Option<String>,
     studio_query: String,
     studios: Option<Vec<StudioChoice>>,
 }
@@ -31,15 +32,29 @@ impl Default for ExportSettings {
     }
 }
 
+pub(crate) enum Action {
+    Cad,
+    Video(crate::animation_video::Options),
+}
+
 impl ExportSettings {
     /// Apply the preference only when constructing a fresh set of workspace controls.
     pub(crate) fn with_legacy_initial_resolution(legacy: bool) -> Self {
         let size = if legacy { (800, 500) } else { (1920, 1080) };
-        Self { backend: Backend::Cad, size, custom: legacy, quality: 1, environment: None, studio_query: String::new(), studios: None }
+        Self { backend: Backend::Cad, size, custom: legacy, quality: 1, environment: None, shot: None, studio_query: String::new(), studios: None }
     }
 
     fn select_backend(&mut self, backend: Backend) {
         self.backend = backend;
+    }
+
+    fn video_options(&self) -> crate::animation_video::Options {
+        crate::animation_video::Options {
+            size: self.size,
+            quality: QUALITY_IDS[self.quality],
+            environment: self.environment.clone(),
+            shot: self.shot.clone(),
+        }
     }
 
     fn max_side(&self) -> u32 {
@@ -48,6 +63,11 @@ impl ExportSettings {
 
     fn accepts_cad_size(&self) -> bool {
         self.backend == Backend::Cad && self.size.0 <= self.max_side() && self.size.1 <= self.max_side()
+    }
+
+    fn accepts_video_size(&self) -> bool {
+        let (w, h) = self.size;
+        (16..=8192).contains(&w) && (16..=8192).contains(&h) && w % 2 == 0 && h % 2 == 0
     }
 
     // IDs, rather than presentation names or a copy of the numeric sampling budget.
@@ -66,10 +86,6 @@ fn pick(ui: &mut egui::Ui, target: &str, label: &str, selected: bool) -> bool {
     let r = ui_kit::list_picker(ui, target, label, selected);
     crate::scenario::publish_target(target, r.rect);
     r.clicked()
-}
-
-pub(crate) enum Action {
-    Cad,
 }
 
 pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut ExportSettings, can_export: bool) -> Option<Action> {
@@ -123,6 +139,33 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
                 });
                 crate::scenario::publish_target("animation:export:quality", response.rect);
                 show_studios(app, ui, id, state);
+                let shot = state.shot.as_deref().map_or_else(|| tr!(app, "animation.workspace.export_current_view"), |name| name);
+                let shot = ui_kit::ellipsize_middle(ui, shot, egui::FontId::default(), 150.0);
+                let response = ui_kit::compact_dropdown_menu(ui, id.with("animation_export_shot"), &shot, |ui| {
+                    if pick(ui, "animation:export:shot:current", tr!(app, "animation.workspace.export_current_view"), state.shot.is_none()) {
+                        state.shot = None;
+                    }
+                    for (name, setup) in &app.session.doc.render.setups {
+                        if !matches!(setup.job, Some(solidcraft_engine::doc::render_settings::RenderJob::GpuPath { .. })) {
+                            continue;
+                        }
+                        if pick(ui, &format!("animation:export:shot:{name}"), name, state.shot.as_ref() == Some(name)) {
+                            state.shot = Some(name.to_owned());
+                        }
+                    }
+                });
+                crate::scenario::publish_target("animation:export:shot", response.rect);
+                let ready = crate::render_workspace::animation_video_available(app);
+                let button = ui_kit::compact_icon_label_button(
+                    ui,
+                    tr!(app, "animation.workspace.export_mp4"),
+                    "export",
+                    can_export && ready && state.accepts_video_size(),
+                );
+                crate::scenario::publish_target("animation:export:video", button.rect);
+                if button.clicked() {
+                    action = Some(Action::Video(state.video_options()));
+                }
             } else {
                 let button = ui_kit::compact_icon_label_button(
                     ui,
@@ -143,11 +186,6 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
                 ui.label("×");
                 ui.add(egui::DragValue::new(&mut state.size.1).range(16..=max).suffix(" px"));
             });
-        }
-        if state.backend == Backend::Penumbra {
-            // Report the wire plan in scenario tests without writing to the document.
-            crate::scenario::publish_handle("animation:export:pending", ui.cursor().min);
-            ui_kit::text(ui, tr!(app, "animation.workspace.export_penumbra_unavailable"), ui_kit::Text::Note("animation:export:unavailable"));
         }
         action
     })
