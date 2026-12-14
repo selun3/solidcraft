@@ -1564,9 +1564,9 @@ fn animation_owns_ribbon(app: &SolveApp) -> bool {
 }
 
 /// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
-/// its own stage bar whole, and Animation keeps its workspace commands visible.
+/// its own stage bar whole. Animate honors the same preference as Design.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app) && !animation_owns_ribbon(app)
+    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
@@ -2279,6 +2279,9 @@ fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         run = Some(picked.id);
     }
     if enabled {
+        if matches!(run.as_deref(), Some("motion.study" | "explode.create")) {
+            app.ui.ribbon_open = false;
+        }
         match run.as_deref() {
             Some("motion.study") => crate::animation_workspace::edit_keys_from_ribbon(app),
             Some("explode.create") => app.start("explode.create"),
