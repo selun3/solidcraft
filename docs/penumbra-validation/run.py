@@ -25,20 +25,30 @@ FLAGS = (
     "SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY",
     "SOLIDCRAFT_EXPERIMENTAL_SAMPLE_BATCH",
     "SOLIDCRAFT_EXPERIMENTAL_SCANLINE_ATLAS",
+    "SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH",
+    "SOLIDCRAFT_EXPERIMENTAL_SCANLINE_GEOMETRY",
 )
-BASE = (0, 0, 1, 0)
-ALL4 = (1, 1, 4, 1)
+BASE = (0, 0, 1, 0, 0, 0)
+ALL4 = (1, 1, 4, 1, 0, 0)
+THREADED = (0, 0, 1, 0, 1, 0)
+ALL5 = (1, 1, 4, 1, 1, 0)
+GEOMETRY = (0, 0, 1, 0, 0, 1)
+ALL6 = (1, 1, 4, 1, 1, 1)
 IMAGE_EXTS = {".png", ".exr", ".rgba"}
 
 def profile_name(p):
-    return "p%d-c%d-b%d-a%d" % p
+    return "p%d-c%d-b%d-a%d-t%d-g%d" % p
 
 def configurations(stage):
     if stage in ("smoke", "stress"):
         return [ALL4]
     if stage == "matrix":
-        return [(1,0,1,0),(0,1,1,0),(0,0,2,0),(0,0,4,0),(0,0,1,1),(1,1,2,1),ALL4]
-    return [p for p in itertools.product((0,1),(0,1),(1,2,4),(0,1)) if p != BASE]
+        return [(1,0,1,0,0,0),(0,1,1,0,0,0),(0,0,2,0,0,0),(0,0,4,0,0,0),(0,0,1,1,0,0),(1,1,2,1,0,0),ALL4]
+    if stage == "threaded":
+        return [THREADED,ALL5]
+    if stage == "resident":
+        return [GEOMETRY,ALL6]
+    return [p for p in itertools.product((0,1),(0,1),(1,2,4),(0,1),(0,),(0,)) if p != BASE]
 
 def cases(stage, backend):
     # (name, example, args after output dir, output expectation, env overrides)
@@ -51,7 +61,9 @@ def cases(stage, backend):
         return base
     if stage == "factorial":
         return [("sequence-dense","penumbra_sequence_qualification",["dense"],True,{})]
-    if stage == "matrix":
+    if stage == "resident":
+        return [base[0],("sequence-dense","penumbra_sequence_qualification",["dense"],True,{})]
+    if stage in ("matrix","threaded"):
         base += [
             ("sequence-dense","penumbra_sequence_qualification",["dense"],True,{}),
             ("highres-small","penumbra_high_resolution",[],True,{}),
@@ -145,8 +157,13 @@ def run_command(command, env, log, timeout, pci=None):
     start=time.monotonic()
     vram_peak=None
     with log.open("w") as f:
-        # GNU time supplies process peak RSS; VRAM is device-wide, not job attribution.
-        proc=subprocess.Popen(["/usr/bin/time","-v",*map(str,command)],cwd=ROOT,env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
+        # Fresh wrapper gives the maximum RSS of its child (Linux KiB).
+        # VRAM is device-wide, not job attribution. No GNU time dependency.
+        measure = ("import resource,subprocess,sys; "
+                   "rc=subprocess.call(sys.argv[1:]); "
+                   "print('PENUMBRA_PEAK_CHILD_RSS_KIB='+str(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss),flush=True); "
+                   "sys.exit(rc if rc>=0 else 128-rc)")
+        proc=subprocess.Popen([sys.executable,"-c",measure,*map(str,command)],cwd=ROOT,env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
         try:
             while proc.poll() is None:
                 if time.monotonic()-start > timeout:
@@ -167,7 +184,12 @@ def run_command(command, env, log, timeout, pci=None):
                     os.killpg(proc.pid,signal.SIGKILL)
                     proc.wait()
             raise
-    receipt={"command":list(map(str,command)),"exit":proc.returncode,"wall_s":time.monotonic()-start,"device_vram_peak_bytes":vram_peak}
+    with log.open() as f:
+        rss=[int(line.split("=",1)[1]) for line in f if line.startswith("PENUMBRA_PEAK_CHILD_RSS_KIB=")]
+    receipt={"command":list(map(str,command)),"exit":proc.returncode,"wall_s":time.monotonic()-start,"device_vram_peak_bytes":vram_peak,
+             "peak_child_rss_kib":rss[-1] if rss else None}
+    if proc.returncode==0 and not rss:
+        raise RuntimeError("resource wrapper produced no RSS receipt")
     write_json(log.with_suffix(".json"),receipt)
     if proc.returncode:
         raise RuntimeError(f"command failed ({proc.returncode}); see {log.name}")
@@ -178,7 +200,7 @@ def build_args(examples):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage",choices=("smoke","matrix","factorial","stress"),default="smoke")
+    parser.add_argument("--stage",choices=("smoke","matrix","factorial","stress","threaded","resident"),default="smoke")
     parser.add_argument("--backend",choices=("hardware","software"),default="hardware")
     parser.add_argument("--execute",action="store_true",help="explicit admission; default is dry run")
     parser.add_argument("--expected-head")
@@ -246,6 +268,7 @@ def main():
                         raise RuntimeError(f"byte parity failed: {name} {profile_name(candidate)} arm {index}")
                     results.append({"case":name,"profile":profile_name(candidate),"arm":index,"mode":profile_name(p),
                                     "wall_s":receipt["wall_s"],"device_vram_peak_bytes":receipt["device_vram_peak_bytes"],
+                                    "peak_child_rss_kib":receipt["peak_child_rss_kib"],
                                     "exact_file_parity":bool(expects)})
                     write_json(out/"results.json",results)
         if git("rev-parse","HEAD")!=a.expected_head or git("status","--porcelain"):

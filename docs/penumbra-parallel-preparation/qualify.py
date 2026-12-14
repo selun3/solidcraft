@@ -37,7 +37,9 @@ with tempfile.TemporaryDirectory(prefix="penumbra-preparation-") as directory:
         'type V3 = [f32; 3];\n' + '\n'.join(constants) + '\n'
         + core[start:end] + '\n#[path = '
         + json.dumps(str(wavefront / "parallel_layout.rs"))
-        + ']\nmod parallel_layout;\n}\n'
+        + ']\nmod parallel_layout;\n#[path = '
+        + json.dumps(str(wavefront / "threaded_bvh.rs"))
+        + ']\nmod threaded_bvh;\n}\n'
     )
     command = ["cargo", "+1.99.1", "test", "--offline", "--release", "-j", "2", "--lib"]
     subprocess.run(command + ["--", "--test-threads=1"], cwd=work, check=True)

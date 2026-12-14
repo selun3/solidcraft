@@ -101,7 +101,7 @@ pub(super) fn build_parallel(triangles: &mut [Triangle], threshold: usize) -> Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::pack_triangles;
     use super::*;
 

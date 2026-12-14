@@ -34,15 +34,15 @@ verify adapter in the logs and reject fallback. No private asset paths
 are embedded. The runner is Linux/Andromeda-specific; cross-platform
 review is a separate gate.
 
-The runner invokes isolated CPU qualification, real crate wavefront
+The runner uses a fresh Python resource wrapper (no GNU time dependency); success and failure propagation were checked on the host. It invokes isolated CPU qualification, real crate wavefront
 tests (record filtered/ignored/skipped explicitly), builds selected
 examples on the existing target, and runs each candidate in A/B/B/A
 order with fresh processes. It clears experimental settings and sets
-only the intended four options. Default driver cache is shared per
+only the intended six options. Default driver cache is shared per
 comparison; use --cache-mode fresh for independent disk-cache arms.
 Driver in-process cache, first device startup and warmed frame costs
 are different things; report separately. Save process wall time,
-GNU time peak RSS in logs, sampled device-wide VRAM, exit status, SHA,
+fresh Python resource wrapper peak child RSS (Linux KiB) in logs, sampled device-wide VRAM, exit status, SHA,
 exact output hashes and every raw observation locally. Timeouts fail
 the stage; no automatic continuation. Review logs before publishing
 aggregate receipts; never publish private input, raw render, local
@@ -56,15 +56,17 @@ filesystem paths or sensitive document information.
 | Matrix | 364 | 308 | 13/11 cases, five single-factor settings + two combined settings |
 | Factorial | 92 | 92 | 24 profiles (23 comparisons with reference) on dense mapped sequence |
 | Stress | 16 | — | UHD host, 4K/8K 2x raw scanlines, dense 4K admission/render |
-| Total | 484 | 412 | 896 native example processes per selected cache mode |
+| Threaded | 104 | 88 | Canonical stackless alone and with the original four options |
+| Resident | 16 | 16 | Geometry residency alone and all six on both scanline fixtures |
+| Total | 604 | 516 | 1,120 native example processes per selected cache mode |
 
-The total includes repeated reference arms, not 896 distinct scenes
+The total includes repeated reference arms, not 1,120 distinct scenes
 or passed checks. Start with smoke; stop if it fails. Run matrix next,
-then targeted factorial and stress. Do not launch all stages in parallel.
+then targeted factorial, threaded, resident and stress. Do not launch all stages in parallel.
 Use fresh-cache repeats for representative pairs, not as evidence of
 warm speedup. The factorial varies parallel CPU off/on, pipeline cache
-off/on, samples per wait 1/2/4, atlas off/on. It uses the 66,048-triangle
-mapped sequence so all four switches have an opportunity to engage.
+off/on, samples per wait 1/2/4, atlas off/on, with threaded and geometry residency off. It uses the 66,048-triangle
+mapped sequence so all four switches have an opportunity to engage. The threaded stage covers the matrix fixtures with the threaded route alone and combined. The resident stage exercises the two sequential scanline fixtures only; application-host jobs cannot activate that cache.
 Record actual route activation/counters; if an option bypasses, mark
 that cell as fallback rather than qualifying its fast path.
 
@@ -120,7 +122,7 @@ A useful stage-only win is not automatically a default change.
 
 - Exact replay continuation: archived research transform assumes
   retained-crossing, stackless traversal and protected RT pipeline;
-  current #15 shader still uses a stack and lacks that contract.
+  current #15 now has a canonical threaded cursor as an opt-in, but still lacks the retained-crossing/replay contract.
   Port the prerequisite exact crossing/replay path as a scoped,
   independently qualified change first; no blind patch application.
   Verify checkpoint generation/ownership, complete traversal state,
@@ -131,6 +133,7 @@ A useful stage-only win is not automatically a default change.
   discrepancies remain unresolved. Do not promote missed or accepted
   hits on a heuristic certificate. Qualify against exact classical
   traversal, including near-coincident/edge and medium transitions.
+- [Canonical threaded BVH and geometry residency](../penumbra-threaded-bvh/README.md) are implemented and have partial native controls; the complete matrix is pending. Recovered near-first experiments remain archival.
 - Near-first pruning, local BLAS/TLAS, larger BVH cache: qualify
   deterministic tie/ordering, conservative bounds, allocation leases
   and independent holdouts; no inferred equivalence from geometry-only

@@ -23,7 +23,7 @@ mod prism;
 mod textured;
 use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
 #[doc(hidden)]
-pub use core::{LayoutCache, LayoutStats, ScanlineAtlasStats};
+pub use core::{LayoutCache, LayoutStats, ScanlineAtlasStats, ScanlineGeometryStats};
 #[doc(hidden)]
 pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
 use solidcraft_geom::{MeshGeom, UnitVec3};
@@ -1734,7 +1734,7 @@ impl ImageExecutor for Executor {
         } else {
             LIMITS.max_scratch_bytes
         };
-        limit.saturating_sub(self.gpu.atlas_reserve_bytes())
+        limit.saturating_sub(self.gpu.scanline_reserve_bytes())
     }
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         Ok(ExecutorDescriptor {
@@ -2061,7 +2061,8 @@ impl ImageExecutor for Executor {
         } else {
             0
         };
-        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes;
+        let preparation_bytes =
+            triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes + self.gpu.threaded_reserve_bytes(triangles);
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         let estimated_total_bytes = geometry_bytes

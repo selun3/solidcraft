@@ -206,6 +206,7 @@ fn main() -> R<()> {
     let mapped_plan = FilmPlan::with_tile(mapped.width, mapped.height, 1, [31, 17])?;
     let first = render(Some(&mut session), &s0, &mapped, mapped_options, mapped_plan, &out.join("atlas-first.exr"))?;
     let stats_first = session.atlas_stats();
+    let geometry_first = session.geometry_stats();
     assert_eq!(render(Some(&mut session), &s0, &mapped, mapped_options, mapped_plan, &out.join("atlas-repeat.exr"))?, first);
     if let Some(first) = stats_first {
         let repeated = session.atlas_stats().ok_or("atlas stats absent")?;
@@ -213,6 +214,15 @@ fn main() -> R<()> {
         assert_eq!(repeated.full_uploads, 1);
         assert_eq!(repeated.reused_buffers, 1);
         assert_eq!(first.uploaded_bytes, repeated.uploaded_bytes);
+    }
+    if let Some(first) = geometry_first {
+        let repeat = session.geometry_stats().ok_or("geometry stats absent")?;
+        for (before, after) in [(first.triangles, repeat.triangles), (first.bvh, repeat.bvh)] {
+            assert_eq!(before.full_uploads, after.full_uploads);
+            assert_eq!(before.uploaded_bytes, after.uploaded_bytes);
+            assert_eq!(after.reused_buffers, before.reused_buffers + 1);
+        }
+        println!("geometry exact repeat: zero additional logical upload bytes");
     }
     mapped.camera.target = Vec3::new(1., 0., 0.);
     mapped.textures = Some(mapped_texture(40)?);
@@ -228,6 +238,19 @@ fn main() -> R<()> {
         println!("atlas logical bytes full={} delta={}", first.uploaded_bytes, delta);
     }
 
-    println!("qualified: 6 exact scanline outputs, device reuse, geometry/camera/seed change, cancellation, sink failure and recovery");
+    if let Some(first) = geometry_first {
+        let changed = session.geometry_stats().ok_or("geometry stats absent after change")?;
+        assert_eq!(changed.triangles.reused_buffers, first.triangles.reused_buffers + 2);
+        assert_eq!(changed.bvh.reused_buffers, first.bvh.reused_buffers + 2);
+        let delta = changed.triangles.uploaded_bytes + changed.bvh.uploaded_bytes - first.triangles.uploaded_bytes - first.bvh.uploaded_bytes;
+        assert!(delta > 0);
+        println!("geometry logical changed bytes={delta}");
+    }
+    let conversions = session.threaded_conversions();
+    let enabled = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").as_deref() == Some(std::ffi::OsStr::new("1"));
+    assert_eq!(conversions, if enabled { 5 } else { 0 }, "threaded route activation, not fallback");
+    println!("threaded conversions={conversions}");
+    println!("qualified: exact scanline outputs, device reuse, geometry/camera/seed change, cancellation, sink failure and recovery");
+
     Ok(())
 }

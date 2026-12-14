@@ -136,6 +136,9 @@ byte-identical and is not promoted.
 
 ## Sequence and full validation follow-up
 
+[Canonical-order threaded BVH and bounded geometry storage](../penumbra-threaded-bvh/README.md) are implemented. Actual-source native Radeon dense A/B/B/A: 11 output files per arm identical, five active conversions on the retained session, zero logical repeated geometry upload; warm process wall 1.001→0.751 s, increased peak RSS, not a representative 4K result. Threaded-requested optical A/B: 32 crossing + 12 absorbing files exact, activation counter not exposed in those examples. Historical near-first timing and source preserved; no general activation. Matrix expanded to 1,120 planned processes per cache mode.
+
+
 [Implementation and exact-source checks](../penumbra-validation/SEQUENCE.md) · [Staged validation protocol and runner](../penumbra-validation/README.md). Replay/RT prerequisites, negative indirect evidence and #19 ownership remain explicit. No hosted CI or installed-build claim.
 
 ## Reproduction / reporting contract

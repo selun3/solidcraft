@@ -85,6 +85,17 @@ impl LinearScanlineSession {
         self.gpu.as_ref().and_then(|gpu| gpu.atlas_stats())
     }
 
+    /// Logical geometry upload counters on the current session device.
+    #[doc(hidden)]
+    pub fn geometry_stats(&self) -> Option<ScanlineGeometryStats> {
+        self.gpu.as_ref().and_then(|gpu| gpu.geometry_stats())
+    }
+    /// Successful canonical threaded conversions on the current device.
+    #[doc(hidden)]
+    pub fn threaded_conversions(&self) -> u64 {
+        self.gpu.as_ref().map_or(0, |gpu| gpu.threaded_conversions())
+    }
+
     pub fn render(
         &mut self,
         scene: &ProductScene,
@@ -127,6 +138,9 @@ impl LinearScanlineSession {
                 let mut device = Device::open_normal().map_err(device_error)?;
                 if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_SCANLINE_ATLAS").as_deref() == Some(std::ffi::OsStr::new("1")) {
                     device.enable_scanline_atlas();
+                }
+                if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_SCANLINE_GEOMETRY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    device.enable_scanline_geometry();
                 }
                 let gpu = Arc::new(device);
                 self.gpu = Some(gpu.clone());

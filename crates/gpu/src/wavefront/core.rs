@@ -2,7 +2,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -493,8 +493,10 @@ use pipeline_cache::{PipelineCache, Pipelines};
 mod atlas_delta;
 #[path = "scanline_atlas.rs"]
 mod scanline_atlas;
-pub use scanline_atlas::ScanlineAtlasStats;
-use scanline_atlas::{AtlasEntry, ScanlineAtlas};
+use scanline_atlas::{AtlasEntry, ScanlineAtlas, ScanlineGeometry};
+pub use scanline_atlas::{ScanlineAtlasStats, ScanlineGeometryStats};
+#[path = "threaded_bvh.rs"]
+mod threaded_bvh;
 
 pub(super) struct Device {
     importance_lights: bool,
@@ -504,6 +506,9 @@ pub(super) struct Device {
     healthy: Arc<AtomicBool>,
     pipelines: PipelineCache,
     scanline_atlas: Option<ScanlineAtlas>,
+    scanline_geometry: Option<ScanlineGeometry>,
+    threaded_bvh: bool,
+    threaded_conversions: AtomicU64,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
@@ -576,6 +581,9 @@ impl Device {
             healthy,
             pipelines: PipelineCache::default(),
             scanline_atlas: None,
+            scanline_geometry: None,
+            threaded_conversions: AtomicU64::new(0),
+            threaded_bvh: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").as_deref() == Some(std::ffi::OsStr::new("1")),
             importance_lights: false,
             occlusion_hint: false,
             benchmark_panels: None,
@@ -585,11 +593,25 @@ impl Device {
     pub(super) fn enable_scanline_atlas(&mut self) {
         self.scanline_atlas = Some(ScanlineAtlas::default());
     }
+    pub(super) fn enable_scanline_geometry(&mut self) {
+        self.scanline_geometry = Some(ScanlineGeometry::default());
+    }
+    pub(super) fn geometry_stats(&self) -> Option<ScanlineGeometryStats> {
+        self.scanline_geometry.as_ref().map(ScanlineGeometry::stats)
+    }
+    pub(super) fn threaded_conversions(&self) -> u64 {
+        self.threaded_conversions.load(Ordering::Relaxed)
+    }
     pub(super) fn atlas_stats(&self) -> Option<ScanlineAtlasStats> {
         self.scanline_atlas.as_ref().map(ScanlineAtlas::stats)
     }
-    pub(super) fn atlas_reserve_bytes(&self) -> u64 {
-        if self.scanline_atlas.is_some() { scanline_atlas::RESERVE_BYTES } else { 0 }
+    pub(super) fn threaded_reserve_bytes(&self, triangles: u64) -> u64 {
+        if self.threaded_bvh { threaded_bvh::reserve_bytes(triangles) } else { 0 }
+    }
+    pub(super) fn scanline_reserve_bytes(&self) -> u64 {
+        let atlas = if self.scanline_atlas.is_some() { scanline_atlas::RESERVE_BYTES } else { 0 };
+        let geometry = if self.scanline_geometry.is_some() { scanline_atlas::GEOMETRY_RESERVE_BYTES } else { 0 };
+        atlas + geometry
     }
     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
@@ -821,6 +843,7 @@ pub(super) struct Run {
     odd: wgpu::BindGroup,
     pipelines: Arc<Pipelines>,
     atlas_lease: Option<AtlasEntry>,
+    geometry_leases: (Option<AtlasEntry>, Option<AtlasEntry>),
     depth: u32,
     pixels: u32,
     adaptive: Option<Arc<[u8]>>,
@@ -857,7 +880,8 @@ impl Run {
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
-        let (geo, node) = match layout {
+        let triangle_count = geometry.len();
+        let (geo, mut node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
         };
@@ -958,6 +982,17 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
+        let source = if gpu.threaded_bvh
+            && let Some(rewritten) = threaded_bvh::shader(&source)
+            && let Some(converted) = threaded_bvh::convert(&node, triangle_count)
+        {
+            node = converted;
+            gpu.threaded_conversions.fetch_add(1, Ordering::Relaxed);
+            log::debug!("Penumbra canonical threaded BVH active");
+            std::borrow::Cow::Owned(rewritten)
+        } else {
+            source
+        };
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
@@ -968,11 +1003,16 @@ impl Run {
         let miss = cached.is_none();
         let pipelines = cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, &source, binding_count)));
         use wgpu::BufferUsages as B;
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage: B| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+        };
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
-        let triangles = init("triangles", &geo, B::STORAGE);
-        let bvh = init("nodes", &node, B::STORAGE);
+        let ((triangles, triangle_lease), (bvh, bvh_lease)) = if let Some(cache) = &gpu.scanline_geometry {
+            (cache.triangles.prepare(device, &gpu.queue, geo), cache.bvh.prepare(device, &gpu.queue, node))
+        } else {
+            ((init("triangles", &geo, B::STORAGE), None), (init("nodes", &node, B::STORAGE), None))
+        };
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
@@ -1025,6 +1065,7 @@ impl Run {
             odd,
             pipelines,
             atlas_lease,
+            geometry_leases: (triangle_lease, bvh_lease),
             pixels,
             depth,
             adaptive,
@@ -1036,6 +1077,7 @@ impl Run {
     /// every row. Do not return an atlas on cancellation or setup failure.
     pub(super) fn finish_scanlines(mut self) {
         let lease = self.atlas_lease.take();
+        let (triangle_lease, bvh_lease) = (self.geometry_leases.0.take(), self.geometry_leases.1.take());
         let gpu = self.gpu.clone();
         drop(self);
         if gpu.available()
@@ -1043,6 +1085,16 @@ impl Run {
             && let Some(entry) = lease
         {
             cache.publish(entry);
+        }
+        if gpu.available()
+            && let Some(cache) = &gpu.scanline_geometry
+        {
+            if let Some(entry) = triangle_lease {
+                cache.triangles.publish(entry);
+            }
+            if let Some(entry) = bvh_lease {
+                cache.bvh.publish(entry);
+            }
         }
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.

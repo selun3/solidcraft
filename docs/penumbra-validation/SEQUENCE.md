@@ -1,5 +1,8 @@
 # Bounded sequence optimization implementation
 
+**Follow-up:** [native threaded BVH and geometry residency qualification](../penumbra-threaded-bvh/README.md) supersedes the original uncompiled status for the tested current-source examples. The atlas borrow-lifetime error was corrected there; full pinned Cargo/CI remains pending.
+
+
 This follow-up to the pipeline residency and parallel preparation rounds
 adds four separable candidates to the existing #15 branch. It does not
 change any saved settings, shader algorithms, installed executable, or

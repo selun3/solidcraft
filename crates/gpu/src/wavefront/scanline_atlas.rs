@@ -24,14 +24,31 @@ pub struct ScanlineAtlasStats {
     pub reused_buffers: u64,
     pub uploaded_bytes: u64,
 }
-#[derive(Default)]
 pub(super) struct ScanlineAtlas {
+    cap_bytes: usize,
+    label: &'static str,
     idle: Mutex<Option<AtlasEntry>>,
     full_uploads: AtomicU64,
     reused_buffers: AtomicU64,
     uploaded_bytes: AtomicU64,
 }
+impl Default for ScanlineAtlas {
+    fn default() -> Self {
+        Self::new(CAP_BYTES, "scanline planar atlas")
+    }
+}
 impl ScanlineAtlas {
+    fn new(cap_bytes: usize, label: &'static str) -> Self {
+        Self {
+            cap_bytes,
+            label,
+            idle: Mutex::new(None),
+            full_uploads: AtomicU64::new(0),
+            reused_buffers: AtomicU64::new(0),
+            uploaded_bytes: AtomicU64::new(0),
+        }
+    }
+
     pub(super) fn stats(&self) -> ScanlineAtlasStats {
         ScanlineAtlasStats {
             full_uploads: self.full_uploads.load(Ordering::Relaxed),
@@ -53,10 +70,10 @@ impl ScanlineAtlas {
 
     pub(super) fn prepare(&self, device: &Device, queue: &Queue, bytes: Vec<u8>) -> (Buffer, Option<AtlasEntry>) {
         let old = self.idle.lock().ok().and_then(|mut slot| slot.take());
-        let eligible = !bytes.is_empty() && bytes.capacity() <= CAP_BYTES && bytes.len().is_multiple_of(4);
+        let eligible = !bytes.is_empty() && bytes.capacity() <= self.cap_bytes && bytes.len().is_multiple_of(4);
         let create = || {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("scanline planar atlas"),
+                label: Some(self.label),
                 contents: &bytes,
                 usage: if eligible { B::STORAGE | B::COPY_DST } else { B::STORAGE },
             })
@@ -94,5 +111,31 @@ impl ScanlineAtlas {
         if let Ok(mut idle) = self.idle.lock() {
             *idle = Some(entry);
         }
+    }
+}
+
+// Independent geometry pair; at most one idle buffer of each kind. Both
+// are removed before a new Run and returned only on successful delivery.
+// Unlike the historical RT experiment, no TLAS or uncertain identity is used.
+const TRIANGLE_CAP: usize = 16 << 20;
+const BVH_CAP: usize = 4 << 20;
+pub(super) const GEOMETRY_RESERVE_BYTES: u64 = 3 * (TRIANGLE_CAP + BVH_CAP) as u64;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanlineGeometryStats {
+    pub triangles: ScanlineAtlasStats,
+    pub bvh: ScanlineAtlasStats,
+}
+pub(super) struct ScanlineGeometry {
+    pub(super) triangles: ScanlineAtlas,
+    pub(super) bvh: ScanlineAtlas,
+}
+impl Default for ScanlineGeometry {
+    fn default() -> Self {
+        Self { triangles: ScanlineAtlas::new(TRIANGLE_CAP, "scanline triangles"), bvh: ScanlineAtlas::new(BVH_CAP, "scanline BVH") }
+    }
+}
+impl ScanlineGeometry {
+    pub(super) fn stats(&self) -> ScanlineGeometryStats {
+        ScanlineGeometryStats { triangles: self.triangles.stats(), bvh: self.bvh.stats() }
     }
 }

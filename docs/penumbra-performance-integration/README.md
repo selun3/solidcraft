@@ -86,6 +86,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Bounded sample batches, sequential scanline device, atlas and direct RGBA8](../penumbra-validation/SEQUENCE.md) are implemented as opt-in or explicit API routes. [Validation protocol and executable dry-run planner](../penumbra-validation/README.md) includes the staged native matrix, remaining research dependencies and manual integration gates.
 
+## Canonical threaded BVH and exact geometry storage
+
+[Implementation, native source qualification and recovered near-first evidence](../penumbra-threaded-bvh/README.md): opt-in stackless canonical order and bounded sequential geometry buffers. Seven isolated tests passed (three benchmarks not run); actual-source native dense 11 files per arm exact, 44 optical output pairs exact with threaded requested. Full pinned Cargo/CI, software and 4K representative tests remain pending. The [runner](../penumbra-validation/run.py) now plans 1,120 native processes per cache mode.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.
