@@ -1,9 +1,13 @@
 //! One native Penumbra image at a time, encoded as an atomic MP4 export.
 //! The live design and CAD timeline are never mutated by this worker.
+#[path = "animation_export_range.rs"]
+mod export_range;
 use crate::SolveApp;
+use export_range::{ExportSpan, MAX_MP4_FRAMES};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{GpuJob, RenderJob, RenderSetup};
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -129,6 +133,7 @@ struct PendingHost {
     design: u64,
     view: u64,
     revision: u64,
+    document: std::sync::Weak<solidcraft_engine::doc::Document>,
     transfer: mpsc::Sender<Result<VideoHost>>,
 }
 
@@ -139,6 +144,10 @@ pub(crate) struct Task {
     pending_host: Option<PendingHost>,
 }
 impl Task {
+    pub(crate) fn preparing(&self) -> bool {
+        self.pending_host.is_some()
+    }
+
     pub(crate) fn cancel(&self) {
         self.control.cancelled.store(true, Ordering::Release);
     }
@@ -188,8 +197,8 @@ impl Drop for Task {
 
 fn validate(path: &Path, size: (u32, u32), frames: usize) -> Result<()> {
     let (w, h) = size;
-    if !(2..=3600).contains(&frames) {
-        return Err("Penumbra video requires 2–3600 frames per export.".into());
+    if !(1..=MAX_MP4_FRAMES).contains(&frames) {
+        return Err("Penumbra video requires 1–3600 frames per export.".into());
     }
     if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
         return Err("MP4 requires even width and height, at least 16 pixels each.".into());
@@ -203,11 +212,30 @@ fn validate(path: &Path, size: (u32, u32), frames: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn open_picker(app: &mut SolveApp, selection: Value, label: &str, frames: usize, options: Options) {
+pub(crate) fn open_picker_in_range(app: &mut SolveApp, selection: Value, label: &str, frames: usize, output: Option<Range<usize>>, options: Options) {
     if !crate::render_workspace::animation_video_available(app) {
         app.set_status(tr!(app, "render.gpu_unavailable").to_string(), true);
         return;
     }
+    open_picker_with(app, selection, label, frames, output, options, crate::render_workspace::request_animation_video_host);
+}
+
+fn open_picker_with(
+    app: &mut SolveApp,
+    selection: Value,
+    label: &str,
+    frames: usize,
+    output: Option<Range<usize>>,
+    options: Options,
+    request_host: impl FnOnce(&mut SolveApp) -> std::result::Result<VideoHost, &'static str> + 'static,
+) {
+    let span = match ExportSpan::new(frames, output) {
+        Ok(span) => span,
+        Err(message) => {
+            app.set_status(message.to_owned(), true);
+            return;
+        }
+    };
     if app.animation_workspace_state.video.is_some() {
         return;
     }
@@ -232,7 +260,7 @@ pub(crate) fn open_picker(app: &mut SolveApp, selection: Value, label: &str, fra
         if app.animation_workspace_state.video.is_some() {
             return;
         }
-        let job = start(app, selection, path, frames, options, camera);
+        let job = start(app, selection, path, span, options, camera, request_host);
         match job {
             Ok(job) => app.animation_workspace_state.video = Some(job),
             Err(e) => app.set_status(e, true),
@@ -240,10 +268,19 @@ pub(crate) fn open_picker(app: &mut SolveApp, selection: Value, label: &str, fra
     });
 }
 
-fn start(app: &mut SolveApp, selection: Value, path: String, frames: usize, options: Options, camera: solidcraft_viewport::Camera) -> Result<Task> {
+fn start(
+    app: &mut SolveApp,
+    selection: Value,
+    path: String,
+    span: ExportSpan,
+    options: Options,
+    camera: solidcraft_viewport::Camera,
+    request_host: impl FnOnce(&mut SolveApp) -> std::result::Result<VideoHost, &'static str>,
+) -> Result<Task> {
+    let frames = span.output_frames();
     validate(Path::new(&path), options.size, frames)?;
     solidcraft_engine::io::vfs::check(&path).map_err(|e| e.to_string())?;
-    let shared = match crate::render_workspace::request_animation_video_host(app) {
+    let shared = match request_host(app) {
         Ok(host) => Some(host),
         Err("render.gpu_path_preparing") => {
             app.set_status(tr!(app, "render.gpu_path_preparing").to_owned(), false);
@@ -253,8 +290,13 @@ fn start(app: &mut SolveApp, selection: Value, path: String, frames: usize, opti
     };
     let mut source = app.session.scratch();
     let (transfer, receiver) = mpsc::channel();
-    let pending_host =
-        shared.is_none().then(|| PendingHost { design: app.session.uid, view: app.docs.views.active().id, revision: app.session.revision, transfer });
+    let pending_host = shared.is_none().then(|| PendingHost {
+        design: app.session.uid,
+        view: app.docs.views.active().id,
+        revision: app.session.revision,
+        document: Arc::downgrade(&app.session.doc),
+        transfer,
+    });
     let scope = solidcraft_engine::io::vfs::current_scope();
     let control = Arc::new(JobControl::default());
     let worker = control.clone();
@@ -265,7 +307,7 @@ fn start(app: &mut SolveApp, selection: Value, path: String, frames: usize, opti
                 worker.wait_at_boundary()?;
                 let host = shared.map_or_else(|| await_video_host(&receiver, &worker), Ok)?;
                 source.register_render_job_host(host).map_err(|e| e.to_string())?;
-                encode(&mut source, &selection, Path::new(&path), frames, &options, camera, &worker)?;
+                encode(&mut source, &selection, Path::new(&path), span, &options, camera, &worker)?;
                 Ok(path)
             });
             let _ = tx.send(outcome);
@@ -282,7 +324,10 @@ fn await_video_host(receiver: &mpsc::Receiver<Result<VideoHost>>, worker: &JobCo
                 worker.wait_at_boundary()?;
                 return outcome;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Penumbra video preparation stopped.".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                check(&worker.cancelled)?;
+                return Err("Penumbra video preparation stopped.".into());
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
@@ -294,6 +339,21 @@ pub(crate) fn poll_host(app: &mut SolveApp, ctx: &egui::Context) {
     poll_host_with(app, ctx, crate::render_workspace::request_animation_video_host);
 }
 
+/// Drain the result in every workspace, including after switching documents.
+pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    poll_host(app, ctx);
+    if let Some(result) = app.animation_workspace_state.video.as_ref().and_then(Task::poll) {
+        app.animation_workspace_state.video = None;
+        match result {
+            Ok(path) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
+            Err(error) => app.set_status(error, true),
+        }
+        ctx.request_repaint();
+    } else if app.animation_workspace_state.video.is_some() {
+        ctx.request_repaint_after(POLL);
+    }
+}
+
 fn poll_host_with(app: &mut SolveApp, ctx: &egui::Context, request_host: impl FnOnce(&mut SolveApp) -> std::result::Result<VideoHost, &'static str>) {
     let Some(pending) = app.animation_workspace_state.video.as_mut().and_then(|task| task.pending_host.take()) else {
         return;
@@ -302,7 +362,11 @@ fn poll_host_with(app: &mut SolveApp, ctx: &egui::Context, request_host: impl Fn
     if task.control.cancelled() {
         return;
     }
-    let outcome = if pending.design != app.session.uid || pending.view != app.docs.views.active().id || pending.revision != app.session.revision {
+    let outcome = if pending.design != app.session.uid
+        || pending.view != app.docs.views.active().id
+        || pending.revision != app.session.revision
+        || !pending.document.ptr_eq(&Arc::downgrade(&app.session.doc))
+    {
         Err("The animation source changed. Reopen Export from the intended design.".into())
     } else {
         match request_host(app) {
@@ -373,7 +437,7 @@ fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraf
 
 /// Place the preset-generated floor once for the exact exported poses. An
 /// authored stage (Scene lighting) is not part of this automatic adjustment.
-fn fit_studio_ground(source: &solidcraft_engine::Session, motion: &Value, frames: usize, request: &mut Value, control: &JobControl) -> Result<()> {
+fn fit_studio_ground(source: &solidcraft_engine::Session, motion: &Value, span: ExportSpan, request: &mut Value, control: &JobControl) -> Result<()> {
     use solidcraft_engine::{geom::Aabb3, render::stage::Stage};
 
     let mut setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|error| error.to_string())?;
@@ -385,8 +449,8 @@ fn fit_studio_ground(source: &solidcraft_engine::Session, motion: &Value, frames
     source
         .visit_animation_poses(
             motion,
-            frames + 1,
-            0..frames,
+            span.solver_pose_count(),
+            span.output(),
             || control.wait_at_boundary().is_err(),
             |index, pose| {
                 let subject = solidcraft_engine::product_scene::extract(pose)
@@ -458,15 +522,16 @@ fn encode(
     source: &mut solidcraft_engine::Session,
     motion: &Value,
     path: &Path,
-    frames: usize,
+    span: ExportSpan,
     options: &Options,
     camera: solidcraft_viewport::Camera,
     control: &JobControl,
 ) -> Result<()> {
+    let frames = span.output_frames();
     validate(path, options.size, frames)?;
     let mut request = plan(source, options, camera)?;
     if options.environment.is_some() {
-        fit_studio_ground(source, motion, frames, &mut request, control)?;
+        fit_studio_ground(source, motion, span, &mut request, control)?;
     }
     let workspace = Workspace::new(path.parent().ok_or("Missing video destination directory.")?)?;
     let output = workspace.0.join("movie.mp4");
@@ -507,14 +572,15 @@ fn encode(
     // The editor timeline has an inclusive endpoint; the video's exact duration uses [0, frames).
     let rendered = source.visit_animation_poses(
         motion,
-        frames + 1,
-        0..frames,
+        span.solver_pose_count(),
+        span.output(),
         || control.cancelled(),
         |i, pose| {
             let (frame, elapsed) =
                 png(pose, &request, control).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1)))?;
             input.write_all(frame.png()).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: FFmpeg input: {e}", i + 1)))?;
-            control.complete_frame(i, elapsed);
+            let output_index = span.output_index(i).ok_or_else(|| solidcraft_engine::EngineError::Other("Frame outside export range.".into()))?;
+            control.complete_frame(output_index, elapsed);
             // Park only after the current frame has reached the encoder.
             // A requested pause never discards a completed frame.
             control.wait_at_boundary().map_err(solidcraft_engine::EngineError::Other)?;
@@ -583,12 +649,12 @@ mod tests {
         use solidcraft_engine::render::job::CancelToken;
         let (source, motion, camera, options) = swinging_studio_fixture();
         let source_doc = source.doc.clone();
-        let frames = 16;
+        let span = ExportSpan::new(16, Some(4..16)).unwrap();
         let control = JobControl::default();
         let mut scratch = source.scratch();
         let mut request = plan(&mut scratch, &options, camera).unwrap();
         let original: RenderSetup = serde_json::from_value(request["settings"].clone()).unwrap();
-        fit_studio_ground(&scratch, &motion, frames, &mut request, &control).unwrap();
+        fit_studio_ground(&scratch, &motion, span, &mut request, &control).unwrap();
         let fitted: RenderSetup = serde_json::from_value(request["settings"].clone()).unwrap();
         let ground = |setup: &RenderSetup| setup.stage.iter().find(|panel| panel.id == "studio_ground").unwrap().clone();
         assert!(ground(&fitted).center_mm[2] < ground(&original).center_mm[2]);
@@ -603,8 +669,8 @@ mod tests {
         scratch
             .visit_animation_poses(
                 &motion,
-                frames + 1,
-                0..frames,
+                span.solver_pose_count(),
+                span.output(),
                 || false,
                 |_, pose| {
                     let product = solidcraft_engine::product_scene::extract(pose)?;
@@ -620,14 +686,25 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(checks, frames);
+        assert_eq!(checks, span.output_frames());
         assert!(old_floor_failures > 0, "fixture did not reproduce the original failure");
+        let full = ExportSpan::new(16, None).unwrap();
+        let mut full_request = plan(&mut source.scratch(), &options, camera).unwrap();
+        fit_studio_ground(&scratch, &motion, full, &mut full_request, &control).unwrap();
+        let full_fitted: RenderSetup = serde_json::from_value(full_request["settings"].clone()).unwrap();
+        assert!(ground(&full_fitted).center_mm[2] <= ground(&fitted).center_mm[2]);
+        let first = ExportSpan::new(16, Some(0..4)).unwrap();
+        let mut trimmed = plan(&mut source.scratch(), &options, camera).unwrap();
+        fit_studio_ground(&scratch, &motion, first, &mut trimmed, &control).unwrap();
+        let trimmed: RenderSetup = serde_json::from_value(trimmed["settings"].clone()).unwrap();
+        assert_eq!(ground(&trimmed), ground(&original));
+        assert!(ground(&trimmed).center_mm[2] > ground(&fitted).center_mm[2]);
         assert!(Arc::ptr_eq(&source_doc, &source.doc));
 
         let cancelled = JobControl::default();
         cancelled.cancelled.store(true, Ordering::Release);
         let before = request.clone();
-        assert!(fit_studio_ground(&scratch, &motion, frames, &mut request, &cancelled).is_err());
+        assert!(fit_studio_ground(&scratch, &motion, span, &mut request, &cancelled).is_err());
         assert_eq!(request, before);
     }
 
@@ -637,21 +714,43 @@ mod tests {
         let (mut source, motion, camera, options) = swinging_studio_fixture();
         source.register_render_job_host(crate::render_workspace::animation_video_new_host().unwrap()).unwrap();
         let doc = source.doc.clone();
-        let output = Workspace::new(&std::env::temp_dir()).unwrap();
-        let path = output.0.join("movie.mp4");
-        let frames = 16;
-        let control = JobControl::default();
-        encode(&mut source.scratch(), &motion, &path, frames, &options, camera, &control).unwrap();
-        assert_eq!(control.snapshot().done, frames);
-        assert!(Arc::ptr_eq(&doc, &source.doc));
-        let probe = Command::new("ffprobe")
-            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,nb_frames,r_frame_rate,width,height", "-of", "json"])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(probe.status.success());
-        let meta: Value = serde_json::from_slice(&probe.stdout).unwrap();
-        assert_eq!(meta["streams"][0], json!({"codec_name":"h264","nb_frames":"16","r_frame_rate":"24/1","width":160,"height":90}));
+        for (span, expected) in [(ExportSpan::new(16, None).unwrap(), 16), (ExportSpan::new(16, Some(4..16)).unwrap(), 12)] {
+            let output = Workspace::new(&std::env::temp_dir()).unwrap();
+            let path = output.0.join("movie.mp4");
+            let control = JobControl::default();
+            encode(&mut source.scratch(), &motion, &path, span, &options, camera, &control).unwrap();
+            assert_eq!(control.snapshot().done, expected);
+            assert!(Arc::ptr_eq(&doc, &source.doc));
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=codec_name,nb_read_frames,r_frame_rate,width,height",
+                    "-of",
+                    "json",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let meta: Value = serde_json::from_slice(&probe.stdout).unwrap();
+            assert_eq!(
+                meta["streams"][0],
+                json!({"codec_name":"h264","nb_read_frames":expected.to_string(),"r_frame_rate":"24/1","width":160,"height":90})
+            );
+            let raw = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(raw.status.success());
+            assert_eq!(raw.stdout.len(), expected * 160 * 90);
+        }
     }
 
     #[test]
@@ -702,6 +801,68 @@ mod tests {
         });
     }
 
+    fn wait_export_result(app: &SolveApp) -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let task = app.animation_workspace_state.video.as_ref().expect("export task");
+            if let Some(result) = task.poll() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "export did not drain");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn cold_export_picker_cancel_or_warmup_cancel_never_starts_encoding() {
+        for case in ["picker cancel", "warming cancel", "changed source", "changed document", "host failed"] {
+            let mut h = crate::scenario::Harness::new();
+            let temp = Workspace::new(&std::env::temp_dir()).unwrap();
+            let path = temp.0.join("cold.mp4");
+            let reply = (case != "picker cancel").then(|| path.to_string_lossy().into_owned());
+            h.app.services.pick_save = Some(Box::new(move |name, exts| {
+                assert_eq!(name, "Cold.mp4");
+                assert_eq!(exts, &["mp4"]);
+                Box::pin(std::future::ready(reply.clone()))
+            }));
+            let requests = std::rc::Rc::new(std::cell::Cell::new(0));
+            let calls = requests.clone();
+            let options = Options { size: (160, 90), quality: "Q-001", environment: None, shot: None };
+            open_picker_with(&mut h.app, json!({"study":"Cold"}), "Cold", 3, None, options, move |_| {
+                calls.set(calls.get() + 1);
+                Err("render.gpu_path_preparing")
+            });
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            if case == "picker cancel" {
+                assert_eq!(requests.get(), 0);
+                assert!(h.app.animation_workspace_state.video.is_none());
+            } else {
+                assert_eq!(requests.get(), 1);
+                assert!(h.app.animation_workspace_state.video.as_ref().unwrap().pending_host.is_some());
+                poll_host_with(&mut h.app, &h.ctx, |_| Err("render.gpu_path_preparing"));
+                match case {
+                    "warming cancel" => h.app.animation_workspace_state.video.as_ref().unwrap().cancel(),
+                    "changed source" => h.app.session.revision += 1,
+                    "changed document" => h.app.session = solidcraft_engine::Session::default(),
+                    "host failed" => {}
+                    _ => panic!("unexpected case: {case}"),
+                }
+                poll_host_with(&mut h.app, &h.ctx, |_| {
+                    assert_eq!(case, "host failed", "cancelled/stale exports must not ask for a host");
+                    Err("render.gpu_path_crashed")
+                });
+                let message = wait_export_result(&h.app).unwrap_err();
+                match case {
+                    "warming cancel" => assert!(message.contains("cancelled")),
+                    "changed source" | "changed document" => assert!(message.contains("animation source changed")),
+                    "host failed" => assert_eq!(message, h.app.tr_by_id("render.gpu_path_crashed")),
+                    _ => panic!("unexpected case: {case}"),
+                }
+            }
+            assert!(!path.exists());
+        }
+    }
+
     #[test]
     #[ignore = "native cold Penumbra, save picker, and FFmpeg integration"]
     fn native_public_video_completes_the_first_cold_export() {
@@ -722,7 +883,7 @@ mod tests {
             calls.set(calls.get() + 1);
             Box::pin(std::future::ready(Some(chosen.clone())))
         }));
-        open_picker(&mut h.app, selection, "Swing", 3, options);
+        open_picker_in_range(&mut h.app, selection, "Swing", 16, Some(4..7), options);
         crate::file_picker::tick(&mut h.app, &h.ctx);
         let task = h.app.animation_workspace_state.video.as_ref().expect("single click retained the chosen export");
         assert!(task.pending_host.is_some(), "test did not exercise a cold host");
@@ -745,12 +906,93 @@ mod tests {
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         let result = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,r_frame_rate,codec_name", "-of", "json"])
-            .arg(path)
+            .arg(&path)
             .output()
             .unwrap();
         assert!(result.status.success());
         let meta: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(meta["streams"][0], json!({"codec_name":"h264","width":160,"height":90,"r_frame_rate":"24/1","nb_frames":"3"}));
+        let raw =
+            Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path).args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]).output().unwrap();
+        assert!(raw.status.success());
+        assert_eq!(raw.stdout.len(), 3 * 160 * 90);
+    }
+
+    #[test]
+    #[ignore = "native fresh Animation UI, Penumbra and FFmpeg integration"]
+    fn native_public_video_first_click_through_export_ribbon() {
+        assert!(crate::animation_workspace::enabled());
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.preferences.ribbon_tabs_only = false;
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            h.app.run("component.create", json!({"name":name})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.ground", json!({"occurrence":"A","grounded":true})).unwrap();
+        h.app.run("joint.create", json!({"type":"slider","a":{"face":[10,5,5]},"b":{"face":[20,5,5]},"name":"Rail"})).unwrap();
+        h.app.run("motion.study", json!({"name":"Slide","steps":6,"keys":[{"joint":"Rail","points":[[0,10],[6,22]]}]})).unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.call("ui.camera", json!({"target":[20,5,5],"distance":95}));
+        let click = |h: &mut crate::scenario::Harness, handle: &str| h.step(&json!({"click":{"handle":handle}})).unwrap();
+        click(&mut h, "ribbon:workspace");
+        click(&mut h, "workspace:menu:animation");
+        click(&mut h, "tab:ANIMATION EXPORT");
+        click(&mut h, "animation:export:backend");
+        click(&mut h, "animation:export:penumbra");
+        click(&mut h, "animation:export:size");
+        click(&mut h, "animation:export:size:720");
+        click(&mut h, "animation:export:quality");
+        click(&mut h, "animation:export:quality:quick");
+        assert!(crate::render_workspace::animation_video_host_not_started(&h.app), "fixture prewarmed the renderer");
+        let doc = h.app.session.doc.clone();
+        let revision = h.app.session.revision;
+        let output = Workspace::new(&std::env::temp_dir()).unwrap();
+        let path = output.0.join("movie.mp4");
+        let chosen = path.to_string_lossy().into_owned();
+        let picked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let calls = picked.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, ext| {
+            assert_eq!(name, "Slide.mp4");
+            assert_eq!(ext, &["mp4"]);
+            calls.set(calls.get() + 1);
+            Box::pin(std::future::ready(Some(chosen.clone())))
+        }));
+        click(&mut h, "animation:export:video");
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while !path.exists() || h.app.animation_workspace_state.video.is_some() {
+            assert!(Instant::now() < deadline, "first click did not finish: {:?}", h.app.status);
+            h.frame();
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(picked.get(), 1);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+        assert_eq!(revision, h.app.session.revision);
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=codec_name,nb_read_frames,r_frame_rate,width,height",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let meta: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(meta["streams"][0], json!({"codec_name":"h264","nb_read_frames":"6","r_frame_rate":"24/1","width":1280,"height":720}));
+        let raw =
+            Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path).args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]).output().unwrap();
+        assert!(raw.status.success());
+        assert_eq!(raw.stdout.len(), 6 * 1280 * 720);
     }
 
     /// Opt in locally: requires FFmpeg/FFprobe and a working Penumbra adapter.
@@ -779,7 +1021,7 @@ mod tests {
             &mut sc,
             &json!({"study":"Slide"}),
             &path,
-            6,
+            ExportSpan::new(6, None).unwrap(),
             &Options { size: (160, 90), quality: "Q-001", environment: None, shot: None },
             camera,
             &control,

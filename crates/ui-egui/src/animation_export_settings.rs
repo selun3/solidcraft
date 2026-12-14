@@ -42,6 +42,11 @@ impl ExportSettings {
         Self { backend: Backend::Cad, size, custom: legacy, quality: 1, environment: None, shot: None, studio_query: String::new(), studios: None }
     }
 
+    #[cfg(test)]
+    pub(crate) fn selected_studio(&self) -> Option<&str> {
+        self.environment.as_deref()
+    }
+
     fn select_backend(&mut self, backend: Backend) {
         self.backend = backend;
     }
@@ -136,23 +141,6 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
                     }
                 });
                 crate::scenario::publish_target("animation:export:quality", response.rect);
-                show_studios(app, ui, id, state);
-                let shot = state.shot.as_deref().map_or_else(|| tr!(app, "animation.workspace.export_current_view"), |name| name);
-                let shot = ui_kit::ellipsize_middle(ui, shot, egui::FontId::default(), 150.0);
-                let response = ui_kit::compact_dropdown_menu(ui, id.with("animation_export_shot"), &shot, |ui| {
-                    if pick(ui, "animation:export:shot:current", tr!(app, "animation.workspace.export_current_view"), state.shot.is_none()) {
-                        state.shot = None;
-                    }
-                    for (name, setup) in &app.session.doc.render.setups {
-                        if !matches!(setup.job, Some(solidcraft_engine::doc::render_settings::RenderJob::GpuPath { .. })) {
-                            continue;
-                        }
-                        if pick(ui, &format!("animation:export:shot:{name}"), name, state.shot.as_ref() == Some(name)) {
-                            state.shot = Some(name.to_owned());
-                        }
-                    }
-                });
-                crate::scenario::publish_target("animation:export:shot", response.rect);
                 let ready = crate::render_workspace::animation_video_available(app);
                 let button = ui_kit::compact_icon_label_button(
                     ui,
@@ -177,14 +165,32 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
                 }
             }
         });
-        if state.custom {
-            let max = state.max_side();
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut state.size.0).range(16..=max).suffix(" px"));
+        ui.horizontal_wrapped(|ui| {
+            if state.backend == Backend::Penumbra {
+                show_studios(app, ui, id, state);
+                let shot = state.shot.as_deref().map_or_else(|| tr!(app, "animation.workspace.export_current_view"), |name| name);
+                let response = ui_kit::bounded_dropdown_menu(ui, id.with("animation_export_shot"), shot, picker_width, |ui| {
+                    if pick(ui, "animation:export:shot:current", tr!(app, "animation.workspace.export_current_view"), state.shot.is_none()) {
+                        state.shot = None;
+                    }
+                    for (name, setup) in &app.session.doc.render.setups {
+                        if !matches!(setup.job, Some(solidcraft_engine::doc::render_settings::RenderJob::GpuPath { .. })) {
+                            continue;
+                        }
+                        if pick(ui, &format!("animation:export:shot:{name}"), name, state.shot.as_ref() == Some(name)) {
+                            state.shot = Some(name.to_owned());
+                        }
+                    }
+                });
+                crate::scenario::publish_target("animation:export:shot", response.rect);
+            }
+            if state.custom {
+                let max = state.max_side();
+                ui_kit::number_field_preserving(ui, &mut state.size.0, 16..=max, 1.0, " px");
                 ui.label("×");
-                ui.add(egui::DragValue::new(&mut state.size.1).range(16..=max).suffix(" px"));
-            });
-        }
+                ui_kit::number_field_preserving(ui, &mut state.size.1, 16..=max, 1.0, " px");
+            }
+        });
         action
     })
     .inner
@@ -250,10 +256,12 @@ fn show_studios(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut Exp
     let title = tr!(app, "render.stage_panels.studios");
     let selection = state.environment.as_deref().map_or_else(
         || tr!(app, "animation.workspace.export_scene"),
-        |key| state.studios.as_deref().unwrap_or_default().iter().find(|studio| studio.id == key).map_or(key, |studio| studio_label(app, studio)),
+        |key| state.studios.as_deref().unwrap_or_default().iter().find(|studio| studio.id == key).map_or(key, |studio| studio.name.as_str()),
     );
-    let response = ui_kit::compact_icon_label_button(ui, title, "render_lighting_presets", true)
+    let caption = ui_kit::ellipsize_middle(ui, &format!("{title} · {selection}"), egui::FontId::default(), 145.0);
+    let response = ui_kit::compact_icon_label_button(ui, &caption, "render_lighting_presets", true)
         .backing_on_hover_text(format!("{}\n{selection}", tr!(app, "render.stage_panels.subtitle_studio")));
+    let opened = response.clicked();
     crate::scenario::publish_target("animation:export:environment", response.rect);
     if response.clicked() && state.studios.as_ref().is_some_and(Vec::is_empty) {
         state.studios = None;
@@ -273,16 +281,34 @@ fn show_studios(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut Exp
             let search =
                 ui_kit::search_field(ui, id.with("animation_studio_search"), &mut state.studio_query, search_hint).backing_on_hover_text(search_hint);
             crate::scenario::publish_target("animation:export:studio-search", search.rect);
+            if opened {
+                search.request_focus();
+            }
             let extent = state.studio_query.char_indices().nth(128).map_or(state.studio_query.len(), |(offset, _)| offset);
             state.studio_query.truncate(extent);
             let query = state.studio_query.trim().to_lowercase();
+            // Match the native catalog name, local aliases and stable IDs.
+            // A unique filtered result can also be chosen with Enter from search.
+            let matches: Vec<_> = state
+                .studios
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|studio| studio_matches(studio, studio_label(app, studio), &query))
+                .collect();
+            if !query.is_empty()
+                && matches.len() == 1
+                && (search.has_focus() || search.lost_focus())
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            {
+                state.environment = Some(matches[0].id.clone());
+                ui.close();
+                return;
+            }
             let mut shown = false;
             egui::ScrollArea::vertical().id_salt(id.with("studio_catalog")).max_height(148.0).show(ui, |ui| {
-                for studio in state.studios.as_deref().unwrap_or_default() {
-                    let label = studio_label(app, studio);
-                    if !studio_matches(studio, label, &query) {
-                        continue;
-                    }
+                for studio in matches {
+                    let label = studio.name.as_str();
                     shown = true;
                     let key = QUICK_ENVIRONMENTS.iter().find(|row| row.2 == studio.id).map_or(studio.id.as_str(), |row| row.0);
                     if pick(ui, &format!("animation:export:environment:{key}"), label, state.environment.as_deref() == Some(studio.id.as_str())) {

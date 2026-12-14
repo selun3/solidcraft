@@ -1,0 +1,42 @@
+{
+  "en": {
+    "animation.help.clear": "Clear the selected export range.",
+    "animation.help.mark": "Mark this time as the start or end of the export range."
+  },
+  "es": {
+    "animation.help.clear": "Borra el intervalo de exportación.",
+    "animation.help.mark": "Marca este punto como inicio o fin del intervalo de exportación."
+  },
+  "ca": {
+    "animation.help.clear": "Neteja l’interval d’exportació.",
+    "animation.help.mark": "Marca l’inici o el final de l’interval d’exportació."
+  },
+  "ar": {
+    "animation.help.clear": "امسح نطاق التصدير المحدد.",
+    "animation.help.mark": "حدّد هذا الوقت بدايةً أو نهايةً لنطاق التصدير."
+  },
+  "he": {
+    "animation.help.clear": "נקו את טווח הייצוא.",
+    "animation.help.mark": "סמנו את ההתחלה או את הסוף של טווח הייצוא."
+  },
+  "ja": {
+    "animation.help.clear": "出力範囲を解除します。",
+    "animation.help.mark": "この時刻を出力範囲の始点または終点に設定します。"
+  },
+  "vi": {
+    "animation.help.clear": "Xóa vùng xuất đã chọn.",
+    "animation.help.mark": "Đánh dấu đầu hoặc cuối vùng xuất tại đây."
+  },
+  "zh": {
+    "animation.help.clear": "清除选定的导出区间。",
+    "animation.help.mark": "将当前时间设置为导出区间的开始或结束。"
+  },
+  "de": {
+    "animation.help.clear": "Ausgewählten Exportbereich löschen.",
+    "animation.help.mark": "Diese Zeit als Anfang oder Ende des Exportbereichs markieren."
+  },
+  "ko": {
+    "animation.help.clear": "선택한 내보내기 범위를 지웁니다.",
+    "animation.help.mark": "현재 시간을 내보내기 범위의 시작 또는 끝으로 표시합니다."
+  }
+}

@@ -1067,7 +1067,7 @@ pub fn sync_backend(app: &mut SolveApp) {
 /// Cooperative work belongs to the frame loop, never to a status/control request. Keep
 /// scheduling frames even after leaving Render so a browser job can finish in Design.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
-    crate::animation_video::poll_host(app, ctx);
+    crate::animation_video::tick(app, ctx);
     library::poll_import(app, ctx);
     if let Some(text) = app.render_workspace.clipboard_text.take() {
         ctx.copy_text(text);
@@ -4326,6 +4326,11 @@ pub(crate) fn request_animation_video_host(app: &mut SolveApp) -> Result<ImageHo
         let _ = app;
         Err("render.gpu_unavailable")
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn animation_video_host_not_started(app: &SolveApp) -> bool {
+    matches!(&app.render_workspace.penumbra_host, PathHost::NotStarted)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
