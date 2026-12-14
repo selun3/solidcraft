@@ -112,7 +112,7 @@ impl TimelinePanel {
         let max_height = (bounds.height() * 0.62).max(header).min(bounds.height());
         let min_height = (header + t.control_height * 2.0).min(max_height);
         let height =
-            if self.minimized { header.min(max_height) } else { self.height.unwrap_or(t.control_height * 6.0).clamp(min_height, max_height) };
+            if self.minimized { header.min(max_height) } else { self.height.unwrap_or(t.control_height * 8.0).clamp(min_height, max_height) };
         let width = if self.floating_origin.is_some() { bounds.width().min(t.form_label_width * 7.5) } else { bounds.width() };
         let origin = self.floating_origin.unwrap_or(egui::pos2(bounds.left(), bounds.bottom() - height));
         let extent = bounds.max - egui::vec2(width, height);
@@ -239,7 +239,7 @@ fn key_bins(tracks: &[KeyTrack<'_>], last: f64, count: usize) -> Vec<Option<f64>
     bins
 }
 
-fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], label: &str) -> Option<f64> {
+fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], label: &str, joint_track: Option<(u64, usize)>) -> Option<f64> {
     let t = Tokens::get();
     let width = ui.available_width();
     if width <= 2.0 * t.space_12 {
@@ -249,8 +249,12 @@ fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], 
     let left = r.left() + t.space_12;
     let right = r.right() - t.space_12;
     let y = r.bottom() - t.space_10;
-    crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, y));
-    crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, y));
+    if let Some((joint, dof)) = joint_track {
+        crate::scenario::publish_target(&format!("animation:tracks:joint:{joint}:{dof}"), r);
+    } else {
+        crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, y));
+        crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, y));
+    }
     // Time increases left to right, including with RTL chrome.
     let x_at = |step: f64| egui::lerp(left..=right, (step / last).clamp(0.0, 1.0) as f32);
     let step_at = |x: f32| f64::from(((x - left) / (right - left)).clamp(0.0, 1.0)) * last;
@@ -262,17 +266,29 @@ fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], 
     let font = egui::FontId::monospace(t.font_small);
     painter.rect_filled(r, t.radius_sm, t.panel);
     painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], egui::Stroke::new(1.0, t.text_dim));
-    let spacing = ruler_spacing(last, right - left);
-    let mut tick = spacing;
-    while tick < last && x_at(tick) < right - t.space_24 * 2.0 {
-        let x = x_at(tick);
-        painter.line_segment([egui::pos2(x, ruler_y + t.space_8), egui::pos2(x, y - t.space_6)], egui::Stroke::new(1.0, t.border));
-        ui_kit::paint_anchored(&painter, egui::pos2(x, ruler_y), egui::Align2::CENTER_CENTER, time_text(tick), font.clone(), t.text_dim);
-        tick += spacing;
-    }
-    if right - left >= 60.0 {
-        ui_kit::paint_anchored(&painter, egui::pos2(left, ruler_y), egui::Align2::LEFT_CENTER, "0", font.clone(), t.text);
-        ui_kit::paint_anchored(&painter, egui::pos2(right, ruler_y), egui::Align2::RIGHT_CENTER, format!("{} s", time_text(last)), font, t.text);
+    if joint_track.is_some() {
+        let title = ui_kit::ellipsize_middle(ui, label, egui::FontId::proportional(t.font_caption), right - left);
+        ui_kit::paint_anchored(
+            &painter,
+            egui::pos2(left, ruler_y),
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(t.font_caption),
+            t.text,
+        );
+    } else {
+        let spacing = ruler_spacing(last, right - left);
+        let mut tick = spacing;
+        while tick < last && x_at(tick) < right - t.space_24 * 2.0 {
+            let x = x_at(tick);
+            painter.line_segment([egui::pos2(x, ruler_y + t.space_8), egui::pos2(x, y - t.space_6)], egui::Stroke::new(1.0, t.border));
+            ui_kit::paint_anchored(&painter, egui::pos2(x, ruler_y), egui::Align2::CENTER_CENTER, time_text(tick), font.clone(), t.text_dim);
+            tick += spacing;
+        }
+        if right - left >= 60.0 {
+            ui_kit::paint_anchored(&painter, egui::pos2(left, ruler_y), egui::Align2::LEFT_CENTER, "0", font.clone(), t.text);
+            ui_kit::paint_anchored(&painter, egui::pos2(right, ruler_y), egui::Align2::RIGHT_CENTER, format!("{} s", time_text(last)), font, t.text);
+        }
     }
 
     let x = x_at(cursor);
@@ -677,11 +693,40 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 }
                             });
                             if state.selected.is_some() {
-                                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &tracks, timeline_label)).inner;
+                                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &tracks, timeline_label, None)).inner;
                                 if let Some(at) = scrub {
                                     state.cursor = at;
                                     state.playing = false;
                                 }
+                            }
+                            if let Some(Clip::Study(id)) = state.selected
+                                && let Some(study) = sources.studies.iter().find(|study| study.id == id)
+                            {
+                                let row_height = t.control_height + t.space_16 + ui.spacing().item_spacing.y;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("native_joint_lanes")
+                                    .max_height(row_height * 3.0)
+                                    .min_scrolled_height(0.0)
+                                    .show_rows(ui, row_height, study.keys.len(), |ui, range| {
+                                        for i in range {
+                                            let Some(key) = study.keys.get(i) else { continue };
+                                            let joint =
+                                                source_doc.joint(key.joint).map_or_else(|| format!("#{}", key.joint), |joint| joint.name.clone());
+                                            let label = format!("{joint} · {}", key.index + 1);
+                                            let seek = ui
+                                                .add_enabled_ui(idle, |ui| {
+                                                    ui.push_id((key.joint, key.index), |ui| {
+                                                        key_lane(ui, last, state.cursor, &[&key.points], &label, Some((key.joint, key.index)))
+                                                    })
+                                                    .inner
+                                                })
+                                                .inner;
+                                            if let Some(at) = seek {
+                                                state.cursor = at;
+                                                state.playing = false;
+                                            }
+                                        }
+                                    });
                             }
                         });
                     steps
