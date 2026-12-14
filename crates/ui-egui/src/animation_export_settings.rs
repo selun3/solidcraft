@@ -68,12 +68,17 @@ fn pick(ui: &mut egui::Ui, target: &str, label: &str, selected: bool) -> bool {
     r.clicked()
 }
 
-pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut ExportSettings, can_export: bool) -> bool {
-    ui_kit::section(ui, id.with("animation_export"), tr!(app, "animation.workspace.export_settings"), true, |ui| {
-        let mut export_cad = false;
+pub(crate) enum Action {
+    Cad,
+}
+
+pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut ExportSettings, can_export: bool) -> Option<Action> {
+    ui.vertical(|ui| {
+        let picker_width = ((ui.available_width() - 112.0) / 4.0).clamp(76.0, 174.0);
+        let mut action = None;
         ui.horizontal_wrapped(|ui| {
             let backend = if state.backend == Backend::Cad { tr!(app, "animation.workspace.export_cad") } else { "Penumbra" };
-            let response = ui_kit::compact_dropdown_menu(ui, id.with("export_backend"), backend, |ui| {
+            let response = ui_kit::bounded_dropdown_menu(ui, id.with("export_backend"), backend, picker_width, |ui| {
                 for (value, label, target) in [
                     (Backend::Cad, tr!(app, "animation.workspace.export_cad"), "animation:export:cad"),
                     (Backend::Penumbra, "Penumbra", "animation:export:penumbra"),
@@ -87,46 +92,35 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
 
             let matched = SIZE_PRESETS.iter().find(|(_, _, size)| !state.custom && *size == Some(state.size));
             let (w, h) = state.size;
-            let name = matched.map_or_else(|| tr!(app, "render.size_custom"), |(_, label, _)| app.tr_by_id(label));
-            let response = ui_kit::compact_dropdown_menu(
-                ui,
-                id.with("export_size"),
-                &format!("{}: {name} · {w} × {h}", tr!(app, "animation.workspace.quick_resolution")),
-                |ui| {
-                    for (key, label, size) in SIZE_PRESETS {
-                        let title = size.map_or_else(|| app.tr_by_id(label).to_owned(), |(w, h)| format!("{} · {w} × {h}", app.tr_by_id(label)));
-                        let max = state.max_side();
-                        let allowed = size.is_none_or(|(w, h)| w <= max && h <= max);
-                        if ui
-                            .add_enabled_ui(allowed, |ui| {
-                                pick(ui, &format!("animation:export:size:{key}"), &title, matched.is_some_and(|(selected, _, _)| *selected == key))
-                            })
-                            .inner
-                        {
-                            state.custom = size.is_none();
-                            if let Some(size) = size {
-                                state.size = size;
-                            }
+            let response = ui_kit::bounded_dropdown_menu(ui, id.with("export_size"), &format!("{w} × {h}"), picker_width, |ui| {
+                for (key, label, size) in SIZE_PRESETS {
+                    let title = size.map_or_else(|| app.tr_by_id(label).to_owned(), |(w, h)| format!("{} · {w} × {h}", app.tr_by_id(label)));
+                    let max = state.max_side();
+                    let allowed = size.is_none_or(|(w, h)| w <= max && h <= max);
+                    if ui
+                        .add_enabled_ui(allowed, |ui| {
+                            pick(ui, &format!("animation:export:size:{key}"), &title, matched.is_some_and(|(selected, _, _)| *selected == key))
+                        })
+                        .inner
+                    {
+                        state.custom = size.is_none();
+                        if let Some(size) = size {
+                            state.size = size;
                         }
                     }
-                },
-            );
+                }
+            });
             crate::scenario::publish_target("animation:export:size", response.rect);
 
             if state.backend == Backend::Penumbra {
                 let quality = app.tr_by_id(QUICK_QUALITIES[state.quality].1);
-                let response = ui_kit::compact_dropdown_menu(
-                    ui,
-                    id.with("export_quality"),
-                    &format!("{}: {quality}", tr!(app, "render.output_quality")),
-                    |ui| {
-                        for (i, (key, label)) in QUICK_QUALITIES.into_iter().enumerate() {
-                            if pick(ui, &format!("animation:export:quality:{key}"), app.tr_by_id(label), state.quality == i) {
-                                state.quality = i;
-                            }
+                let response = ui_kit::bounded_dropdown_menu(ui, id.with("export_quality"), quality, picker_width, |ui| {
+                    for (i, (key, label)) in QUICK_QUALITIES.into_iter().enumerate() {
+                        if pick(ui, &format!("animation:export:quality:{key}"), app.tr_by_id(label), state.quality == i) {
+                            state.quality = i;
                         }
-                    },
-                );
+                    }
+                });
                 crate::scenario::publish_target("animation:export:quality", response.rect);
                 show_studios(app, ui, id, state);
             } else {
@@ -137,7 +131,9 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
                     can_export && state.accepts_cad_size(),
                 );
                 crate::scenario::publish_target("animation:export:viewport", button.rect);
-                export_cad = button.clicked();
+                if button.clicked() {
+                    action = Some(Action::Cad);
+                }
             }
         });
         if state.custom {
@@ -153,9 +149,9 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
             crate::scenario::publish_handle("animation:export:pending", ui.cursor().min);
             ui_kit::text(ui, tr!(app, "animation.workspace.export_penumbra_unavailable"), ui_kit::Text::Note("animation:export:unavailable"));
         }
-        export_cad
+        action
     })
-    .unwrap_or(false)
+    .inner
 }
 
 const STUDIO_LIMIT: usize = 128;
@@ -220,7 +216,7 @@ fn show_studios(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut Exp
         || tr!(app, "animation.workspace.export_scene"),
         |key| state.studios.as_deref().unwrap_or_default().iter().find(|studio| studio.id == key).map_or(key, |studio| studio_label(app, studio)),
     );
-    let response = ui_kit::compact_icon_label_button(ui, title, "render_scene", true)
+    let response = ui_kit::compact_icon_label_button(ui, title, "render_lighting_presets", true)
         .backing_on_hover_text(format!("{}\n{selection}", tr!(app, "render.stage_panels.subtitle_studio")));
     crate::scenario::publish_target("animation:export:environment", response.rect);
     if response.clicked() && state.studios.as_ref().is_some_and(Vec::is_empty) {

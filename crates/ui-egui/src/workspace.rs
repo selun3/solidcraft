@@ -152,7 +152,7 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     let home = crate::documents::view_workspace(view.kind);
     let current_workspace = if drawing_tab(&app.ui.tab) {
         "DRAWING LAYOUT"
-    } else if app.ui.tab == "ANIMATION" {
+    } else if crate::animation_workspace::ribbon_tab(&app.ui.tab) {
         "ANIMATION"
     } else if render_tab(&app.ui.tab) {
         "RENDER"
@@ -163,8 +163,8 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     if let Some((tab, context, back)) = remembered.filter(|(tab, _, _)| match view.kind {
         ViewKind::Sheet => drawing_tab(tab),
         ViewKind::Render => render_tab(tab),
-        ViewKind::Animation if crate::animation_workspace::available(app) => tab == "ANIMATION",
-        _ => !drawing_tab(tab) && !render_tab(tab) && tab != "ANIMATION",
+        ViewKind::Animation if crate::animation_workspace::available(app) => crate::animation_workspace::ribbon_tab(tab),
+        _ => !drawing_tab(tab) && !render_tab(tab) && !crate::animation_workspace::ribbon_tab(tab),
     }) {
         app.ui.tab = tab;
         app.ui.ribbon_context = context;
@@ -343,8 +343,8 @@ fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), Str
             let matches = match kind {
                 ViewKind::Sheet => drawing_tab(&app.ui.tab),
                 ViewKind::Render => render_tab(&app.ui.tab),
-                ViewKind::Animation => app.ui.tab == "ANIMATION",
-                _ => !drawing_tab(&app.ui.tab) && !render_tab(&app.ui.tab) && app.ui.tab != "ANIMATION",
+                ViewKind::Animation => crate::animation_workspace::ribbon_tab(&app.ui.tab),
+                _ => !drawing_tab(&app.ui.tab) && !render_tab(&app.ui.tab) && !crate::animation_workspace::ribbon_tab(&app.ui.tab),
             };
             if !matches {
                 apply_focused_view(app, &view)?;

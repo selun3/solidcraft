@@ -91,6 +91,7 @@ pub(crate) struct State {
     owner: Option<(u64, u64)>,
     selected: Option<Clip>,
     export: ExportSettings,
+    ribbon_export: Option<(u64, Clip, animation_export_settings::Action)>,
     back: bool,
     cursor: f64,
     playing: bool,
@@ -470,62 +471,42 @@ fn timeline_bounds(mut bounds: egui::Rect, left_panels: &[egui::Rect], gap: f32)
     bounds
 }
 
-/// Document-space card slot, below the current compass rather than over it.
-fn export_card_bounds(free: egui::Rect, axis: egui::Rect, gap: f32, min_height: f32) -> Option<egui::Rect> {
-    let right = free.right() - gap;
-    let left = (right - 232.0).max(free.left() + gap);
-    let mut bounds = egui::Rect::from_min_max(egui::pos2(left, free.top() + gap), egui::pos2(right, free.bottom() - gap));
-    if axis.is_positive() && axis.intersects(bounds) {
-        bounds.min.y = axis.bottom() + gap;
-    }
-    (bounds.is_finite() && bounds.width() >= 96.0 && bounds.height() >= min_height).then_some(bounds)
+pub(crate) const EXPORT_TAB: &str = "ANIMATION EXPORT";
+
+pub(crate) fn ribbon_tab(tab: &str) -> bool {
+    matches!(tab, "ANIMATION" | EXPORT_TAB)
 }
 
-fn show_viewport_export(
-    app: &mut SolveApp,
-    ui: &mut egui::Ui,
-    id: egui::Id,
-    viewport: egui::Rect,
-    state: &mut ExportSettings,
-    enabled: bool,
-) -> bool {
-    let t = Tokens::get();
-    let free = crate::shell::workspace_content(app, viewport);
-    let free = timeline_bounds(free, &crate::shell::left_panels(app), t.space_8);
-    let free = crate::shell::bottom_readout_rect(app, free);
-    let compass = crate::viewport::axis_rect(app, viewport);
-    let ctx = ui.ctx().clone();
-    let card = export_card_bounds(free, compass, t.space_8, t.control_height + 2.0 * t.space_8 + 2.0).map(|bounds| {
-        let container = ui_kit::Container::floating_card(ui_kit::Surface::Panel);
-        let frame = container.frame(&ctx, t.dialog_body, crate::frame::Side::Right).inner_margin(t.space_8);
-        let inset = 2.0 * (t.space_8 + frame.stroke.width);
-        let shown = container
-            .area(id.with("animation_export_card"))
-            .order(egui::Order::Middle)
-            .fixed_pos(bounds.min)
-            .constrain_to(bounds)
-            .default_size(bounds.size())
-            .movable(false)
-            .fade_in(false)
-            .show(&ctx, |ui| {
-                container
-                    .show_frame(ui, frame, bounds, |ui| {
-                        let width = (bounds.width() - inset).max(0.0);
-                        ui.set_width(width);
-                        egui::ScrollArea::vertical()
-                            .id_salt(id.with("animation_export_scroll"))
-                            .auto_shrink([false, true])
-                            .max_height((bounds.height() - inset).max(0.0))
-                            .show(ui, |ui| animation_export_settings::show(app, ui, id, state, enabled))
-                            .inner
-                    })
-                    .inner
-            });
-        crate::scenario::publish_rect("animation:export:card", shown.response.rect);
-        shown
-    });
-    crate::shell::register_panel(app, "animation:export:card", card.as_ref().map(|card| card.response.rect));
-    card.is_some_and(|card| card.inner)
+/// Render the controls in the shared Export tab, not in a second viewport
+/// overlay. The animation workspace consumes the click after revalidating its
+/// pose, revision, owner, and playback state.
+pub(crate) fn export_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
+    if !rect.is_positive() {
+        return;
+    }
+    let owner = (app.session.uid, app.docs.views.active().id);
+    let mut state = std::mem::take(&mut app.animation_workspace_state);
+    state.enter_owner(owner, app.preferences.animation_legacy_export_resolution);
+    let sources = &app.session.doc.assembly;
+    let clip = state
+        .selected
+        .filter(|clip| match clip {
+            Clip::Study(id) => sources.studies.iter().any(|entry| entry.id == *id),
+            Clip::Exploded(id) => sources.exploded.iter().any(|entry| entry.id == *id),
+        })
+        .or_else(|| {
+            sources.studies.first().map(|study| Clip::Study(study.id)).or_else(|| sources.exploded.first().map(|view| Clip::Exploded(view.id)))
+        });
+    let enabled = actions_enabled(app) && !state.playing && clip.is_some();
+    let scope = ui.scope_id().with(("animation:export:ribbon", owner));
+    let rect = rect.shrink(Tokens::get().space_8);
+    let mut body = ui.new_child(egui::UiBuilder::new().id_salt(scope).max_rect(rect));
+    let action = animation_export_settings::show(app, &mut body, scope, &mut state.export, enabled);
+    if let Some((clip, action)) = clip.zip(action) {
+        state.ribbon_export = Some((app.session.revision, clip, action));
+    }
+    app.animation_workspace_state = state;
+    crate::scenario::publish_rect("animation:export:ribbon", body.min_rect());
 }
 
 /// Join the timeline to the bottom of the measured command ribbon. Only
@@ -903,10 +884,12 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let rect = ui.available_rect_before_wrap();
     let selected = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id));
-    let export_rect = crate::shell::bottom_readout_rect(app, rect);
-    let export = show_viewport_export(app, ui, id, export_rect, &mut state.export, idle && selected.is_some())
-        .then(|| selected.map(|(clip, name)| (clip.selector(state.back), name.clone(), state.export.size)))
-        .flatten();
+    let export = state.ribbon_export.take().and_then(|(revision, clip, action)| {
+        (app.ui.tab == EXPORT_TAB && idle && !state.playing && revision == app.session.revision)
+            .then(|| selected.filter(|(selected, _)| *selected == clip))
+            .flatten()
+            .map(|(_, name)| (action, clip.selector(state.back), name.clone(), state.export.size))
+    });
     // A read-only scratch pose is visible only while drawing this animation canvas.
     // Leaving the view or entering a native tool exposes the real CAD session again.
     app.animation_preview = state.shown.as_ref().and_then(|(key, pose)| {
@@ -918,7 +901,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::viewport::show(app, &mut viewport);
     app.animation_preview = None;
     app.animation_workspace_state = state;
-    if let Some((selector, name, size)) = export {
+    if let Some((animation_export_settings::Action::Cad, selector, name, size)) = export {
         crate::dialogs_motion::export_saved_animation(app, selector, &name, size);
     }
 }
@@ -1051,21 +1034,13 @@ mod tests {
     }
 
     #[test]
-    fn public_animation_layout_clears_the_browser_and_places_cad_export_below_the_compass() {
+    fn public_animation_timeline_clears_the_browser_at_both_widths() {
         let r = |x0, y0, x1, y1| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
         for (width, height) in [(1280.0, 720.0), (900.0, 560.0)] {
             let workspace = r(0.0, 120.0, width, height);
             let browser = r(8.0, 124.0, 258.0, 340.0);
             let timeline = timeline_bounds(workspace, &[browser], 8.0);
             assert_eq!(timeline, r(266.0, 120.0, width, height));
-            let view = r(timeline.left(), 300.0, width, height - 32.0);
-            let compass = r(width - 120.0, 304.0, width, 424.0);
-            let export = export_card_bounds(view, compass, 8.0, 44.0).unwrap();
-            assert!(view.contains_rect(export));
-            assert_eq!(export.top(), 432.0);
-            assert_eq!(export.right(), width - 8.0);
-            assert!(!export.intersects(browser));
-            assert!(!export.intersects(compass));
         }
     }
 

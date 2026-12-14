@@ -1423,11 +1423,11 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
 /// A ribbon tab's name wherever the tab is named (its tab, the toolbar's menu, Preferences): the
 /// name the person gave it in Customize Toolbar's saved settings, else its localized default.
 pub(crate) fn tab_title(app: &SolveApp, tab: &str) -> String {
-    app.toolbar_custom
-        .tab_names
-        .get(tab)
-        .cloned()
-        .unwrap_or_else(|| if tab == "ANIMATION" { tr!(app, "Animate").to_owned() } else { ribbon_label(app, tab) })
+    app.toolbar_custom.tab_names.get(tab).cloned().unwrap_or_else(|| match tab {
+        "ANIMATION" => tr!(app, "Animate").to_owned(),
+        crate::animation_workspace::EXPORT_TAB => tr!(app, "file_menu.export").to_owned(),
+        _ => ribbon_label(app, tab),
+    })
 }
 
 /// Ribbon headings use the translated labels, with normal word casing instead of registry caps.
@@ -1467,7 +1467,7 @@ pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
     if crate::plugin_workspaces::active_id(app).is_some() {
         Vec::new()
     } else if animation_owns_ribbon(app) {
-        vec!["ANIMATION"]
+        vec!["ANIMATION", crate::animation_workspace::EXPORT_TAB]
     } else {
         crate::workspace::visible_tabs(app)
     }
@@ -2379,7 +2379,12 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             return tab_click;
         }
         if animation {
-            animation_ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top() + TAB_ROW_HEIGHT), r.max));
+            let surface = Rect::from_min_max(pos2(ribbon_left, r.top() + TAB_ROW_HEIGHT), r.max);
+            if app.ui.tab == crate::animation_workspace::EXPORT_TAB {
+                crate::animation_workspace::export_ribbon(app, ui, surface);
+            } else {
+                animation_ribbon(app, ui, surface);
+            }
             return tab_click;
         }
         // Panels.
