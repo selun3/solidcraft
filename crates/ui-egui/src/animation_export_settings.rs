@@ -1,8 +1,6 @@
 //! Output choices are local to the Animation workspace. The CAD timeline never
 //! reads them, and selecting a render preset does not edit the document.
-#[cfg(test)]
-use crate::render_quick_catalog::QUALITY_IDS;
-use crate::render_quick_catalog::{QUICK_ENVIRONMENTS, QUICK_QUALITIES, SIZE_PRESETS};
+use crate::render_quick_catalog::{QUALITY_IDS, QUICK_ENVIRONMENTS, QUICK_QUALITIES, SIZE_PRESETS};
 use crate::{
     SolveApp,
     ui_kit::{self, BackingTooltipExt as _},
