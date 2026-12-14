@@ -1,0 +1,82 @@
+# Render / Penumbra / Animation performance integration
+
+Scope: this fork-only draft integrates rendering and export performance
+without replacing the separate Animate UI/UX work. Base is upstream main
+`1a6aca7b9b8219dc95f1da745f62d42110ba1270` (2026-12-14).
+No source PR is closed or merged by this integration.
+
+## Product code candidates in the branch
+
+| Source | Scope | Qualification on this branch |
+| --- | --- | --- |
+| [#28767](https://github.com/tangency-labs/solidcraft/pull/28767) | Relative GPU subnormal rounding | Ported; native tests pending |
+| [#29410](https://github.com/tangency-labs/solidcraft/pull/29410) | Device geometry buffer limits and shared memory admission | Ported; native tests pending |
+| `3338f290e64e`, `23903486c4ad`, `2acfd9da0552` | Exact opaque layout reuse, fail-closed BVH refit, whole/tiled parity witness | Ported with dynamic host memory reconciliation; native tests pending |
+
+The BVH port retains checked tiled accounting and the registered pool ceiling,
+deducts the bounded cache reserve, and preserves a rebuild fallback.
+Do not treat an unchanged layout as permission to reuse stale material data.
+
+## Recovered research artifacts (not active features)
+
+| Artifact | Source |
+| --- | --- |
+| [Pair replay](../penumbra-pair-replay/README.md) | [#32062](https://github.com/tangency-labs/solidcraft/pull/32062) |
+| [RT contact qualification](../penumbra-rt-query/README.md) | [#32166](https://github.com/tangency-labs/solidcraft/pull/32166) |
+| [Hybrid RT](../penumbra-hybrid/README.md) | [#32167](https://github.com/tangency-labs/solidcraft/pull/32167) |
+| [Persistent GPU sessions](../penumbra-persistent/README.md) | [#32387](https://github.com/tangency-labs/solidcraft/pull/32387) |
+| [Direct RGBA](../penumbra-raw-video/README.md) | [#32389](https://github.com/tangency-labs/solidcraft/pull/32389) |
+| [Incremental atlas](../penumbra-atlas-range/README.md) | [#32390](https://github.com/tangency-labs/solidcraft/pull/32390) |
+| [Secondary RT](../penumbra-secondary/README.md) | [#32399](https://github.com/tangency-labs/solidcraft/pull/32399) |
+| [Local replay selection](../penumbra-local-replay/README.md) | [#32405](https://github.com/tangency-labs/solidcraft/pull/32405) |
+| [Exact replay continuation](../penumbra-replay-resume/README.md) | Local reference, research transform and receipts recovered separately |
+
+Research patch applicability is not production readiness. Most public patches
+require rebasing onto current interfaces. The direct RGBA benchmark must
+be replaced by a typed bounded frame sink, not its stdout/empty PNG hook.
+Protected RT still has a nearest-hit material discrepancy relative to the
+classic path. Do not enable it by default. Relative performance numbers
+from different binaries, scenes or cache states are not additive.
+
+## Additional source custody (local candidates, not yet ported)
+
+The following candidate tips have been located in independent development
+trees and their commit series archived locally. These identifiers record
+provenance, not links to public GitHub objects or a claim that the source
+has been integrated. No private scene assets or local paths are included.
+
+| Family | Original candidate tip | Next dependency |
+| --- | --- | --- |
+| Composed BVH / scattering | `0919018e97b0` | Reconcile only missing behavior after BVH port |
+| CAD pose and first-hit provenance | `294cbcbb7982` | Canonical geometry identity |
+| Rigid TLAS refit | `10571457bf8a` | Hardware RT adapter and fallback |
+| Closed-media SSS / path budget | `4ab58abc6b30`, `5912261d2f51` | Optical and precision qualification; quality feature |
+| Native path guiding | `3a4567726204`, `f42a7305865c` | Retained resource ownership and scene identity |
+| Finite light tree / immutable uploads | `a7eb3ad600ba`, `3585b6cc3714` | Native lease and sampling parity |
+| Temporal native consumer / quality | `328bc96574f0`, `2c1af9bbe5bf` | Frame identity, optical veto, linear HDR and history bounds |
+| Combined temporal / guiding | `f81e3cc3ad0a` | Independent qualification of constituent changes |
+| Native MP4 anchor / fallback | `923d2f0741c0` | Separate Animate export contract; bounded dispatch |
+| Manifold light transport | `234c13cfc91d` | Visibility / energy qualification |
+| Rendering default / Shots | `a9cb59cfa273`, `8e29b489f89b` | Existing Rendering workflow PRs; separate product UI |
+| Video cold-start recovery | `bbc7e52ec6d8` | Animate native export contract |
+
+Other local experiments (adaptive sampling, compaction, HDR/MIS, video
+transport profiling, RT filtering, optical microgaps) require additional
+source and dependency reconciliation. Do not promote solely on directory
+names or earlier discussion.
+
+## Verification gates
+
+- [x] Source PR cherry-picks and whitespace check.
+- [x] Recovered replay reference: 15,600 cases, zero mismatches;
+  16,126 stale-ticket rejections, matching archived receipt.
+- [ ] Compile and run unit tests at the actual integration HEAD.
+- [ ] Native Radeon and software Vulkan parity, including optical contacts.
+- [ ] Exact linear / alpha and display comparison; document any justified
+  approximation rather than treating few changed pixels as automatic parity.
+- [ ] Cold/warm repeated end-to-end video and still benchmarks with equal
+  seeds/settings; peak RAM/VRAM, cancellation, pause, restart and output
+  validity. Do not overlap GPU tests with other jobs.
+- [ ] Review candidate source before publishing; do not copy private scenes,
+  raw renders, binary build products, tokens or local machine paths.
+- [ ] Review actual combined diff and CI before marking ready.
