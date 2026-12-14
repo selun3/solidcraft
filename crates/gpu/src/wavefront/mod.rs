@@ -14,15 +14,16 @@ mod automatic;
 mod core;
 mod film;
 mod geometry_admission;
+mod sample_batch;
 pub use automatic::{automatic_host, automatic_host_layout_diagnostics};
 mod hdr_environment;
-pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
+pub use film::{FilmPlan, LinearScanlineSession, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
 mod textured;
 use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
 #[doc(hidden)]
-pub use core::{LayoutCache, LayoutStats};
+pub use core::{LayoutCache, LayoutStats, ScanlineAtlasStats};
 #[doc(hidden)]
 pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
 use solidcraft_geom::{MeshGeom, UnitVec3};
@@ -1722,7 +1723,7 @@ impl ImageExecutor for Executor {
         (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
     }
     fn memory_limit_bytes(&self) -> u64 {
-        if self.workload == Workload::TiledFinal {
+        let limit = if self.workload == Workload::TiledFinal {
             // The outer image host leases the full checked estimate,
             // including the tiled encoder and retained request.
             film::TILED_HOST_POOL_CEILING - if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) { core::LAYOUT_RESERVE_BYTES } else { 0 }
@@ -1732,7 +1733,8 @@ impl ImageExecutor for Executor {
             LIMITS.max_scratch_bytes - core::LAYOUT_RESERVE_BYTES
         } else {
             LIMITS.max_scratch_bytes
-        }
+        };
+        limit.saturating_sub(self.gpu.atlas_reserve_bytes())
     }
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         Ok(ExecutorDescriptor {
@@ -2242,7 +2244,7 @@ impl ImageWork for Work {
         }
         let run = self.run.as_mut().ok_or_else(|| device_error("experimental Render v2 has no work"))?;
         if run.sample < self.options.samples {
-            run.pass().map_err(device_error)?;
+            run.pass_until(self.options.samples, true).map_err(device_error)?;
             self.cancel.check()?;
             // Triplets keep all three hero lanes balanced. Readbacks are
             // bounded to at most two non-final passes. The host prepays PNG

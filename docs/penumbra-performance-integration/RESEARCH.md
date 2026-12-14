@@ -81,6 +81,9 @@ is claimed by this document.
 
 ## Experiment design: bounded sample submission batches
 
+**Implemented opt-in:** [sequence optimizations](../penumbra-validation/SEQUENCE.md) include bounded batches, sequential device residency, atlas updates and direct display RGBA8; isolated tests only, native gate pending. The [staged runner and protocol](../penumbra-validation/README.md) define the remaining qualification.
+
+
 Separate this from sparse dispatch. A submission currently changes a
 uniform before queue submission, so simply recording several samples in
 one encoder with a shared uniform would risk sampling the wrong ordinal.
@@ -91,7 +94,7 @@ checkpoints and the original timeout policy; never increase batch size
 blindly on long-running tiles. Test batches 1/2/4, retain the synchronous
 baseline, and measure GPU occupancy, submission count, host waits, time
 to first preview and pause/cancel latency. Avoid growing retained command
-buffers or unbounded GPU queues. No production batch change yet.
+buffers or unbounded GPU queues. The experimental runtime batch route remains disabled by default.
 
 ## Experiment design: immutable device/pipeline and resource residency
 
@@ -130,6 +133,10 @@ and occurrence provenance, conservative bounds, and predictable
 allocation behavior. Compare full build plus tracing cost, not tree
 build latency alone. The older local-space geometry study was not
 byte-identical and is not promoted.
+
+## Sequence and full validation follow-up
+
+[Implementation and exact-source checks](../penumbra-validation/SEQUENCE.md) · [Staged validation protocol and runner](../penumbra-validation/README.md). Replay/RT prerequisites, negative indirect evidence and #19 ownership remain explicit. No hosted CI or installed-build claim.
 
 ## Reproduction / reporting contract
 

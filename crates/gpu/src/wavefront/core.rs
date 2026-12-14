@@ -489,6 +489,12 @@ pub(super) struct BondDiagnosticHit {
 #[path = "pipeline_cache.rs"]
 mod pipeline_cache;
 use pipeline_cache::{PipelineCache, Pipelines};
+#[path = "atlas_delta.rs"]
+mod atlas_delta;
+#[path = "scanline_atlas.rs"]
+mod scanline_atlas;
+pub use scanline_atlas::ScanlineAtlasStats;
+use scanline_atlas::{AtlasEntry, ScanlineAtlas};
 
 pub(super) struct Device {
     importance_lights: bool,
@@ -497,6 +503,7 @@ pub(super) struct Device {
     pub(super) info: wgpu::AdapterInfo,
     healthy: Arc<AtomicBool>,
     pipelines: PipelineCache,
+    scanline_atlas: Option<ScanlineAtlas>,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
@@ -568,10 +575,21 @@ impl Device {
             queue,
             healthy,
             pipelines: PipelineCache::default(),
+            scanline_atlas: None,
             importance_lights: false,
             occlusion_hint: false,
             benchmark_panels: None,
         })
+    }
+    // Only the sequential scanline session calls this before sharing the device.
+    pub(super) fn enable_scanline_atlas(&mut self) {
+        self.scanline_atlas = Some(ScanlineAtlas::default());
+    }
+    pub(super) fn atlas_stats(&self) -> Option<ScanlineAtlasStats> {
+        self.scanline_atlas.as_ref().map(ScanlineAtlas::stats)
+    }
+    pub(super) fn atlas_reserve_bytes(&self) -> u64 {
+        if self.scanline_atlas.is_some() { scanline_atlas::RESERVE_BYTES } else { 0 }
     }
     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
@@ -802,9 +820,11 @@ pub(super) struct Run {
     even: wgpu::BindGroup,
     odd: wgpu::BindGroup,
     pipelines: Arc<Pipelines>,
+    atlas_lease: Option<AtlasEntry>,
     depth: u32,
     pixels: u32,
     adaptive: Option<Arc<[u8]>>,
+    batch_limit: u32,
     pub(super) sample: u32,
 }
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
@@ -960,10 +980,22 @@ impl Run {
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
-        let auxiliary = caustic_data
-            .as_ref()
-            .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
-            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
+        let (auxiliary, atlas_lease) = if let Some(data) = caustic_data.as_ref() {
+            (Some(init("fixture caustic irradiance", data, B::STORAGE)), None)
+        } else if let Some(data) = texture_data {
+            match &gpu.scanline_atlas {
+                Some(cache) => {
+                    let (buffer, lease) = cache.prepare(device, &gpu.queue, data);
+                    (Some(buffer), lease)
+                }
+                None => (Some(init("immutable planar textures", &data, B::STORAGE)), None),
+            }
+        } else {
+            if let Some(cache) = &gpu.scanline_atlas {
+                cache.discard();
+            }
+            (None, None)
+        };
         let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE));
         let group = |a: &wgpu::Buffer, b: &wgpu::Buffer| {
             let mut all = vec![&params, &triangles, &bvh, &paths, a, b, &film, &lights];
@@ -980,7 +1012,38 @@ impl Run {
         if retain && miss {
             gpu.pipelines.publish(&source, binding_count, &pipelines);
         }
-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, pipelines, pixels, depth, adaptive, sample: 0 })
+        let batch_limit = if adaptive.is_some() { 1 } else { super::sample_batch::configured_limit() };
+        Ok(Self {
+            gpu,
+            params,
+            q0,
+            q1,
+            film,
+            readback,
+            film_bytes,
+            even,
+            odd,
+            pipelines,
+            atlas_lease,
+            pixels,
+            depth,
+            adaptive,
+            batch_limit,
+            sample: 0,
+        })
+    }
+    /// Only after the last snapshot has completed and the sink accepted
+    /// every row. Do not return an atlas on cancellation or setup failure.
+    pub(super) fn finish_scanlines(mut self) {
+        let lease = self.atlas_lease.take();
+        let gpu = self.gpu.clone();
+        drop(self);
+        if gpu.available()
+            && let Some(cache) = &gpu.scanline_atlas
+            && let Some(entry) = lease
+        {
+            cache.publish(entry);
+        }
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
@@ -1004,7 +1067,30 @@ impl Run {
         self.gpu.ensure_available()
     }
     pub(super) fn pass(&mut self) -> Result<()> {
+        self.pass_batch(1)
+    }
+    pub(super) fn pass_until(&mut self, total: u32, preview_checkpoints: bool) -> Result<()> {
+        let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, preview_checkpoints);
+        self.pass_batch(count)
+    }
+    fn pass_batch(&mut self, count: u32) -> Result<()> {
         self.gpu.ensure_available()?;
+        if !(1..=super::sample_batch::MAX_BATCH).contains(&count) {
+            return Err("invalid wavefront sample batch".into());
+        }
+        let end = self.sample.checked_add(count).ok_or("wavefront sample ordinal overflow")?;
+        // Each ordinal gets its own write + submit. A single shared uniform
+        // write before a combined submission would change the RNG sequence.
+        // Wait for the last submission, which also completes earlier ones.
+        let mut last = self.submit_sample(self.sample);
+        for ordinal in self.sample + 1..end {
+            last = self.submit_sample(ordinal);
+        }
+        self.wait(last)?;
+        self.sample = end;
+        Ok(())
+    }
+    fn submit_sample(&self, ordinal: u32) -> wgpu::SubmissionIndex {
         let block_count = self.pixels.div_ceil(64);
         let dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -1013,9 +1099,9 @@ impl Run {
             pass.dispatch_workgroups(block_count, 1, 1);
         };
         let queue = &self.gpu.queue;
-        queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
+        queue.write_buffer(&self.params, 124, &ordinal.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        if self.adaptive.is_some() && self.sample >= 24 {
+        if self.adaptive.is_some() && ordinal >= 24 {
             encoder.clear_buffer(&self.q0, 0, Some(4));
         }
         dispatch(&mut encoder, &self.even, &self.pipelines.primary);
@@ -1027,9 +1113,7 @@ impl Run {
             dispatch(&mut encoder, bind, &self.pipelines.shadow);
         }
         dispatch(&mut encoder, &self.even, &self.pipelines.sum);
-        self.wait(queue.submit([encoder.finish()]))?;
-        self.sample += 1;
-        Ok(())
+        queue.submit([encoder.finish()])
     }
     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
         self.snapshot_with_region(None)

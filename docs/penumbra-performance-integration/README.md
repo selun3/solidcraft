@@ -82,6 +82,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [One-entry per-device immutable pipeline cache](../penumbra-pipeline-residency/README.md): opt-in runtime path, exact source/layout, native shader and synthetic dispatch witness passed. [Sparse dispatch historical controls](../penumbra-dispatch-occupancy/README.md): both indirect approaches regressed inexpensive stages; dense remains the baseline.
 
+## Sequence optimization and coordinated qualification
+
+[Bounded sample batches, sequential scanline device, atlas and direct RGBA8](../penumbra-validation/SEQUENCE.md) are implemented as opt-in or explicit API routes. [Validation protocol and executable dry-run planner](../penumbra-validation/README.md) includes the staged native matrix, remaining research dependencies and manual integration gates.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.

@@ -53,62 +53,164 @@ impl FilmPlan {
 pub fn render_linear_scanlines(
     scene: &ProductScene,
     request: &ImageRequest,
-    mut options: JobOptions,
+    options: JobOptions,
     plan: FilmPlan,
     cancel: &CancelToken,
-    mut row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
+    row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
 ) -> Result<()> {
-    cancel.check()?;
-    if [request.width, request.height] != plan.output || options.supersampling != plan.scale {
-        return Err(invalid("Penumbra film plan differs from output or supersampling request"));
-    }
-    // Supersampling is addressed by the global sampled raster, not applied again to individual tiles.
-    options.supersampling = 1;
-    let [tw, th] = plan.sampled_tile_size();
-    let mut tile_request = request.clone();
-    tile_request.width = tw;
-    tile_request.height = th;
-    check_request(&tile_request, options)?;
-    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
-    let executor = Executor { gpu: gpu.clone(), caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: None };
-    let (mut run, studio, sun, rgb, glass) = prepare_run(&executor, scene, request, &tile_request, options, plan, cancel)?;
-    let [fw, fh] = plan.sampled_size();
-    let [width, height] = plan.output;
-    let [tile_w, tile_h] = plan.tile;
-    let scale = plan.scale;
-    let mut band = Vec::new();
-    let capacity = (width * tile_h) as usize;
-    band.try_reserve_exact(capacity).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
-    band.resize(capacity, [0.0; 4]);
+    LinearScanlineSession::default().render(scene, request, options, plan, cancel, row)
+}
 
-    for y in (0..height).step_by(tile_h as usize) {
-        let h = tile_h.min(height - y);
-        for x in (0..width).step_by(tile_w as usize) {
-            cancel.check()?;
-            let w = tile_w.min(width - x);
-            let sw = w * scale;
-            let sh = h * scale;
-            if x != 0 || y != 0 {
-                tile_request.width = sw;
-                tile_request.height = sh;
-                let camera = camera_window(&tile_request, options, &studio, sun, rgb, &glass, [fw, fh, x * scale, y * scale])?;
-                run.reset_tile(&camera, sw * sh).map_err(device_error)?;
-            }
-            for _ in 0..options.samples {
-                cancel.check()?;
-                run.pass().map_err(device_error)?;
-            }
-            cancel.check()?;
-            let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
-            merge_tile(plan, x, w, h, &raw, &mut band);
-        }
-        for j in 0..h {
-            cancel.check()?;
-            let start = (j * width) as usize;
-            row(y + j, &band[start..start + width as usize])?;
-        }
+/// Explicit sequential scanline session. Lazily opens a native device and
+/// retains it across successful stills. Every render rebuilds its capture
+/// and owns fresh film and queue state. Dropping the session releases the
+/// retained device; errors discard it before another render can start.
+/// The caller owns output publication and must discard incomplete sinks.
+#[derive(Default)]
+pub struct LinearScanlineSession {
+    gpu: Option<Arc<Device>>,
+    device_opens: u64,
+}
+
+impl LinearScanlineSession {
+    /// Number of successfully opened devices, for sequence qualification.
+    #[doc(hidden)]
+    pub fn device_opens(&self) -> u64 {
+        self.device_opens
     }
-    cancel.check()
+
+    /// Logical atlas upload statistics for qualification, if enabled.
+    #[doc(hidden)]
+    pub fn atlas_stats(&self) -> Option<ScanlineAtlasStats> {
+        self.gpu.as_ref().and_then(|gpu| gpu.atlas_stats())
+    }
+
+    pub fn render(
+        &mut self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        plan: FilmPlan,
+        cancel: &CancelToken,
+        row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
+    ) -> Result<()> {
+        let result = self.render_inner(scene, request, options, plan, cancel, row);
+        if result.is_err() {
+            self.gpu = None;
+        }
+        result
+    }
+
+    fn render_inner(
+        &mut self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        mut options: JobOptions,
+        plan: FilmPlan,
+        cancel: &CancelToken,
+        mut row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
+    ) -> Result<()> {
+        cancel.check()?;
+        if [request.width, request.height] != plan.output || options.supersampling != plan.scale {
+            return Err(invalid("Penumbra film plan differs from output or supersampling request"));
+        }
+        // Supersampling is addressed by the global sampled raster, not applied again to individual tiles.
+        options.supersampling = 1;
+        let [tw, th] = plan.sampled_tile_size();
+        let mut tile_request = request.clone();
+        tile_request.width = tw;
+        tile_request.height = th;
+        check_request(&tile_request, options)?;
+        let gpu = match &self.gpu {
+            Some(gpu) if gpu.available() => gpu.clone(),
+            _ => {
+                let mut device = Device::open_normal().map_err(device_error)?;
+                if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_SCANLINE_ATLAS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    device.enable_scanline_atlas();
+                }
+                let gpu = Arc::new(device);
+                self.gpu = Some(gpu.clone());
+                self.device_opens = self.device_opens.saturating_add(1);
+                gpu
+            }
+        };
+        let executor = Executor { gpu, caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: None };
+        let (mut run, studio, sun, rgb, glass) = prepare_run(&executor, scene, request, &tile_request, options, plan, cancel)?;
+        let [fw, fh] = plan.sampled_size();
+        let [width, height] = plan.output;
+        let [tile_w, tile_h] = plan.tile;
+        let scale = plan.scale;
+        let mut band = Vec::new();
+        let capacity = (width * tile_h) as usize;
+        band.try_reserve_exact(capacity).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+        band.resize(capacity, [0.0; 4]);
+
+        for y in (0..height).step_by(tile_h as usize) {
+            let h = tile_h.min(height - y);
+            for x in (0..width).step_by(tile_w as usize) {
+                cancel.check()?;
+                let w = tile_w.min(width - x);
+                let sw = w * scale;
+                let sh = h * scale;
+                if x != 0 || y != 0 {
+                    tile_request.width = sw;
+                    tile_request.height = sh;
+                    let camera = camera_window(&tile_request, options, &studio, sun, rgb, &glass, [fw, fh, x * scale, y * scale])?;
+                    run.reset_tile(&camera, sw * sh).map_err(device_error)?;
+                }
+                while run.sample < options.samples {
+                    cancel.check()?;
+                    run.pass_until(options.samples, false).map_err(device_error)?;
+                }
+                cancel.check()?;
+                let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
+                merge_tile(plan, x, w, h, &raw, &mut band);
+            }
+            for j in 0..h {
+                cancel.check()?;
+                let start = (j * width) as usize;
+                row(y + j, &band[start..start + width as usize])?;
+            }
+        }
+        cancel.check()?;
+        run.finish_scanlines();
+        Ok(())
+    }
+
+    /// Deliver ordered display RGBA8 rows with a single bounded row buffer.
+    /// No PNG/EXR is created. The caller must commit its sink only on success.
+    /// Full-image finishing and linear-master output are explicitly refused.
+    pub fn render_rgba8(
+        &mut self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        plan: FilmPlan,
+        cancel: &CancelToken,
+        mut row: impl FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        cancel.check()?;
+        if options.linear_exr || options.denoise || !options.finishing.is_identity() || options.backdrop.is_some() {
+            return Err(invalid("Penumbra direct RGBA8 requires row-local display without a linear master or finishing"));
+        }
+        let display = Presentation {
+            exposure_ev: options.exposure_ev,
+            tone_map: options.tone_map,
+            background: request.background,
+            transparent_background: request.transparent_background,
+            ..Default::default()
+        }
+        .display(request.width, request.height)?;
+        let len = (request.width as usize).checked_mul(4).ok_or_else(|| invalid("RGBA8 row overflow"))?;
+        let mut bytes = Vec::new();
+        reserve(&mut bytes, len)?;
+        bytes.resize(len, 0);
+        self.render(scene, request, options, plan, cancel, |y, pixels| {
+            display.encode_at(pixels, &mut bytes, cancel, y as usize * request.width as usize)?;
+            cancel.check()?;
+            row(y, &bytes)
+        })
+    }
 }
 
 fn prepare_run(
@@ -526,7 +628,8 @@ impl ImageWork for TiledWork {
         }
         let run = self.run.as_mut().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during tracing"))?;
         if run.sample < self.options.samples {
-            run.pass().map_err(device_error)?;
+            run.pass_until(self.options.samples, false).map_err(device_error)?;
+            self.cancel.check()?;
             let s = run.sample;
             return Ok(self.trace_progress(s));
         }
