@@ -139,6 +139,8 @@ pub(crate) fn remember_view(app: &mut crate::SolveApp, view: u64) {
 /// It deliberately leaves the current sketch/tool and every view camera untouched.
 pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_views::DesignView) -> Result<(), String> {
     use solidcraft_views::ViewKind;
+    let owner = (view.kind == ViewKind::Animation && crate::animation_workspace::available(app)).then_some((app.session.uid, view.id));
+    app.animation_workspace_state.cancel_unfocused(owner);
     if !app.preferences.workspace_follows_view {
         return Ok(());
     }

@@ -1181,6 +1181,22 @@ pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: 
     save_animation(app, name, move |_| Ok(selector));
 }
 
+/// Keep the exact document that owned the export request, without extending its lifetime.
+struct AnimationExportSource {
+    design: u64,
+    document: std::sync::Weak<Document>,
+}
+
+impl AnimationExportSource {
+    fn capture(session: &Session) -> Self {
+        Self { design: session.uid, document: Arc::downgrade(&session.doc) }
+    }
+
+    fn matches(&self, session: &Session) -> bool {
+        self.design == session.uid && std::sync::Weak::ptr_eq(&self.document, &Arc::downgrade(&session.doc))
+    }
+}
+
 fn save_animation(app: &mut SolveApp, name: &str, motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static) {
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
@@ -1194,14 +1210,14 @@ fn save_animation(app: &mut SolveApp, name: &str, motion: impl FnOnce(&mut Sessi
         None => json!("light"),
     };
     let file = format!("{}.gif", Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or("Motion Study"));
-    let document = std::sync::Arc::downgrade(&app.session.doc);
-    let design = app.session.uid;
+    let source = AnimationExportSource::capture(&app.session);
+    let section = app.session.section_state();
     app.pick_save(&file, &["gif", "apng"], move |app, path| {
         let Some(mut path) = path else { return };
         // A state change while the native file chooser is open must not export
         // a different design or a newer interpretation of the selected clip.
-        if app.session.uid != design || !std::sync::Weak::ptr_eq(&document, &std::sync::Arc::downgrade(&app.session.doc)) {
-            app.set_status("The animation source changed. Reopen Export from the intended design.", true);
+        if !source.matches(&app.session) {
+            app.set_localized_status(tr!(app, "animation.workspace.export_source_changed").to_owned(), true);
             return;
         }
         // A name typed without an animation extension is still a GIF (not a folder of frames).
@@ -1211,7 +1227,7 @@ fn save_animation(app: &mut SolveApp, name: &str, motion: impl FnOnce(&mut Sessi
         }
         let mut sc = app.session.scratch();
         // Cut as the viewport is (a copy leaves the section out).
-        sc.set_section_state(app.session.section_state());
+        sc.set_section_state(section);
         let made = motion(&mut sc).and_then(|mut request| {
             let capture = json!({"path":path,"camera":camera,"grid":guides.grid,"axes":guides.axes,"fps":STEPS_PER_S,"background":bg});
             if let (Some(request), Some(capture)) = (request.as_object_mut(), capture.as_object()) {
@@ -1745,6 +1761,20 @@ pub fn commands(app: &SolveApp, k: &Mo, inputs: &[SelInput]) -> Result<Vec<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_export_requires_same_design_and_document_snapshot() {
+        let mut session = Session::default();
+        let source = AnimationExportSource::capture(&session);
+        assert!(source.matches(&session));
+        let original = Arc::clone(&session.doc);
+        session.doc = Arc::new((*original).clone());
+        assert!(!source.matches(&session), "an edited replacement with the same design id was accepted");
+        session.doc = original;
+        assert!(source.matches(&session));
+        session.uid = session.uid.wrapping_add(1);
+        assert!(!source.matches(&session), "the same document under another design id was accepted");
+    }
 
     #[test]
     fn contact_set_rows_edit_the_selected_id_when_names_repeat() {

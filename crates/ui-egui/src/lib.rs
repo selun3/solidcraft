@@ -6597,6 +6597,7 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        let mut animation_shown = false;
         if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
@@ -6615,6 +6616,7 @@ impl SolveApp {
             let t = solidcraft_theme::Tokens::get();
             solidcraft_viewport_egui::paint_background(ui.painter(), ui.max_rect(), t.viewport_top, t.viewport_middle, t.viewport_bottom);
         } else if animation_workspace::active(self) {
+            animation_shown = true;
             animation_workspace::show(self, ui);
         } else if render_workspace::active(self) {
             // The model view is not drawn, so no shown dimension can be double-clicked.
@@ -6622,6 +6624,9 @@ impl SolveApp {
             render_workspace::show(self, ui);
         } else {
             viewport::show(self, ui);
+        }
+        if !animation_shown {
+            self.animation_workspace_state.cancel_preview();
         }
         view_window_drag::paint_hover_outline(self, ui);
     }

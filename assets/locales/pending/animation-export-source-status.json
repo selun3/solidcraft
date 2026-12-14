@@ -1,0 +1,119 @@
+{
+  "en": {
+    "animation.workspace.export_source_changed": "The animation source changed. Reopen Export from the intended design."
+  },
+  "ar": {
+    "animation.workspace.export_source_changed": "تغيّر مصدر الحركة. أعد فتح التصدير من التصميم المطلوب."
+  },
+  "bg": {
+    "animation.workspace.export_source_changed": "Източникът на анимацията се промени. Отворете отново експортирането от желания проект."
+  },
+  "bs": {
+    "animation.workspace.export_source_changed": "Izvor animacije je promijenjen. Ponovo otvorite izvoz iz željenog dizajna."
+  },
+  "ca": {
+    "animation.workspace.export_source_changed": "La font de l’animació ha canviat. Torneu a obrir l’exportació des del disseny desitjat."
+  },
+  "cs": {
+    "animation.workspace.export_source_changed": "Zdroj animace se změnil. Otevřete export znovu z požadovaného návrhu."
+  },
+  "da": {
+    "animation.workspace.export_source_changed": "Animationskilden er ændret. Åbn eksport igen fra det ønskede design."
+  },
+  "de": {
+    "animation.workspace.export_source_changed": "Die Animationsquelle hat sich geändert. Öffnen Sie den Export erneut im gewünschten Entwurf."
+  },
+  "en-GB": {
+    "animation.workspace.export_source_changed": "The animation source changed. Reopen Export from the intended design."
+  },
+  "es": {
+    "animation.workspace.export_source_changed": "El origen de la animación ha cambiado. Vuelve a abrir Exportar desde el diseño que quieras exportar."
+  },
+  "eu": {
+    "animation.workspace.export_source_changed": "Animazioaren iturburua aldatu da. Ireki berriro esportazioa nahi duzun diseinutik."
+  },
+  "fi": {
+    "animation.workspace.export_source_changed": "Animaation lähde on muuttunut. Avaa vienti uudelleen halutusta mallista."
+  },
+  "fr": {
+    "animation.workspace.export_source_changed": "La source de l’animation a changé. Rouvrez l’exportation depuis la conception voulue."
+  },
+  "gl": {
+    "animation.workspace.export_source_changed": "A orixe da animación cambiou. Volve abrir a exportación desde o deseño que queiras exportar."
+  },
+  "he": {
+    "animation.workspace.export_source_changed": "מקור ההנפשה השתנה. יש לפתוח שוב את הייצוא מתוך העיצוב הרצוי."
+  },
+  "hr": {
+    "animation.workspace.export_source_changed": "Izvor animacije se promijenio. Ponovno otvorite izvoz iz željenog dizajna."
+  },
+  "hu": {
+    "animation.workspace.export_source_changed": "Az animáció forrása megváltozott. Nyissa meg újra az exportálást a kívánt tervből."
+  },
+  "id": {
+    "animation.workspace.export_source_changed": "Sumber animasi berubah. Buka kembali ekspor dari desain yang diinginkan."
+  },
+  "it": {
+    "animation.workspace.export_source_changed": "L’origine dell’animazione è cambiata. Riapri l’esportazione dal progetto desiderato."
+  },
+  "ja": {
+    "animation.workspace.export_source_changed": "アニメーションの元データが変更されました。対象の設計からエクスポートを開き直してください。"
+  },
+  "ka": {
+    "animation.workspace.export_source_changed": "ანიმაციის წყარო შეიცვალა. ხელახლა გახსენით ექსპორტი სასურველი პროექტიდან."
+  },
+  "ko": {
+    "animation.workspace.export_source_changed": "애니메이션 원본이 변경되었습니다. 원하는 설계에서 내보내기를 다시 여세요."
+  },
+  "lo": {
+    "animation.workspace.export_source_changed": "ແຫຼ່ງຂອງພາບເຄື່ອນໄຫວປ່ຽນແລ້ວ. ເປີດການສົ່ງອອກຄືນໃໝ່ຈາກແບບທີ່ຕ້ອງການ."
+  },
+  "lv": {
+    "animation.workspace.export_source_changed": "Animācijas avots ir mainījies. Vēlreiz atveriet eksportēšanu no vajadzīgā projekta."
+  },
+  "ms": {
+    "animation.workspace.export_source_changed": "Sumber animasi telah berubah. Buka semula eksport daripada reka bentuk yang dikehendaki."
+  },
+  "nb": {
+    "animation.workspace.export_source_changed": "Animasjonskilden er endret. Åpne eksport på nytt fra ønsket design."
+  },
+  "nl": {
+    "animation.workspace.export_source_changed": "De animatiebron is gewijzigd. Open Exporteren opnieuw vanuit het gewenste ontwerp."
+  },
+  "pl": {
+    "animation.workspace.export_source_changed": "Źródło animacji uległo zmianie. Ponownie otwórz eksport z właściwego projektu."
+  },
+  "pt-BR": {
+    "animation.workspace.export_source_changed": "A origem da animação mudou. Abra a exportação novamente no projeto desejado."
+  },
+  "pt-PT": {
+    "animation.workspace.export_source_changed": "A origem da animação mudou. Volte a abrir a exportação a partir do projeto pretendido."
+  },
+  "ro": {
+    "animation.workspace.export_source_changed": "Sursa animației s-a schimbat. Redeschideți exportul din proiectul dorit."
+  },
+  "ru": {
+    "animation.workspace.export_source_changed": "Источник анимации изменился. Откройте экспорт заново из нужного проекта."
+  },
+  "sr": {
+    "animation.workspace.export_source_changed": "Извор анимације је промењен. Поново отворите извоз из жељеног пројекта."
+  },
+  "sv": {
+    "animation.workspace.export_source_changed": "Animationskällan har ändrats. Öppna exporten igen från önskad konstruktion."
+  },
+  "tr": {
+    "animation.workspace.export_source_changed": "Animasyon kaynağı değişti. Dışa aktarmayı istediğiniz tasarımdan yeniden açın."
+  },
+  "uk": {
+    "animation.workspace.export_source_changed": "Джерело анімації змінилося. Знову відкрийте експорт із потрібного проєкту."
+  },
+  "vi": {
+    "animation.workspace.export_source_changed": "Nguồn hoạt ảnh đã thay đổi. Hãy mở lại chức năng xuất từ thiết kế mong muốn."
+  },
+  "zh": {
+    "animation.workspace.export_source_changed": "动画源已更改。请从需要导出的设计中重新打开导出功能。"
+  },
+  "zh-TW": {
+    "animation.workspace.export_source_changed": "動畫來源已變更。請從要匯出的設計重新開啟匯出功能。"
+  }
+}

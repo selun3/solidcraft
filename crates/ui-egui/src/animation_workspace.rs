@@ -8,7 +8,11 @@ use serde_json::{Value, json};
 use solidcraft_engine::panels::Direction;
 use solidcraft_theme::Tokens;
 use solidcraft_views::ViewKind;
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 #[path = "animation_movement_tools.rs"]
 mod movement_tools;
@@ -91,9 +95,74 @@ pub(crate) struct State {
     looping: bool,
     timeline_panel: TimelinePanel,
     pending_track_delete: Option<movement_tools::PendingDelete>,
-    pending: Option<(PoseKey, mpsc::Receiver<Result<Pose, String>>)>,
+    pending: Option<PendingPose>,
     shown: Option<(PoseKey, Pose)>,
     failed: Option<PoseKey>,
+}
+
+impl State {
+    fn enter_owner(&mut self, owner: (u64, u64)) {
+        if self.owner != Some(owner) {
+            self.cancel_preview();
+            // The old reply must still drain before starting a new solve.
+            *self = Self { owner: Some(owner), pending: self.pending.take(), timeline_panel: self.timeline_panel, ..Self::default() };
+        }
+    }
+
+    pub(crate) fn cancel_unfocused(&mut self, owner: Option<(u64, u64)>) {
+        if owner.is_none() || self.owner != owner {
+            self.cancel_preview();
+        }
+    }
+
+    pub(crate) fn cancel_preview(&mut self) {
+        self.playing = false;
+        if let Some(pending) = &self.pending {
+            pending.cancel();
+        }
+    }
+}
+
+enum PoseError {
+    Engine(String),
+    NoPose,
+}
+
+enum PoseReply {
+    Waiting,
+    Current(Result<Pose, PoseError>),
+    Stale,
+}
+
+struct PendingPose {
+    key: PoseKey,
+    cancelled: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<Result<Pose, PoseError>>,
+}
+
+impl PendingPose {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn poll(&self, desired: Option<PoseKey>) -> PoseReply {
+        if desired != Some(self.key) {
+            self.cancel();
+        }
+        let current = !self.cancelled.load(Ordering::Relaxed);
+        match self.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => PoseReply::Waiting,
+            Ok(reply) if current => PoseReply::Current(reply),
+            Err(mpsc::TryRecvError::Disconnected) if current => PoseReply::Current(Err(PoseError::NoPose)),
+            _ => PoseReply::Stale,
+        }
+    }
+}
+
+impl Drop for PendingPose {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -145,28 +214,29 @@ fn frame_at(cursor: f64, duration_steps: u32) -> (usize, usize) {
     ((last as f64 * at).round() as usize, last)
 }
 
-fn queue_pose(app: &SolveApp, key: PoseKey, window: egui::Context) -> mpsc::Receiver<Result<Pose, String>> {
-    let (send, receive) = mpsc::sync_channel(1);
+fn queue_pose(app: &SolveApp, key: PoseKey, window: egui::Context) -> PendingPose {
+    let (send, receiver) = mpsc::sync_channel(1);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancelled);
     let session = app.session.scratch();
     std::thread::spawn(move || {
+        let cancelled = || stop.load(Ordering::Relaxed);
         let mut frame = None;
-        let result = session
-            .visit_animation_poses(
-                &key.clip.selector(key.back),
-                key.last + 1,
-                key.index..key.index + 1,
-                || false,
-                |_, pose| {
+        let result = if cancelled() {
+            Err(PoseError::NoPose)
+        } else {
+            session
+                .visit_animation_poses(&key.clip.selector(key.back), key.last + 1, key.index..key.index + 1, cancelled, |_, pose| {
                     frame = Some(Pose { doc: pose.doc.clone(), world: pose.world_state()? });
                     Ok(())
-                },
-            )
-            .map_err(|error| error.to_string())
-            .and_then(|_| frame.ok_or_else(|| "No native pose was evaluated.".to_owned()));
+                })
+                .map_err(|error| PoseError::Engine(error.to_string()))
+                .and_then(|_| frame.ok_or(PoseError::NoPose))
+        };
         let _ = send.send(result);
         window.request_repaint();
     });
-    receive
+    PendingPose { key, cancelled, receiver }
 }
 
 type KeyTrack<'a> = &'a [(f64, f64)];
@@ -465,10 +535,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let owner = (app.session.uid, app.docs.views.active().id);
     let id = ui.scope_id().with(("native_animation", owner));
     let mut state = std::mem::take(&mut app.animation_workspace_state);
-    if state.owner != Some(owner) {
-        // Keep only an in-flight reply to drain the worker. Never show its pose in a different view.
-        state = State { owner: Some(owner), pending: state.pending.take(), timeline_panel: state.timeline_panel, ..State::default() };
-    }
+    state.enter_owner(owner);
     let prior = state.selected;
     let was_back = state.back;
     state.selected = choose(&clips, prior);
@@ -766,22 +833,21 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let (index, last) = frame_at(state.cursor, steps);
         PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }
     });
-    if let Some((key, receiver)) = state.pending.take() {
-        match receiver.try_recv() {
-            Ok(Ok(pose)) if Some(key) == target => state.shown = Some((key, pose)),
-            Ok(Err(error)) if Some(key) == target => {
+    if let Some(pending) = state.pending.take() {
+        let key = pending.key;
+        match pending.poll(target) {
+            PoseReply::Waiting => state.pending = Some(pending),
+            PoseReply::Current(Ok(pose)) => state.shown = Some((key, pose)),
+            PoseReply::Current(Err(error)) => {
                 state.failed = Some(key);
                 state.playing = false;
-                app.set_status(error, true);
-            }
-            Err(mpsc::TryRecvError::Empty) => state.pending = Some((key, receiver)),
-            Err(mpsc::TryRecvError::Disconnected) if Some(key) == target => {
-                state.failed = Some(key);
-                state.playing = false;
-                let message = tr!(app, "animation.workspace.preview_stopped").to_owned();
+                let message = match error {
+                    PoseError::Engine(error) => error,
+                    PoseError::NoPose => tr!(app, "animation.workspace.preview_stopped").to_owned(),
+                };
                 app.set_status(message, true);
             }
-            _ => {}
+            PoseReply::Stale => {}
         }
     }
     if let Some(key) = target
@@ -789,7 +855,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         && state.shown.as_ref().map(|(shown, _)| *shown) != Some(key)
         && state.failed != Some(key)
     {
-        state.pending = Some((key, queue_pose(app, key, ui.ctx().clone())));
+        state.pending = Some(queue_pose(app, key, ui.ctx().clone()));
     }
     if state.playing && state.pending.is_none() && target.is_some() {
         let elapsed = ui.input(|input| f64::from(input.stable_dt)).clamp(0.0, 0.1);
@@ -809,7 +875,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Leaving the view or entering a native tool exposes the real CAD session again.
     app.animation_preview = state.shown.as_ref().and_then(|(key, pose)| {
         let t = target?;
-        (key.owner == t.owner && key.revision == t.revision && key.clip == t.clip && key.back == t.back)
+        (key.owner == t.owner && key.revision == t.revision && key.clip == t.clip && key.back == t.back && key.last == t.last)
             .then(|| Pose { doc: pose.doc.clone(), world: pose.world.clone() })
     });
     let mut viewport = ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -824,6 +890,81 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_pose(key: PoseKey) -> (PendingPose, mpsc::SyncSender<Result<Pose, PoseError>>) {
+        let (send, receiver) = mpsc::sync_channel(1);
+        (PendingPose { key, cancelled: Arc::new(AtomicBool::new(false)), receiver }, send)
+    }
+
+    fn pose_key() -> PoseKey {
+        PoseKey { owner: (8, 11), revision: 3, clip: Clip::Study(4), back: false, index: 6, last: 72 }
+    }
+
+    #[test]
+    fn animation_scrub_cancels_stale_pose_and_waits_for_acknowledgment() {
+        let key = pose_key();
+        let (pending, send) = pending_pose(key);
+        assert!(matches!(pending.poll(Some(key)), PoseReply::Waiting));
+        assert!(!pending.cancelled.load(Ordering::Relaxed));
+        assert!(matches!(pending.poll(Some(PoseKey { index: 7, ..key })), PoseReply::Waiting));
+        assert!(pending.cancelled.load(Ordering::Relaxed));
+        // Returning to the original time may not revive a cancelled response.
+        send.send(Err(PoseError::Engine("obsolete solver diagnostic".into()))).ok().unwrap();
+        assert!(matches!(pending.poll(Some(key)), PoseReply::Stale));
+    }
+
+    #[test]
+    fn animation_view_switch_keeps_cancelled_receiver_until_it_drains() {
+        let key = pose_key();
+        let (pending, send) = pending_pose(key);
+        let mut state = State { owner: Some(key.owner), pending: Some(pending), playing: true, ..State::default() };
+        state.cancel_unfocused(Some(key.owner));
+        assert!(state.playing);
+        let new_owner = (key.owner.0, key.owner.1 + 1);
+        state.cancel_unfocused(Some(new_owner));
+        assert!(!state.playing);
+        state.enter_owner(new_owner);
+        let pending = state.pending.take().unwrap();
+        assert!(pending.cancelled.load(Ordering::Relaxed));
+        assert!(matches!(pending.poll(None), PoseReply::Waiting));
+        drop(send);
+        assert!(matches!(pending.poll(None), PoseReply::Stale));
+    }
+
+    #[test]
+    fn cancelled_preview_does_not_evaluate_its_requested_native_frame() {
+        let mut session = solidcraft_engine::Session::default();
+        let reply = session.execute("motion.study", &json!({})).unwrap();
+        let key = PoseKey { index: 8, ..pose_key() };
+        let (pending, send) = pending_pose(key);
+        assert!(matches!(pending.poll(Some(PoseKey { index: 9, ..key })), PoseReply::Waiting));
+        let mut visited = 0;
+        let result = session.visit_animation_poses(
+            &json!({"study":reply["study"]}),
+            key.last + 1,
+            key.index..key.index + 1,
+            || pending.cancelled.load(Ordering::Relaxed),
+            |_, _| {
+                visited += 1;
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(solidcraft_engine::EngineError::Cancelled(_))));
+        assert_eq!(visited, 0);
+        drop(send);
+        assert!(matches!(pending.poll(None), PoseReply::Stale));
+    }
+
+    #[test]
+    fn animation_current_disconnected_worker_reports_no_pose_and_drop_cancels() {
+        let key = pose_key();
+        let (pending, send) = pending_pose(key);
+        let cancellation = Arc::clone(&pending.cancelled);
+        drop(send);
+        assert!(matches!(pending.poll(Some(key)), PoseReply::Current(Err(PoseError::NoPose))));
+        drop(pending);
+        assert!(cancellation.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn animation_timeline_joins_the_measured_ribbon_without_a_gap() {
