@@ -578,8 +578,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         .fade_in(false)
         .show(ui.ctx(), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(band));
-            chrome
-                .show_frame(ui, frame, band, |ui| {
+            // Paint against the assigned geometry, not the content minimum: a
+            // wrapped transport or scroll lane can exceed that minimum and
+            // otherwise push the outline past the clip at narrow window sizes.
+            let backing = ui.painter().add(egui::Shape::Noop);
+            ui_kit::Container::set_backing(ui.painter(), backing, frame, band - frame.total_margin());
+            let layout = egui::Frame::NONE.inner_margin(frame.inner_margin).stroke(egui::Stroke::new(frame.stroke.width, egui::Color32::TRANSPARENT));
+            layout
+                .show(ui, |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(band.shrink(frame.stroke.width)));
                     let inset = 2.0 * (frame.inner_margin.leftf() + frame.stroke.width);
                     ui.set_width((band.width() - inset).max(0.0));
                     ui.set_min_height((band.height() - 2.0 * (frame.inner_margin.topf() + frame.stroke.width)).max(0.0));
