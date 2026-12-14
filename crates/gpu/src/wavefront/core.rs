@@ -1107,6 +1107,10 @@ impl Run {
 }
 
 #[cfg(test)]
+#[path = "parallel_layout.rs"]
+mod parallel_layout;
+
+#[cfg(test)]
 mod layout_tests {
     use super::*;
     fn tri(i: u32) -> Triangle {

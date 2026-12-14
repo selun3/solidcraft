@@ -65,6 +65,10 @@ transport profiling, RT filtering, optical microgaps) require additional
 source and dependency reconciliation. Do not promote solely on directory
 names or earlier discussion.
 
+## New CPU preparation candidates (test-only)
+
+[Deterministic parallel median BVH and 144-byte geometry packing](../penumbra-parallel-preparation/README.md): actual source qualification harness, 3 correctness tests and two explicit benchmarks. On a synthetic 2,258,676-triangle random fixture, eight threads reduced BVH preparation from 701.574 to 196.274 ms and separate packing from 94.424 to 64.132 ms. Exact bytes at the tested boundary; no runtime, native GPU, CI or installation claim.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.
