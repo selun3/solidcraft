@@ -257,4 +257,3 @@ if __name__=="__main__":
     except (RuntimeError,ValueError,OSError,TimeoutError,subprocess.CalledProcessError) as e:
         print(f"NOT QUALIFIED: {e}",file=sys.stderr)
         sys.exit(1)
-
