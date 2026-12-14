@@ -441,6 +441,15 @@ pub(crate) fn edit_keys_from_ribbon(app: &mut SolveApp) {
     open_timeline(app, selected, cursor);
 }
 
+/// Reserve only the missing outer card margin: the shared host may already
+/// have inset these edges to clear another panel or the status bar.
+fn timeline_card_bounds(bounds: egui::Rect, outer: egui::Rect, gap: f32) -> egui::Rect {
+    let left = bounds.left().max(outer.left() + gap).min(bounds.right());
+    let right = bounds.right().min(outer.right() - gap).max(left);
+    let bottom = bounds.bottom().min(outer.bottom() - gap).max(bounds.top());
+    egui::Rect::from_min_max(egui::pos2(left, bounds.top()), egui::pos2(right, bottom))
+}
+
 /// Keep the timeline in the top band, next to the shared Browser instead of
 /// drawing underneath it. This does not re-dock or resize a saved panel.
 fn timeline_bounds(mut bounds: egui::Rect, left_panels: &[egui::Rect], gap: f32) -> egui::Rect {
@@ -544,18 +553,21 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rtl = crate::i18n::panel_direction(&app.preferences.language) == Direction::Rtl;
     let row = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
     let row = row.with_main_wrap(true);
-    let chrome = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome);
+    // Docking controls placement; the timeline remains a separate workspace card.
+    let chrome = ui_kit::Container::for_layout(ui_kit::LayoutMode::Floating, ui_kit::Surface::Chrome);
+    let rect = ui.available_rect_before_wrap();
     crate::shell::register_panel(app, TIMELINE_PANEL, None);
     crate::shell::register_panel(app, FLOATING_TIMELINE, None);
-    let bounds = crate::shell::bottom_readout_rect(app, crate::shell::workspace_content(app, ui.available_rect_before_wrap()));
-    let bounds = timeline_bounds(bounds, &crate::shell::left_panels(app), t.space_8);
+    let bounds = crate::shell::bottom_readout_rect(app, crate::shell::workspace_content(app, rect));
+    let bounds = timeline_card_bounds(bounds, rect, chrome.gap());
+    let bounds = timeline_bounds(bounds, &crate::shell::left_panels(app), chrome.gap());
     let timeline_label = tr!(app, "animation.workspace.timeline");
     let panel = state.timeline_panel;
     let floating = panel.floating_origin.is_some();
     let band = panel.rect(bounds, &t);
     let mut study_action = None;
     let mut new_study = false;
-    let frame = chrome.edge_frame(t.toolbar).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8));
+    let frame = chrome.frame(ui.ctx(), t.toolbar, crate::frame::Side::Left).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8));
     let shown = chrome
         .area(id.with("animation_timeline_bottom"))
         .order(if floating { egui::Order::Foreground } else { egui::Order::Middle })
@@ -890,6 +902,22 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_uses_workspace_card_gap_without_double_insetting_host_bounds() {
+        let chrome = ui_kit::Container::for_layout(ui_kit::LayoutMode::Floating, ui_kit::Surface::Chrome);
+        let gap = chrome.gap();
+        for (width, height) in [(1280.0, 720.0), (900.0, 560.0)] {
+            let outer = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(width, height));
+            let bounds = timeline_card_bounds(outer, outer, gap);
+            assert_eq!(bounds.left(), gap);
+            assert_eq!(bounds.right(), width - gap);
+            assert_eq!(bounds.bottom(), height - gap);
+            assert_eq!(timeline_card_bounds(bounds, outer, gap), bounds);
+            let hosted = bounds.shrink(2.0);
+            assert_eq!(timeline_card_bounds(hosted, outer, gap), hosted);
+        }
+    }
 
     fn pending_pose(key: PoseKey) -> (PendingPose, mpsc::SyncSender<Result<Pose, PoseError>>) {
         let (send, receiver) = mpsc::sync_channel(1);
