@@ -182,7 +182,16 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
     }
     Ok(geom)
 }
-fn pack(mut triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
+fn pack(triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
+    // Diagnostic opt-in, not a document setting or a production default.
+    let enabled = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PARALLEL_PREPARATION").as_deref() == Some(std::ffi::OsStr::new("1"));
+    pack_with_parallel_preparation(triangles, enabled)
+}
+
+fn pack_with_parallel_preparation(mut triangles: Vec<Triangle>, enabled: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    if enabled && let Some(result) = parallel_layout::try_pack(&mut triangles) {
+        return result;
+    }
     let tree = build_layout(&mut triangles)?;
     Ok((pack_triangles(triangles.len(), triangles)?, tree))
 }
@@ -1106,7 +1115,6 @@ impl Run {
     }
 }
 
-#[cfg(test)]
 #[path = "parallel_layout.rs"]
 mod parallel_layout;
 

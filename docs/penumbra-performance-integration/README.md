@@ -65,9 +65,18 @@ transport profiling, RT filtering, optical microgaps) require additional
 source and dependency reconciliation. Do not promote solely on directory
 names or earlier discussion.
 
-## New CPU preparation candidates (test-only)
+## CPU preparation candidates (runtime opt-in)
 
-[Deterministic parallel median BVH and 144-byte geometry packing](../penumbra-parallel-preparation/README.md): actual source qualification harness, 3 correctness tests and two explicit benchmarks. On a synthetic 2,258,676-triangle random fixture, eight threads reduced BVH preparation from 701.574 to 196.274 ms and separate packing from 94.424 to 64.132 ms. Exact bytes at the tested boundary; no runtime, native GPU, CI or installation claim.
+[Original deterministic parallel BVH and geometry packing qualification](../penumbra-parallel-preparation/README.md)
+and [runtime opt-in / combined qualification](../penumbra-parallel-preparation/runtime.md).
+Four isolated correctness tests and three explicit CPU benchmarks pass.
+A synthetic 2,258,676-triangle random capture took 833.861 vs 298.483 ms
+for combined preparation (2.79x), exact bytes; no full-render speedup
+or native GPU claim. Serial is the default.
+
+[Research record and next experiment designs](RESEARCH.md) preserves
+architecture, references, prior results, negative findings, priorities,
+ownership and acceptance criteria for subsequent optimization rounds.
 
 ## Verification gates
 

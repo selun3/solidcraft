@@ -1,0 +1,136 @@
+# Performance research and implementation decisions
+
+This is the evolving technical record for fork PR #15. Results are
+qualification-specific; preserve prior raw receipts and negative
+findings, rather than rewriting the historical baseline. The
+[shared issue #17](https://github.com/selun3/solidcraft/issues/17)
+tracks the current pinned head and acceptance gate. Quality changes
+belong to #18, Render UX to #16, Animate workflow/export UI to #19.
+Shared renderer optimizations have one implementation here; coordinate
+consumers and the single test build with the integration owner.
+
+## Architecture and evidence
+
+The native wavefront renderer prepares camera-relative mesh captures,
+packs 144-byte triangle records and 32-byte median BVH nodes, creates
+GPU storage and five compute pipelines, then traverses one complete sample
+at a time. Within a tiled still it already retains scene resources and
+pipelines across tiles. It has a bounded opaque exact-layout cache;
+the cache declines optical work and large captures. Each new job still
+needs preparation, GPU bindings and a fresh film.
+
+The current `Run::pass` in `crates/gpu/src/wavefront/core.rs` writes
+the sample ordinal at byte 124 of the camera uniform, submits generation,
+intersection, material shading, shadows and accumulation, waits for the
+submission and advances the completed sample count. Each bounce uses
+the dense ceil(pixels/64) grid. The WGSL intersection, shade and shadow
+kernels check the incoming queue's atomic size and return for inactive
+lanes. The primary and accumulation kernels are different: they address
+the full pixel film. The host steps the provisional preview at samples
+3 and 12; final tiled work reports completed samples and handles row
+publication separately. Preserve these semantics.
+
+The priority is matched end-to-end render and animation throughput, not
+just isolated stage acceleration. Current findings, with supporting
+source and original reproduction receipts:
+
+| Candidate | Existing evidence | Decision / next qualification |
+| --- | --- | --- |
+| [Parallel BVH and packing](../penumbra-parallel-preparation/runtime.md) | Exact buffers, combined warm CPU path 833.861 to 298.483 ms on synthetic 2.26M random triangles | Implemented as bounded opt-in; actual crate/GPU, RSS and full-job validation pending |
+| [Exact replay continuation](../penumbra-replay-resume/full-frame.md) | One 4K frame, 32 spp/depth 8, mean 267.100 to 232.414 s, same protected RT and byte-identical PNG/EXR | Highest traversal priority: port exact state, qualify contacts and fallback, independent low-replay/optical holdouts |
+| [Persistent session](../penumbra-persistent/README.md) | Two 4K frames through H.264, 331.754 to 296.961 s, same hybrid baseline | Highest animation priority; test session/device/pipeline leases separately from geometry and RT |
+| [Secondary hardware RT](../penumbra-secondary/README.md), [hybrid](../penumbra-hybrid/README.md) | Nearest-hit disagreements including different occurrence/material; protected camera reduced but did not prove equality | Do not accept fast misses or candidate distance alone as certification; keep classic fallback and qualify all accepted hits |
+| [Local replay selection](../penumbra-local-replay/README.md) | Per-tile differences, few sampled submissions, cache/order effects | Preserve actual sample ordinals; compare timing overhead, quality, first-job latency and warm throughput |
+| [Incremental atlas](../penumbra-atlas-range/README.md) | 12 vs 8,407,088 logical upload bytes in one update; exact tested windows | Scope immutable texture residency and byte comparisons, not a proven wall-time gain |
+| [Direct RGBA](../penumbra-raw-video/README.md) | About 0.19 s over two 4K frames for isolated delivery; metadata-sensitive | Lower priority; typed bounded sink only, preserve alpha/color metadata and cancellation, coordinate exporter #19 |
+| Exact opaque cache/refit | Original cache limited to 8,192 triangles; byte-order proof and unit witnesses | Check actual lease/memory composition and full crate tests; larger entries require measured memory accounting |
+
+These trials use different baselines, binaries and cache states. No
+cumulative speedup is established. The exact replay synthetic reference
+has 15,600 cases and zero mismatches; it is not native GPU validation.
+
+## Experiment design: sparse dispatch
+
+Bibliography and open-source reference: Laine, Karras & Aila (2013),
+[wavefront path tracing](https://research.nvidia.com/publication/2013-07_megakernels-considered-harmful-wavefront-path-tracing-gpus);
+[PBRT v4 wavefront implementation](https://www.pbr-book.org/4ed/Wavefront_Rendering_on_GPUs/Path_Tracer_Implementation);
+[Cycles kernel scheduling](https://developer.blender.org/docs/features/cycles/kernel_scheduling/).
+The existing GPU queue counters already provide an occupancy signal.
+First instrument the live count per bounce and GPU timestamps separately
+from normal timing. Use the same synthetic dense and sparse scenes with
+depth and samples fixed. Quantify excess workgroups and barriers; a
+smaller dispatch is not automatically faster because indirect argument
+generation and synchronization also cost GPU time.
+
+Candidate: a small compute pass derives ceil(active/64) from the current
+incoming count, clamps to allocated queue capacity, writes a valid
+indirect argument triplet, then uses a correctly synchronized indirect
+dispatch for the relevant intersection/shade/shadow work. Keep primary
+and accumulation dense; verify queue reset, empty queues, parity of the
+two alternating queues, ordering of shadow work, adaptive budgets and
+out-of-range counters. Explicitly account for added storage/indirect
+buffer usage and binding limits. Use a dense reference and fallback.
+Do not enable on any platform until shader validation and native
+timing prove the actual benefit. No new algorithm or shader patch
+is claimed by this document.
+
+## Experiment design: bounded sample submission batches
+
+Separate this from sparse dispatch. A submission currently changes a
+uniform before queue submission, so simply recording several samples in
+one encoder with a shared uniform would risk sampling the wrong ordinal.
+Keep per-sample uniform ordering and command submission; test small
+bounded groups before waiting, with explicit completed versus submitted
+counts, cancellation, pause and failure semantics. Preserve preview
+checkpoints and the original timeout policy; never increase batch size
+blindly on long-running tiles. Test batches 1/2/4, retain the synchronous
+baseline, and measure GPU occupancy, submission count, host waits, time
+to first preview and pause/cancel latency. Avoid growing retained command
+buffers or unbounded GPU queues. No production batch change yet.
+
+## Experiment design: immutable device/pipeline and resource residency
+
+Separate persistent document/session cost from resource residency and
+pipeline compilation. `Run::new` currently creates its shader module,
+bind-group/pipeline layout and compute pipelines; `reset_tile` already
+reuses them within a still. Reuse only within the same healthy device
+and a key covering shader source and feature/binding variants (HDR,
+texture, caustic, aging, adaptive options, device features and limits).
+GPU buffers are job-owned, and concurrent jobs may not mutate the same
+parameters, paths, queues or film. A bounded immutable resource lease
+requires exact content identity; release or invalidate on device failure,
+size/layout changes and cancellation. Do not infer identity merely from
+the camera or geometry count. Measure compile/setup/transfer separately
+from tracing and final encoding. For 4K motion, compare absolute poses,
+same seed/settings, cold and warm A/B/B/A, exact output and memory
+pressure. Avoid reproducing the earlier hybrid RT accuracy limit by
+testing against the classic reference as well as within a mode.
+
+## Experiment design: acceleration structures
+
+References: Wald, Boulos & Shirley (2007), DOI
+10.1145/1189762.1206075; Kopta et al. (2012), *Fast, Effective BVH Updates
+for Animated Scenes*; Karras (2012), [parallel BVH construction](https://research.nvidia.com/publication/2012-06_maximizing-parallelism-construction-bvhs-octrees-and-k-d-trees);
+[PBRT v4 BVH source](https://github.com/mmp/pbrt-v4/blob/master/src/pbrt/cpu/aggregates.cpp).
+Our deterministic parallel median builder preserves the exact existing
+split/tie layout instead of adopting a new SAH or LBVH. Larger retained
+layouts, rigid TLAS refit, local-coordinate BLAS, quantized/wide BVH and
+quality-aware rotations are separate hypotheses. They may change
+candidate order, precision, memory use or traversal cost. Require
+canonical hit identity at ties and optical interfaces, exact material
+and occurrence provenance, conservative bounds, and predictable
+allocation behavior. Compare full build plus tracing cost, not tree
+build latency alone. The older local-space geometry study was not
+byte-identical and is not promoted.
+
+## Reproduction / reporting contract
+
+For every promoted candidate record source revision, compiler/backend,
+hardware, fixtures and settings, cold/warm execution order, all timing
+samples, parity or explicit approved tolerance, memory peaks, cancellation
+and failure behavior. Distinguish isolated source tests from full crate,
+native GPU, hosted CI and installation. Negative and inconclusive trials
+remain part of the record. Use public synthetic fixtures or aggregate
+receipts; no private design files, render assets, local paths or
+conversation links. Keep experimental defaults off until a measured
+native acceptance gate and coordinated review.

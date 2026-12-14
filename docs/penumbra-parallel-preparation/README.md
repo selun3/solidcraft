@@ -1,5 +1,10 @@
 # Deterministic parallel geometry preparation: qualification candidates
 
+**Historical first-round report.** The two candidates were test-only at
+this stage. The subsequent [runtime opt-in qualification](runtime.md)
+records the actual integration and combined timings. Original raw samples
+are preserved.
+
 ## Decision and architecture
 
 The current Penumbra wavefront builder in `crates/gpu/src/wavefront/core.rs`

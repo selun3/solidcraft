@@ -1,8 +1,39 @@
 //! Experimental deterministic parallel construction of Penumbra's median BVH.
-//! This is a qualification candidate, not an enabled runtime route.
+//! Explicit diagnostic opt-in; the serial route remains the default.
 //! The existing primitive ordering, node indices, and bitwise bounds are the contract.
 
 use super::{NODE_BYTES, Node, Result, Triangle, build_layout, centroid, split_axis, triangle_bounds, words};
+
+// Only one experimental preparation at a time per process. Other jobs keep
+// their original serial path rather than waiting on the pool. Reuse at most
+// eight workers; never initialize the global Rayon pool from this path.
+const MIN_TRIANGLES: usize = 65_536;
+const SPLIT_THRESHOLD: usize = 8_192;
+static PREPARATION_LEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PREPARATION_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+
+pub(super) fn try_pack(triangles: &mut [Triangle]) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+    if triangles.len() < MIN_TRIANGLES || triangles.len() > u32::MAX as usize / 2 {
+        return None;
+    }
+    let _lease = PREPARATION_LEASE.try_lock().ok()?;
+    let pool = PREPARATION_POOL
+        .get_or_init(|| {
+            let threads = std::thread::available_parallelism().ok()?.get().min(8);
+            if threads < 2 {
+                return None;
+            }
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
+        })
+        .as_ref()?;
+    // From here the slice may be reordered. Propagate allocation or build
+    // errors instead of retrying against an already partitioned capture.
+    Some(pool.install(|| {
+        let tree = build_parallel(triangles, SPLIT_THRESHOLD)?;
+        let geom = pack_parallel(triangles)?;
+        Ok((geom, tree))
+    }))
+}
 
 // A median split fixes the number of nodes before any geometry is inspected.
 // At the deepest complete level there are g groups of 4..8 primitives;
@@ -273,4 +304,57 @@ fn benchmark_parallel_packing() {
             }
         }
     });
+}
+
+#[test]
+fn runtime_route_exact_and_busy_fallback() {
+    use super::pack_with_parallel_preparation;
+    let small = tests::fixture(MIN_TRIANGLES - 1, 0);
+    let mut small_probe = small.clone();
+    assert!(try_pack(&mut small_probe).is_none());
+    assert!(small_probe.iter().zip(&small).all(|(a, b)| a.capture_index == b.capture_index));
+    assert_eq!(pack_with_parallel_preparation(small.clone(), true).unwrap(), pack_with_parallel_preparation(small, false).unwrap());
+    for mode in 0..4 {
+        let source = tests::fixture(MIN_TRIANGLES + 1, mode);
+        let reference = pack_with_parallel_preparation(source.clone(), false).unwrap();
+        let mut probe = source.clone();
+        let result = try_pack(&mut probe);
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            assert!(result.is_some(), "dedicated pool unavailable during qualification");
+        }
+        if let Some(result) = result {
+            assert_eq!(result.unwrap(), reference);
+        }
+        assert_eq!(pack_with_parallel_preparation(source.clone(), true).unwrap(), reference);
+        let lease = PREPARATION_LEASE.lock().unwrap();
+        let mut busy = source.clone();
+        assert!(try_pack(&mut busy).is_none());
+        assert!(busy.iter().zip(&source).all(|(a, b)| a.capture_index == b.capture_index));
+        assert_eq!(pack_with_parallel_preparation(source, true).unwrap(), reference);
+        drop(lease);
+    }
+}
+
+#[test]
+#[ignore = "CPU microbenchmark; run serially with --nocapture"]
+fn benchmark_runtime_preparation() {
+    use super::pack_with_parallel_preparation;
+    for n in [65_536, 262_144, 1_048_576, 2_258_676] {
+        for mode in [0, 1] {
+            let source = tests::fixture(n, mode);
+            let expected = pack_with_parallel_preparation(source.clone(), false).unwrap();
+            let mut probe = source.clone();
+            assert_eq!(try_pack(&mut probe).unwrap().unwrap(), expected);
+            drop(probe);
+            for (run, enabled) in [false, true, true, false].into_iter().enumerate() {
+                let input = source.clone();
+                let start = std::time::Instant::now();
+                let packed = pack_with_parallel_preparation(input, enabled).unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(packed, expected);
+                println!("ROUTE_CSV,{n},{mode},{run},{enabled},{ms:.3}");
+                std::hint::black_box(packed);
+            }
+        }
+    }
 }
