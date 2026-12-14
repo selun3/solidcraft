@@ -38,6 +38,10 @@ pub(super) fn completed_shot_job(app: &SolveApp, shot: &str) -> Option<JobId> {
         .map(|image| image.frame.job)
 }
 
+pub(super) fn selected_shot_job(app: &SolveApp) -> Option<JobId> {
+    completed_shot_job(app, &app.render_workspace.view.name)
+}
+
 fn image_source(app: &SolveApp, shot: &str) -> Option<ImageSource> {
     completed_shot_job(app, shot)
         .map(ImageSource::Completed)
@@ -70,10 +74,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     let ready = super::job_ready(app, "render.start");
     let draft = &app.render_workspace.view.draft;
     let size_label = format!("{} × {}", draft.width, draft.height);
-    let completed = app
-        .render_workspace
-        .view
-        .completed
+    let completed = selected_shot_job(app)
         .and_then(|job| app.session.render_job_handle(job).ok())
         .and_then(|handle| handle.frame().ok().flatten())
         .map(|frame| frame.info.clone());

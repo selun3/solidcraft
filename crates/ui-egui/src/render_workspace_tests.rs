@@ -8892,6 +8892,22 @@ fn shot_card_export_uses_the_named_completed_image_and_never_the_selected_global
 }
 
 #[test]
+fn shots_strip_reports_only_the_selected_saved_shot_result() {
+    let mut h = render_results_batch_fixture();
+    let ctx = crate::fonts::test_context();
+    let camera = h.app.session.doc.render.setups["Front"].camera;
+    let job = completed_preview_with_camera(&mut h, [20, 30, 60], camera);
+    h.app.render_workspace.view.job = Some(job);
+    h.app.render_workspace.view.job_shot = Some("Front".into());
+    cache_render_images(&mut h.app, &ctx);
+    assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    h.app.render_workspace.view.name = "Front".into();
+    assert_eq!(shots::selected_shot_job(&h.app), Some(job));
+    h.app.render_workspace.view.name = "Top".into();
+    assert_eq!(shots::selected_shot_job(&h.app), None);
+}
+
+#[test]
 fn shots_overflow_render_all_uses_the_existing_batch_owner() {
     let mut h = render_results_batch_fixture();
     h.app.render_workspace.view.live_paused = true;

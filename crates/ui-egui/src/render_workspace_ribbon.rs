@@ -77,7 +77,7 @@ pub(super) fn pause_control(app: &SolveApp, ui: &mut egui::Ui) -> Option<bool> {
 pub(super) fn perform_pause(app: &mut SolveApp, paused: bool) -> Result<(), String> {
     let handle = pausable_handle(app).ok_or_else(|| tr!(app, "render.ribbon_no_active_job").to_string())?;
     if paused {
-        let job = app.render_workspace.view.job.expect("owned by the shot");
+        let job = handle.id();
         let captured = PausedSource::capture(app, job);
         let status = handle.pause().map_err(|e| e.to_string())?;
         if status.pause_requested {
