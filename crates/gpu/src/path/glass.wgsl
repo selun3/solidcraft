@@ -18,60 +18,54 @@ fn glass_ior(base: f32, abbe: f32, wavelength: f32) -> f32 {
     let b=((base-1.0)/abbe)/(1.0/(f*f)-1.0/(c*c));
     return base+b*(1.0/(wavelength*wavelength)-1.0/(d*d));
 }
-fn glass_cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);
-}
-fn glass_cdiv(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(dot(a,b),a.y*b.x-a.x*b.y)/dot(b,b);
-}
-fn glass_complex_cosine(incident_sine_squared: f32, ni: f32, nt: f32) -> vec2<f32> {
-    let square=1.0-(ni/nt)*(ni/nt)*incident_sine_squared;
-    return vec2<f32>(sqrt(max(square,0.0)),sqrt(max(-square,0.0)));
-}
-// Lossless coherent single film between the actual incident and transmitted
-// media. Complex admittances retain evanescent waves and frustrated film TIR.
-fn glass_film_polarization(cosine: f32, ni: f32, nt: f32, nf: f32, thickness: f32, wavelength: f32, p: bool) -> f32 {
-    let sin2=max(0.0,1.0-cosine*cosine);
-    let cf=glass_complex_cosine(sin2,ni,nf);
-    let ct=glass_complex_cosine(sin2,ni,nt);
-    let q0=vec2<f32>(select(ni*cosine,cosine/ni,p),0.0);
-    let qf=cf*select(nf,1.0/nf,p);
-    let qt=ct*select(nt,1.0/nt,p);
-    let phase=cf*(2.0*PI*nf*thickness/wavelength);
-    var numerator=vec2<f32>(0.0);var denominator=vec2<f32>(0.0);
-    if dot(phase,phase)<0.0001 {
-        // Characteristic-matrix limit avoids Airy's cancellation/0÷0 at the
-        // film critical angle. sin(phase)/qf has a finite analytic limit.
-        let phase2=glass_cmul(phase,phase);
-        let phase4=glass_cmul(phase2,phase2);
-        let cosine_phase=vec2<f32>(1.0,0.0)-phase2*0.5+phase4/24.0;
-        let sinc=vec2<f32>(1.0,0.0)-phase2/6.0+phase4/120.0;
-        let ratio=sinc*(2.0*PI*thickness/wavelength*select(1.0,nf*nf,p));
-        let a=cosine_phase+glass_cmul(vec2<f32>(-ratio.y,ratio.x),qt);
-        let qsin=glass_cmul(qf,glass_cmul(phase,sinc));
-        let b=vec2<f32>(-qsin.y,qsin.x)+glass_cmul(cosine_phase,qt);
-        numerator=glass_cmul(q0,a)-b;denominator=glass_cmul(q0,a)+b;
-    } else {
-        let r01=glass_cdiv(q0-qf,q0+qf);
-        let r12=glass_cdiv(qf-qt,qf+qt);
-        // This decaying form stays finite for thick evanescent films.
-        let wave=exp(-2.0*phase.y)*vec2<f32>(cos(2.0*phase.x),sin(2.0*phase.x));
-        let delayed=glass_cmul(r12,wave);
-        numerator=r01+delayed;denominator=vec2<f32>(1.0,0.0)+glass_cmul(r01,delayed);
-    }
-    let reflected=glass_cdiv(numerator,denominator);
-    return clamp(dot(reflected,reflected),0.0,1.0);
+// Real characteristic matrix of a coherent, lossless single film. The
+// incident and substrate admittances are real: the caller has already
+// handled substrate total internal reflection. Retain the film's
+// longitudinal square (negative for an evanescent field).
+fn glass_film_power(incident: f32, substrate: f32, scale: f32, longitudinal_sq: f32, c: f32, s_over_q: f32) -> f32 {
+    let exterior = incident*substrate*scale*s_over_q;
+    let film = longitudinal_sq*s_over_q/scale;
+    let a = (incident-substrate)*c;
+    let b = exterior-film;
+    let d = (incident+substrate)*c;
+    let e = exterior+film;
+    return clamp((a*a+b*b)/(d*d+e*e),0.0,1.0);
 }
 fn glass_film(cosine: f32, ni: f32, nt: f32, nf: f32, thickness: f32, wavelength: f32) -> vec2<f32> {
     let bare=dielectric(cosine,ni,nt);
     if thickness<=0.0 || nf==ni || nf==nt {return bare.xy;}
-    if bare.z<0.0 {return vec2<f32>(1.0);}
-    if cosine==0.0 {
-        if ni!=nt || ni!=nf {return vec2<f32>(1.0);}
-        return vec2<f32>(0.0);
+    if bare.z<0.0 || cosine==0.0 {return vec2<f32>(1.0);}
+    let longitudinal_sq=nf*nf-ni*ni*max(0.0,1.0-cosine*cosine);
+    let wave_number=2.0*PI*thickness/wavelength;
+    let phase=wave_number*sqrt(abs(longitudinal_sq));
+    let phase_sq=phase*phase;
+    var c: f32;
+    var s_over_q: f32;
+    if longitudinal_sq>=0.0 {
+        c=cos(phase);
+        // sinc(phase) keeps sin(phase)/q finite at the film critical angle.
+        if phase<0.01 {
+            s_over_q=wave_number*(1.0-phase_sq/6.0+phase_sq*phase_sq/120.0);
+        } else {
+            s_over_q=wave_number*sin(phase)/phase;
+        }
+    } else {
+        // Divide the whole matrix by cosh(phase); even a very thick film
+        // then has finite entries. sinh(phase)/cosh(phase)=tanh(phase).
+        c=1.0;
+        if phase<0.01 {
+            s_over_q=wave_number*(1.0-phase_sq/3.0+2.0*phase_sq*phase_sq/15.0);
+        } else {
+            let decay=exp(-2.0*phase);
+            s_over_q=wave_number*((1.0-decay)/(1.0+decay))/phase;
+        }
     }
-    return vec2<f32>(glass_film_polarization(cosine,ni,nt,nf,thickness,wavelength,false),glass_film_polarization(cosine,ni,nt,nf,thickness,wavelength,true));
+    return vec2<f32>(
+        glass_film_power(ni*cosine,nt*bare.z,1.0,longitudinal_sq,c,s_over_q),
+        glass_film_power(cosine/ni,bare.z/nt,nf*nf,longitudinal_sq,c,s_over_q)
+    );
 }
+
 fn glass_reflection(t: Triangle, cosine: f32, ni: f32, nt: f32, wavelength: f32) -> vec3<f32> {
     let bare=dielectric(cosine,ni,nt);
     if t.glass.z<=0.0 {return vec3<f32>((bare.x+bare.y)*0.5);}
