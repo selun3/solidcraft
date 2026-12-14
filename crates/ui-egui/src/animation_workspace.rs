@@ -320,16 +320,27 @@ fn key_bins(tracks: &[KeyTrack<'_>], last: f64, count: usize) -> Vec<Option<f64>
     bins
 }
 
+fn key_lane_height(t: &Tokens, track: bool) -> f32 {
+    t.control_height + if track { t.space_4 } else { t.space_16 }
+}
+
+fn key_lane_left_inset(width: f32, t: &Tokens) -> f32 {
+    // Share the same time origin between the ruler and every track.
+    (width * 0.22).min(t.form_label_width) + t.space_12
+}
+
 fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], label: &str, joint_track: Option<(u64, usize)>) -> Option<f64> {
     let t = Tokens::get();
     let width = ui.available_width();
-    if width <= 2.0 * t.space_12 {
+    let inset = key_lane_left_inset(width, &t);
+    if width <= inset + t.space_12 {
         return None;
     }
-    let (r, hit) = ui.allocate_exact_size(egui::vec2(width, t.control_height + t.space_16), egui::Sense::click_and_drag());
-    let left = r.left() + t.space_12;
+    let track = joint_track.is_some();
+    let (r, hit) = ui.allocate_exact_size(egui::vec2(width, key_lane_height(&t, track)), egui::Sense::click_and_drag());
+    let left = r.left() + inset;
     let right = r.right() - t.space_12;
-    let y = r.bottom() - t.space_10;
+    let y = if track { r.center().y } else { r.bottom() - t.space_10 };
     if let Some((joint, dof)) = joint_track {
         crate::scenario::publish_target(&format!("animation:tracks:joint:{joint}:{dof}"), r);
     } else {
@@ -348,10 +359,10 @@ fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], 
     painter.rect_filled(r, t.radius_sm, t.panel);
     painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], egui::Stroke::new(1.0, t.text_dim));
     if joint_track.is_some() {
-        let title = ui_kit::ellipsize_middle(ui, label, egui::FontId::proportional(t.font_caption), right - left);
+        let title = ui_kit::ellipsize_middle(ui, label, egui::FontId::proportional(t.font_caption), (inset - 2.0 * t.space_12).max(0.0));
         ui_kit::paint_anchored(
             &painter,
-            egui::pos2(left, ruler_y),
+            egui::pos2(r.left() + t.space_12, y),
             egui::Align2::LEFT_CENTER,
             title,
             egui::FontId::proportional(t.font_caption),
@@ -373,13 +384,15 @@ fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], 
     }
 
     let x = x_at(cursor);
-    let tip = ruler_y + t.space_6;
+    let tip = if track { r.top() } else { ruler_y + t.space_6 };
     painter.line_segment([egui::pos2(x, tip), egui::pos2(x, r.bottom() - t.space_2)], egui::Stroke::new(1.5, accent));
-    painter.add(egui::Shape::convex_polygon(
-        vec![egui::pos2(x - 4.0, tip), egui::pos2(x + 4.0, tip), egui::pos2(x, tip + 5.0)],
-        accent,
-        egui::Stroke::NONE,
-    ));
+    if !track {
+        painter.add(egui::Shape::convex_polygon(
+            vec![egui::pos2(x - 4.0, tip), egui::pos2(x + 4.0, tip), egui::pos2(x, tip + 5.0)],
+            accent,
+            egui::Stroke::NONE,
+        ));
+    }
     let count = (((right - left) / t.space_8) as usize).clamp(1, 512);
     for step in key_bins(tracks, last, count).into_iter().flatten() {
         let x = x_at(step);
@@ -397,6 +410,7 @@ fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], 
     hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), cursor, label));
     if (hit.clicked() || hit.dragged() || hit.drag_started())
         && let Some(p) = hit.interact_pointer_pos()
+        && (!track || p.x >= left - t.space_6)
     {
         if hit.clicked()
             && let Some(key) = hovered_key
@@ -757,6 +771,63 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if panel.minimized {
                         return steps;
                     }
+                    let mut model_keys = Vec::new();
+                    let tracks: Vec<KeyTrack<'_>> = match state.selected {
+                        Some(Clip::Study(id)) => {
+                            let study = sources.studies.iter().find(|study| study.id == id);
+                            if let Some(study) = study {
+                                model_keys.extend(study.configs.iter().map(|key| (f64::from(key.step), 0.0)));
+                                model_keys.extend(study.params.iter().map(|key| (f64::from(key.step), 0.0)));
+                                model_keys.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                                model_keys.dedup_by_key(|key| key.0 as u32);
+                                let mut tracks: Vec<KeyTrack<'_>> = study.keys.iter().map(|track| track.points.as_slice()).collect();
+                                tracks.push(&model_keys);
+                                tracks
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        Some(Clip::Exploded(_)) if state.back => vec![EXPLODED_KEYS],
+                        Some(Clip::Exploded(_)) => vec![&EXPLODED_KEYS[..2]],
+                        None => Vec::new(),
+                    };
+                    ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
+                        let interactive = idle && state.selected.is_some();
+                        let labels = ui_kit::PlayLabels { play: tr!(app, "ui.point_cloud_play"), stop: tr!(app, "ui.point_cloud_pause") };
+                        ui.add_enabled_ui(interactive, |ui| {
+                            for control in HistoryTransport::WITH_PLAY {
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
+                                if !control.show_as(ui, rect, state.playing, "animation:transport:", labels).clicked() {
+                                    continue;
+                                }
+                                (state.cursor, state.playing) = match control {
+                                    HistoryTransport::Play if !state.playing && state.cursor >= last => (0.0, true),
+                                    HistoryTransport::Play => (state.cursor, !state.playing),
+                                    HistoryTransport::First => (0.0, false),
+                                    HistoryTransport::Back => ((state.cursor.round() - 1.0).max(0.0), false),
+                                    HistoryTransport::Forward => ((state.cursor.round() + 1.0).min(last), false),
+                                    HistoryTransport::Last => (last, false),
+                                };
+                            }
+                            ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
+                        });
+                        ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
+                        for (forward, label, icon, handle) in [
+                            (false, tr!(app, "animation.workspace.previous_key"), "animation_previous_key", "animation:key:previous"),
+                            (true, tr!(app, "animation.workspace.next_key"), "animation_next_key", "animation:key:next"),
+                        ] {
+                            let key = adjacent_key(&tracks, state.cursor, last, forward);
+                            let key_width = if row_width < t.control_height * 20.0 { t.control_height } else { row_width };
+                            let response = clip_action(ui, label, icon, interactive && key.is_some(), key_width);
+                            crate::scenario::publish_target(handle, response.rect);
+                            if response.clicked()
+                                && let Some(key) = key
+                            {
+                                state.cursor = key;
+                                state.playing = false;
+                            }
+                        }
+                    });
                     let body_height = (band.bottom() - ui.cursor().top() - frame.inner_margin.bottomf() - frame.stroke.width).max(0.0);
                     egui::ScrollArea::vertical()
                         .id_salt(id.with("timeline_controls"))
@@ -770,63 +841,6 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 study_action =
                                     ui.add_enabled_ui(idle && !state.playing, |ui| movement_tools::show(app, ui, &source_doc, study)).inner;
                             }
-                            let mut model_keys = Vec::new();
-                            let tracks: Vec<KeyTrack<'_>> = match state.selected {
-                                Some(Clip::Study(id)) => {
-                                    let study = app.session.doc.assembly.studies.iter().find(|study| study.id == id);
-                                    if let Some(study) = study {
-                                        model_keys.extend(study.configs.iter().map(|key| (f64::from(key.step), 0.0)));
-                                        model_keys.extend(study.params.iter().map(|key| (f64::from(key.step), 0.0)));
-                                        model_keys.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                                        model_keys.dedup_by_key(|key| key.0 as u32);
-                                        let mut tracks: Vec<KeyTrack<'_>> = study.keys.iter().map(|track| track.points.as_slice()).collect();
-                                        tracks.push(&model_keys);
-                                        tracks
-                                    } else {
-                                        Vec::new()
-                                    }
-                                }
-                                Some(Clip::Exploded(_)) if state.back => vec![EXPLODED_KEYS],
-                                Some(Clip::Exploded(_)) => vec![&EXPLODED_KEYS[..2]],
-                                None => Vec::new(),
-                            };
-                            ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
-                                let interactive = idle && state.selected.is_some();
-                                let labels = ui_kit::PlayLabels { play: tr!(app, "ui.point_cloud_play"), stop: tr!(app, "ui.point_cloud_pause") };
-                                ui.add_enabled_ui(interactive, |ui| {
-                                    for control in HistoryTransport::WITH_PLAY {
-                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
-                                        if !control.show_as(ui, rect, state.playing, "animation:transport:", labels).clicked() {
-                                            continue;
-                                        }
-                                        (state.cursor, state.playing) = match control {
-                                            HistoryTransport::Play if !state.playing && state.cursor >= last => (0.0, true),
-                                            HistoryTransport::Play => (state.cursor, !state.playing),
-                                            HistoryTransport::First => (0.0, false),
-                                            HistoryTransport::Back => ((state.cursor.round() - 1.0).max(0.0), false),
-                                            HistoryTransport::Forward => ((state.cursor.round() + 1.0).min(last), false),
-                                            HistoryTransport::Last => (last, false),
-                                        };
-                                    }
-                                    ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
-                                });
-                                ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
-                                for (forward, label, icon, handle) in [
-                                    (false, tr!(app, "animation.workspace.previous_key"), "animation_previous_key", "animation:key:previous"),
-                                    (true, tr!(app, "animation.workspace.next_key"), "animation_next_key", "animation:key:next"),
-                                ] {
-                                    let key = adjacent_key(&tracks, state.cursor, last, forward);
-                                    let key_width = if row_width < t.control_height * 20.0 { t.control_height } else { row_width };
-                                    let response = clip_action(ui, label, icon, interactive && key.is_some(), key_width);
-                                    crate::scenario::publish_target(handle, response.rect);
-                                    if response.clicked()
-                                        && let Some(key) = key
-                                    {
-                                        state.cursor = key;
-                                        state.playing = false;
-                                    }
-                                }
-                            });
                             if state.selected.is_some() {
                                 let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &tracks, timeline_label, None)).inner;
                                 if let Some(at) = scrub {
@@ -837,7 +851,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             if let Some(Clip::Study(id)) = state.selected
                                 && let Some(study) = sources.studies.iter().find(|study| study.id == id)
                             {
-                                let row_height = t.control_height + t.space_16 + ui.spacing().item_spacing.y;
+                                let row_height = key_lane_height(&t, true) + ui.spacing().item_spacing.y;
                                 egui::ScrollArea::vertical()
                                     .id_salt("native_joint_lanes")
                                     .max_height(row_height * 3.0)
@@ -1132,6 +1146,18 @@ mod tests {
         assert_eq!(bins[0], Some(0.0));
         assert_eq!(bins[3], Some(3.25));
         assert_eq!(bins[12], Some(12.0));
+    }
+
+    #[test]
+    fn compact_track_lanes_leave_room_for_the_time_axis() {
+        let t = Tokens::get();
+        assert!(key_lane_height(&t, true) < key_lane_height(&t, false));
+        for width in [180.0, 360.0, 640.0, 1200.0] {
+            let inset = key_lane_left_inset(width, &t);
+            assert!(inset > t.space_12);
+            assert!(inset + t.space_12 < width);
+            assert!(inset <= t.form_label_width + t.space_12);
+        }
     }
 
     #[test]
