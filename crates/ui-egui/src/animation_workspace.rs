@@ -3,6 +3,7 @@
 //! timeline semantics. This module owns only selection and workspace navigation.
 
 use crate::SolveApp;
+use crate::animation_export_settings::{self, ExportSettings};
 use crate::ui_kit::{self, BackingTooltipExt as _, HistoryTransport};
 use serde_json::{Value, json};
 use solidcraft_engine::panels::Direction;
@@ -89,6 +90,7 @@ pub(crate) struct Pose {
 pub(crate) struct State {
     owner: Option<(u64, u64)>,
     selected: Option<Clip>,
+    export: ExportSettings,
     back: bool,
     cursor: f64,
     playing: bool,
@@ -101,11 +103,17 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn enter_owner(&mut self, owner: (u64, u64)) {
+    fn enter_owner(&mut self, owner: (u64, u64), legacy_size: bool) {
         if self.owner != Some(owner) {
             self.cancel_preview();
             // The old reply must still drain before starting a new solve.
-            *self = Self { owner: Some(owner), pending: self.pending.take(), timeline_panel: self.timeline_panel, ..Self::default() };
+            *self = Self {
+                owner: Some(owner),
+                pending: self.pending.take(),
+                timeline_panel: self.timeline_panel,
+                export: ExportSettings::with_legacy_initial_resolution(legacy_size),
+                ..Self::default()
+            };
         }
     }
 
@@ -473,14 +481,20 @@ fn export_card_bounds(free: egui::Rect, axis: egui::Rect, gap: f32, min_height: 
     (bounds.is_finite() && bounds.width() >= 96.0 && bounds.height() >= min_height).then_some(bounds)
 }
 
-fn show_viewport_export(app: &mut SolveApp, ui: &mut egui::Ui, id: egui::Id, viewport: egui::Rect, enabled: bool) -> bool {
+fn show_viewport_export(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    viewport: egui::Rect,
+    state: &mut ExportSettings,
+    enabled: bool,
+) -> bool {
     let t = Tokens::get();
     let free = crate::shell::workspace_content(app, viewport);
     let free = timeline_bounds(free, &crate::shell::left_panels(app), t.space_8);
     let free = crate::shell::bottom_readout_rect(app, free);
     let compass = crate::viewport::axis_rect(app, viewport);
     let ctx = ui.ctx().clone();
-    let label = tr!(app, "animation.workspace.export_viewport");
     let card = export_card_bounds(free, compass, t.space_8, t.control_height + 2.0 * t.space_8 + 2.0).map(|bounds| {
         let container = ui_kit::Container::floating_card(ui_kit::Surface::Panel);
         let frame = container.frame(&ctx, t.dialog_body, crate::frame::Side::Right).inner_margin(t.space_8);
@@ -498,9 +512,12 @@ fn show_viewport_export(app: &mut SolveApp, ui: &mut egui::Ui, id: egui::Id, vie
                     .show_frame(ui, frame, bounds, |ui| {
                         let width = (bounds.width() - inset).max(0.0);
                         ui.set_width(width);
-                        let button = clip_action(ui, label, "export", enabled, width);
-                        crate::scenario::publish_target("animation:export:viewport", button.rect);
-                        button.clicked()
+                        egui::ScrollArea::vertical()
+                            .id_salt(id.with("animation_export_scroll"))
+                            .auto_shrink([false, true])
+                            .max_height((bounds.height() - inset).max(0.0))
+                            .show(ui, |ui| animation_export_settings::show(app, ui, id, state, enabled))
+                            .inner
                     })
                     .inner
             });
@@ -544,7 +561,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let owner = (app.session.uid, app.docs.views.active().id);
     let id = ui.scope_id().with(("native_animation", owner));
     let mut state = std::mem::take(&mut app.animation_workspace_state);
-    state.enter_owner(owner);
+    state.enter_owner(owner, app.preferences.animation_legacy_export_resolution);
     let prior = state.selected;
     let was_back = state.back;
     state.selected = choose(&clips, prior);
@@ -887,8 +904,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rect = ui.available_rect_before_wrap();
     let selected = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id));
     let export_rect = crate::shell::bottom_readout_rect(app, rect);
-    let export = show_viewport_export(app, ui, id, export_rect, idle && selected.is_some())
-        .then(|| selected.map(|(clip, name)| (clip.selector(state.back), name.clone())))
+    let export = show_viewport_export(app, ui, id, export_rect, &mut state.export, idle && selected.is_some())
+        .then(|| selected.map(|(clip, name)| (clip.selector(state.back), name.clone(), state.export.size)))
         .flatten();
     // A read-only scratch pose is visible only while drawing this animation canvas.
     // Leaving the view or entering a native tool exposes the real CAD session again.
@@ -901,8 +918,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::viewport::show(app, &mut viewport);
     app.animation_preview = None;
     app.animation_workspace_state = state;
-    if let Some((selector, name)) = export {
-        crate::dialogs_motion::export_saved_animation(app, selector, &name);
+    if let Some((selector, name, size)) = export {
+        crate::dialogs_motion::export_saved_animation(app, selector, &name, size);
     }
 }
 
@@ -958,7 +975,7 @@ mod tests {
         let new_owner = (key.owner.0, key.owner.1 + 1);
         state.cancel_unfocused(Some(new_owner));
         assert!(!state.playing);
-        state.enter_owner(new_owner);
+        state.enter_owner(new_owner, false);
         let pending = state.pending.take().unwrap();
         assert!(pending.cancelled.load(Ordering::Relaxed));
         assert!(matches!(pending.poll(None), PoseReply::Waiting));
@@ -999,6 +1016,23 @@ mod tests {
         assert!(matches!(pending.poll(Some(key)), PoseReply::Current(Err(PoseError::NoPose))));
         drop(pending);
         assert!(cancellation.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn fresh_workspace_resolution_respects_preference_without_overwriting_active_export() {
+        let mut state = State::default();
+        state.enter_owner((7, 12), false);
+        assert_eq!(state.export.size, (1920, 1080));
+        state.export.size = (1366, 768);
+        state.timeline_panel.minimized = true;
+
+        state.enter_owner((7, 12), true);
+        assert_eq!(state.export.size, (1366, 768));
+        state.enter_owner((7, 13), true);
+        assert_eq!(state.export.size, (800, 500));
+        assert!(state.timeline_panel.minimized);
+        state.enter_owner((7, 14), false);
+        assert_eq!(state.export.size, (1920, 1080));
     }
 
     #[test]

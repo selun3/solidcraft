@@ -31,6 +31,7 @@ pub(crate) mod assemble_snap;
 #[doc(hidden)]
 pub mod bench_support;
 pub use solidcraft_ui_kit::blur;
+mod animation_export_settings;
 mod animation_workspace;
 pub mod bom_panel;
 mod boundary_curves;
@@ -143,6 +144,7 @@ mod finish_field;
 mod font_literals_tests;
 pub mod fonts;
 pub mod forms_prototype;
+mod render_quick_catalog;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod gizmo;
