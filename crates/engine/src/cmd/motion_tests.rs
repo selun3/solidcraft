@@ -6223,3 +6223,42 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     run(&mut s, "explode.show", json!({}));
     assert_eq!(s.pending_moves, moved);
 }
+
+#[test]
+fn retime_selected_movement_keys_is_one_undo_without_editing_the_joint() {
+    let mut s = rail();
+    run(&mut s, "parameters.add", json!({"name":"travel","expression":"5 mm"}));
+    let study = run(
+        &mut s,
+        "motion.study",
+        json!({"steps":24,"keys":[
+            {"joint":"Rail","points":[[0,0],[4.25,"travel"],[10.5,8],[24,12]],"easings":["linear","ease_in_out","step"]}
+        ]}),
+    )["study"]
+        .as_u64()
+        .unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    let joint = before.keys[0].joint;
+    let position = s.doc.assembly.joints[0].values.clone();
+    let selected = json!([{"joint":joint,"index":0,"step":4.25},{"joint":joint,"index":0,"step":10.5}]);
+    let edit = |offset, scale| json!({"study":study,"retime_movement":{"keys":selected,"offset":offset,"scale":scale}});
+    let undo = s.undo.len();
+    let mut mixed = edit(0.5, 0.8);
+    mixed["name"] = json!("invalid mixed edit");
+    assert!(s.execute("motion.study", &mixed).is_err());
+    assert!(s.execute("motion.study", &edit(18.0, 1.0)).is_err());
+    assert_eq!(s.undo.len(), undo);
+    assert_eq!(s.doc.assembly.studies[0], before);
+
+    let mut expected = before.clone();
+    expected.keys[0].points[1].0 = 4.75;
+    expected.keys[0].points[2].0 = 12.5;
+    run(&mut s, "motion.study", edit(0.5, 1.24));
+    assert_eq!(s.doc.assembly.studies[0], expected);
+    assert_eq!(s.doc.assembly.joints[0].values, position);
+    assert_eq!(s.undo.len(), undo + 1);
+    let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(loaded.assembly.studies[0], expected);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
+}

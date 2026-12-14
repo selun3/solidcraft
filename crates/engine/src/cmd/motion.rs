@@ -130,6 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
+         retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
          configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
          → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
@@ -1262,6 +1263,34 @@ pub(crate) fn study_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.study";
     let existing = if p.get("study").is_some() { Some(study_index(s, p, cmd)?) } else { None };
+    if let Some(raw) = p.get("retime_movement") {
+        if p.as_object().is_none_or(|args| args.keys().any(|key| !matches!(key.as_str(), "study" | "retime_movement"))) {
+            return Err(bad(cmd, "retime_movement cannot be combined with other study edits"));
+        }
+        let index = existing.ok_or_else(|| bad(cmd, "retime_movement requires an existing study"))?;
+        let before = &s.doc.assembly.studies[index];
+        let op = serde_json::from_value::<crate::schema::motion::MotionStudyRetime>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+        let keys = super::motion_retime::retimed_keys(&before.keys, before.steps, &op).map_err(|why| bad(cmd, why))?;
+        let mut after = before.clone();
+        after.keys = keys;
+        if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &after).into_iter().next() {
+            return Err(bad(cmd, err));
+        }
+        let warnings = study_limit_warnings(s, &after.keys);
+        let reply = typed_reply(
+            cmd,
+            MotionStudySaved {
+                study: after.id,
+                name: after.name.clone(),
+                steps: after.steps,
+                keys: after.keys.len(),
+                warnings,
+                param_warnings: Vec::new(),
+            },
+        )?;
+        s.doc_mut().assembly.studies[index] = after;
+        return Ok(reply);
+    }
     let steps = match p.get("steps") {
         Some(v) => {
             let n = v.as_f64().filter(|n| n.is_finite() && *n >= 1.0 && *n <= 100_000.0).ok_or_else(|| bad(cmd, "`steps` must be 1…100000"))?;

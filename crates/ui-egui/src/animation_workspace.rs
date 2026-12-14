@@ -15,9 +15,17 @@ use std::sync::{
     mpsc,
 };
 
+#[path = "animation_selection.rs"]
+mod key_selection;
+#[path = "animation_monitor_layout.rs"]
+mod monitor_layout;
+use key_selection::{MovementKey, Selection};
 #[path = "animation_movement_tools.rs"]
 mod movement_tools;
+#[path = "animation_timeline_range.rs"]
+mod timeline_range;
 use std::time::Duration;
+use timeline_range::TimelineRange;
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_ANIMATION").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -99,10 +107,61 @@ pub(crate) struct State {
     looping: bool,
     timeline_panel: TimelinePanel,
     export_marks: Option<std::ops::Range<usize>>,
+    time_range: TimelineRange,
+    monitor_maximized: bool,
+    monitor_fraction: Option<f32>,
+    properties_tab: bool,
+    selected_keys: Selection,
+    selection_revision: Option<u64>,
+    active_track: Option<(u64, usize)>,
+    locked_tracks: std::collections::BTreeSet<(u64, usize)>,
+    movement_folded: bool,
+    snap_disabled: bool,
+    retime_offset: f64,
+    retime_scale: Option<f64>,
+    retime_request: Option<RetimeRequest>,
     pending_track_delete: Option<movement_tools::PendingDelete>,
     pending: Option<PendingPose>,
     shown: Option<(PoseKey, Pose)>,
     failed: Option<PoseKey>,
+}
+
+#[derive(Clone)]
+struct RetimeRequest {
+    study: u64,
+    revision: u64,
+    keys: Vec<MovementKey>,
+    offset: f64,
+    scale: f64,
+}
+
+impl State {
+    fn request_retime(&mut self, revision: u64, offset: f64, scale: f64) {
+        let Some(Clip::Study(study)) = self.selected else {
+            return;
+        };
+        let keys = self.selected_keys.keys();
+        if self.selection_revision != Some(revision)
+            || keys.is_empty()
+            || keys.iter().any(|key| self.locked_tracks.contains(&key.track()))
+            || self.playing
+            || self.retime_request.is_some()
+            || !offset.is_finite()
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return;
+        }
+        self.retime_request = Some(RetimeRequest { study, revision, keys: keys.to_vec(), offset, scale });
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected_keys.clear();
+        self.active_track = None;
+        self.retime_offset = 0.0;
+        self.retime_scale = None;
+        self.retime_request = None;
+    }
 }
 
 impl State {
@@ -191,9 +250,12 @@ impl TimelinePanel {
         }
         let header = t.control_height + t.space_4 * 3.0 + t.space_6;
         let max_height = (bounds.height() * 0.62).max(header).min(bounds.height());
-        let min_height = (header + t.control_height * 3.0 + t.space_16).min(max_height);
-        let height =
-            if self.minimized { header.min(max_height) } else { self.height.unwrap_or(t.control_height * 8.0).clamp(min_height, max_height) };
+        let min_height = (header + t.control_height * 4.0 + t.space_16).min(max_height);
+        let height = if self.minimized {
+            header.min(max_height)
+        } else {
+            self.height.unwrap_or((bounds.height() * 0.43).min(t.control_height * 8.0)).clamp(min_height, max_height)
+        };
         let width = if self.floating_origin.is_some() { bounds.width().min(t.form_label_width * 7.5) } else { bounds.width() };
         let origin = self.floating_origin.unwrap_or(egui::pos2(bounds.left(), bounds.bottom() - height));
         let extent = bounds.max - egui::vec2(width, height);
@@ -219,9 +281,9 @@ fn panel_drag(ui: &egui::Ui, response: &egui::Response, initial: egui::Vec2, dir
     None
 }
 
-fn frame_at(cursor: f64, duration_steps: u32) -> (usize, usize) {
+fn frame_at(cursor: f64, duration_steps: u32, playing: bool) -> (usize, usize) {
     let source_last = duration_steps.max(1) as usize;
-    let last = source_last.min(INTERACTIVE_LAST);
+    let last = if !playing && source_last <= 3600 { source_last } else { source_last.min(INTERACTIVE_LAST) };
     let at = (cursor / source_last as f64).clamp(0.0, 1.0);
     ((last as f64 * at).round() as usize, last)
 }
@@ -293,11 +355,11 @@ fn time_text(step: f64) -> String {
     format!("{:.2}", step / FPS).trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-fn key_bins(tracks: &[KeyTrack<'_>], last: f64, count: usize) -> Vec<Option<f64>> {
+fn key_bins(tracks: &[KeyTrack<'_>], first: f64, last: f64, count: usize) -> Vec<Option<f64>> {
     let mut bins = vec![None; count + 1];
-    let span = last / count as f64;
+    let span = (last - first) / count as f64;
     for track in tracks {
-        let start = track.partition_point(|(step, _)| *step < 0.0);
+        let start = track.partition_point(|(step, _)| *step < first);
         let end = track.partition_point(|(step, _)| *step < last);
         if track.get(end).is_some_and(|point| point.0 == last) {
             bins[count] = Some(last);
@@ -307,13 +369,13 @@ fn key_bins(tracks: &[KeyTrack<'_>], last: f64, count: usize) -> Vec<Option<f64>
             if !step.is_finite() {
                 break;
             }
-            let bin = ((step / span).floor() as usize).min(count - 1);
+            let bin = (((step - first) / span).floor() as usize).min(count - 1);
             let slot = &mut bins[bin];
             // Use one actual key as the representative, not the bin centre.
             if slot.is_none_or(|old| step < old) {
                 *slot = Some(step);
             }
-            let upper = (bin + 1) as f64 * span;
+            let upper = first + (bin + 1) as f64 * span;
             let skip = tail.partition_point(|(s, _)| *s < upper).max(1);
             tail = &tail[skip..];
         }
@@ -333,36 +395,81 @@ fn key_lane_left_inset(width: f32, t: &Tokens) -> f32 {
 #[derive(Clone, Copy)]
 enum Lane<'a> {
     Ruler(Option<&'a std::ops::Range<usize>>),
-    Joint(u64, usize),
+    Joint { joint: u64, dof: usize, active: bool, selected: &'a [MovementKey], locked: bool, snap: bool },
 }
 
-fn key_lane(ui: &mut egui::Ui, width: f32, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], label: &str, lane: Lane<'_>) -> Option<f64> {
+#[derive(Clone, Copy)]
+enum LaneEvent {
+    Seek(f64),
+    Track,
+    Key(f64),
+    DragStart(f64),
+    DragEnd(f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct KeyDrag {
+    step: f64,
+    x: f32,
+    frames_per_pixel: f64,
+}
+
+#[derive(Clone, Copy)]
+struct TimeAxis {
+    last: f64,
+    range: TimelineRange,
+}
+
+impl TimeAxis {
+    fn first(self) -> f64 {
+        self.last * self.range.start()
+    }
+    fn end(self) -> f64 {
+        self.last * self.range.end()
+    }
+    fn x(self, left: f32, right: f32, step: f64) -> f32 {
+        egui::lerp(left..=right, self.range.fraction_of((step / self.last).clamp(self.range.start(), self.range.end())).unwrap_or(0.0) as f32)
+    }
+}
+
+fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: &[KeyTrack<'_>], label: &str, lane: Lane<'_>) -> Option<LaneEvent> {
     let t = Tokens::get();
     let inset = key_lane_left_inset(width, &t);
     if width <= inset + t.space_12 {
         return None;
     }
-    let track = matches!(lane, Lane::Joint(..));
+    let last = axis.last;
+    let first = axis.first();
+    let end = axis.end();
+    let track = matches!(lane, Lane::Joint { .. });
     let (r, hit) = ui.allocate_exact_size(egui::vec2(width, key_lane_height(&t, track)), egui::Sense::click_and_drag());
+    if !ui.is_rect_visible(r) {
+        return None;
+    }
     let left = r.left() + inset;
     let right = r.right() - t.space_12;
     let y = if track { r.center().y } else { r.bottom() - t.space_10 };
-    if let Lane::Joint(joint, dof) = lane {
+    if let Lane::Joint { joint, dof, .. } = lane {
         crate::scenario::publish_target(&format!("animation:tracks:joint:{joint}:{dof}"), r);
     } else {
         crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, y));
         crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, y));
     }
     // Time increases left to right, including with RTL chrome.
-    let x_at = |step: f64| egui::lerp(left..=right, (step / last).clamp(0.0, 1.0) as f32);
-    let step_at = |x: f32| f64::from(((x - left) / (right - left)).clamp(0.0, 1.0)) * last;
-    let hover_radius = last * f64::from(t.space_8 / (right - left));
-    let hovered_key = hit.hover_pos().filter(|p| (p.y - y).abs() <= t.space_8).and_then(|p| nearby_key(tracks, step_at(p.x), last, hover_radius));
+    let x_at = |step: f64| axis.x(left, right, step);
+    let step_at = |x: f32| axis.range.domain_at(f64::from((x - left) / (right - left))).unwrap_or(axis.range.start()) * last;
+    let hover_radius = (end - first) * f64::from(t.space_8 / (right - left));
+    let hovered_key = hit
+        .hover_pos()
+        .filter(|p| (p.y - y).abs() <= t.space_8 && p.x >= left && p.x <= right)
+        .and_then(|p| nearby_key(tracks, step_at(p.x), last, hover_radius))
+        .filter(|k| (first..=end).contains(k));
     let painter = ui.painter_at(r);
     let accent = if ui.is_enabled() { t.accent } else { t.text_dim };
     let ruler_y = r.top() + t.space_8;
     let font = egui::FontId::monospace(t.font_small);
-    painter.rect_filled(r, t.radius_sm, t.panel);
+    let selected_track = matches!(lane, Lane::Joint { active: true, .. });
+    painter.rect_filled(r, t.radius_sm, if selected_track { t.selected_bg } else { t.panel });
     painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], egui::Stroke::new(1.0, t.text_dim));
     if track {
         let title = ui_kit::ellipsize_middle(ui, label, egui::FontId::proportional(t.font_caption), (inset - 2.0 * t.space_12).max(0.0));
@@ -375,40 +482,56 @@ fn key_lane(ui: &mut egui::Ui, width: f32, last: f64, cursor: f64, tracks: &[Key
             t.text,
         );
     } else {
-        let spacing = ruler_spacing(last, right - left);
-        let mut tick = spacing;
-        while tick < last && x_at(tick) < right - t.space_24 * 2.0 {
+        let spacing = ruler_spacing(end - first, right - left);
+        let mut tick = (first / spacing).floor() * spacing + spacing;
+        while tick < end && x_at(tick) < right - t.space_24 * 2.0 {
+            if x_at(tick) < left + t.space_24 {
+                tick += spacing;
+                continue;
+            }
             let x = x_at(tick);
             painter.line_segment([egui::pos2(x, ruler_y + t.space_8), egui::pos2(x, y - t.space_6)], egui::Stroke::new(1.0, t.border));
             ui_kit::paint_anchored(&painter, egui::pos2(x, ruler_y), egui::Align2::CENTER_CENTER, time_text(tick), font.clone(), t.text_dim);
             tick += spacing;
         }
         if right - left >= 60.0 {
-            ui_kit::paint_anchored(&painter, egui::pos2(left, ruler_y), egui::Align2::LEFT_CENTER, "0", font.clone(), t.text);
-            ui_kit::paint_anchored(&painter, egui::pos2(right, ruler_y), egui::Align2::RIGHT_CENTER, format!("{} s", time_text(last)), font, t.text);
+            ui_kit::paint_anchored(&painter, egui::pos2(left, ruler_y), egui::Align2::LEFT_CENTER, time_text(first), font.clone(), t.text);
+            ui_kit::paint_anchored(&painter, egui::pos2(right, ruler_y), egui::Align2::RIGHT_CENTER, format!("{} s", time_text(end)), font, t.text);
         }
     }
 
     if let Lane::Ruler(Some(marks)) = lane {
+        let a = (marks.start as f64).max(first);
+        let b = (marks.end as f64).min(end);
+        if a < b {
+            let span = egui::Rect::from_min_max(egui::pos2(x_at(a), ruler_y + t.space_8), egui::pos2(x_at(b), r.bottom()));
+            painter.rect_filled(span, 0.0, t.accent.gamma_multiply(0.16));
+        }
         for mark in [marks.start, marks.end] {
+            if !(first..=end).contains(&(mark as f64)) {
+                continue;
+            }
             let x = x_at(mark as f64);
             painter.line_segment([egui::pos2(x, ruler_y + t.space_8), egui::pos2(x, r.bottom())], egui::Stroke::new(t.space_2, t.text_dim));
         }
     }
-    let x = x_at(cursor);
-    let tip = if track { r.top() } else { ruler_y + t.space_6 };
-    painter.line_segment([egui::pos2(x, tip), egui::pos2(x, r.bottom() - t.space_2)], egui::Stroke::new(1.5, accent));
-    if !track {
-        painter.add(egui::Shape::convex_polygon(
-            vec![egui::pos2(x - 4.0, tip), egui::pos2(x + 4.0, tip), egui::pos2(x, tip + 5.0)],
-            accent,
-            egui::Stroke::NONE,
-        ));
+    if (first..=end).contains(&cursor) {
+        let x = x_at(cursor);
+        let tip = if track { r.top() } else { ruler_y + t.space_6 };
+        painter.line_segment([egui::pos2(x, tip), egui::pos2(x, r.bottom() - t.space_2)], egui::Stroke::new(1.5, accent));
+        if !track {
+            painter.add(egui::Shape::convex_polygon(
+                vec![egui::pos2(x - 4.0, tip), egui::pos2(x + 4.0, tip), egui::pos2(x, tip + 5.0)],
+                accent,
+                egui::Stroke::NONE,
+            ));
+        }
     }
     let count = (((right - left) / t.space_8) as usize).clamp(1, 512);
-    for step in key_bins(tracks, last, count).into_iter().flatten() {
+    for step in key_bins(tracks, first, end, count).into_iter().flatten() {
         let x = x_at(step);
-        let highlighted = hovered_key == Some(step) || (step - cursor).abs() < 1e-6;
+        let selected = if let Lane::Joint { joint, dof, selected, .. } = lane { selected.contains(&MovementKey { joint, dof, step }) } else { false };
+        let highlighted = selected || hovered_key == Some(step) || (step - cursor).abs() < 1e-6;
         let size = if highlighted { t.space_6 } else { t.space_4 + 1.0 };
         let ink = if highlighted { accent } else { t.text };
         painter.add(egui::Shape::convex_polygon(
@@ -420,6 +543,51 @@ fn key_lane(ui: &mut egui::Ui, width: f32, last: f64, cursor: f64, tracks: &[Key
     let tip = if let Some(step) = hovered_key { format!("{:.3} s", step / FPS) } else { label.to_owned() };
     let hit = hit.backing_on_hover_text(tip);
     hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), cursor, label));
+    let drag_id = hit.id.with("movement_key_drag");
+    if let Lane::Joint { locked, snap, .. } = lane {
+        if hit.drag_started()
+            && !locked
+            && ui.is_enabled()
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            && (origin.y - y).abs() <= t.space_8
+            && origin.x >= left
+            && origin.x <= right
+            && let Some(step) = nearby_key(tracks, step_at(origin.x), last, hover_radius).filter(|k| (first..=end).contains(k))
+        {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, KeyDrag { step, x: origin.x, frames_per_pixel: (end - first) / f64::from(right - left) }));
+            return Some(LaneEvent::DragStart(step));
+        }
+        let drag = ui.ctx().data(|d| d.get_temp::<KeyDrag>(drag_id));
+        if let Some(drag) = drag {
+            let at = hit.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+            let delta = at.map_or(0.0, |p| f64::from(p.x - drag.x) * drag.frames_per_pixel);
+            let delta = if snap { delta.round() } else { delta };
+            let cancel = locked || !ui.is_enabled() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if cancel || hit.drag_stopped() {
+                ui.ctx().data_mut(|d| d.remove::<KeyDrag>(drag_id));
+                if !cancel && delta != 0.0 {
+                    return Some(LaneEvent::DragEnd(drag.step, delta));
+                }
+                return None;
+            }
+            if hit.dragged() {
+                let x = x_at(drag.step + delta);
+                painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], egui::Stroke::new(t.space_2, accent));
+                return None;
+            }
+            ui.ctx().data_mut(|d| d.remove::<KeyDrag>(drag_id));
+        }
+        if hit.clicked() {
+            if let Some(p) = hit.interact_pointer_pos()
+                && p.x < left
+            {
+                return Some(LaneEvent::Track);
+            }
+            if let Some(step) = hovered_key {
+                return Some(LaneEvent::Key(step));
+            }
+        }
+    }
     if (hit.clicked() || hit.dragged() || hit.drag_started())
         && let Some(p) = hit.interact_pointer_pos()
         && (!track || p.x >= left - t.space_6)
@@ -427,24 +595,125 @@ fn key_lane(ui: &mut egui::Ui, width: f32, last: f64, cursor: f64, tracks: &[Key
         if hit.clicked()
             && let Some(key) = hovered_key
         {
-            return Some(key);
+            return Some(LaneEvent::Seek(key));
         }
-        return Some(step_at(p.x).round());
+        return Some(LaneEvent::Seek(step_at(p.x).round().clamp(0.0, last)));
     }
     if hit.has_focus() && ui.is_enabled() {
         let (movement, key_jump) = ui.input(|input| {
-            let direction = i32::from(input.key_pressed(egui::Key::ArrowRight)) - i32::from(input.key_pressed(egui::Key::ArrowLeft));
-            (direction, input.modifiers.shift)
+            (i32::from(input.key_pressed(egui::Key::ArrowRight)) - i32::from(input.key_pressed(egui::Key::ArrowLeft)), input.modifiers.shift)
         });
         if movement != 0 {
             return if key_jump {
-                adjacent_key(tracks, cursor, last, movement > 0)
+                adjacent_key(tracks, cursor, last, movement > 0).map(LaneEvent::Seek)
             } else {
-                Some((cursor.round() + f64::from(movement)).clamp(0.0, last))
+                Some(LaneEvent::Seek((cursor.round() + f64::from(movement)).clamp(0.0, last)))
             };
         }
     }
     None
+}
+
+/// Presentation-only navigator. Its initial range is frozen for the whole drag,
+/// so moving a grip never accumulates a delta or changes the actual clip.
+fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut TimelineRange) {
+    let t = Tokens::get();
+    let inset = key_lane_left_inset(width, &t);
+    let (r, hit) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::click_and_drag());
+    let left = r.left() + inset;
+    let right = r.right() - t.space_12;
+    if right - left < 2.0 * t.space_2 {
+        return;
+    }
+    let track = egui::Rect::from_min_max(egui::pos2(left, r.top() + t.space_6), egui::pos2(right, r.bottom() - t.space_6));
+    let x = |v: f64| egui::lerp(left..=right, v as f32);
+    let fraction = |p: f32| f64::from((p - left) / (right - left));
+    let drag_id = hit.id.with("time_navigator_origin");
+    if hit.drag_started() {
+        ui.ctx().data_mut(|d| d.insert_temp(drag_id, *range));
+    }
+    if hit.dragged() {
+        if let (Some(initial), Some(origin), Some(current)) =
+            (ui.ctx().data(|d| d.get_temp::<TimelineRange>(drag_id)), ui.input(|i| i.pointer.press_origin()), hit.interact_pointer_pos())
+        {
+            let a = x(initial.start());
+            let b = x(initial.end());
+            let grip = t.space_8;
+            let delta = fraction(current.x - origin.x + left);
+            *range = initial;
+            if (origin.x - a).abs() <= grip && (origin.x - a).abs() <= (origin.x - b).abs() {
+                range.set_start(initial.start() + delta);
+            } else if (origin.x - b).abs() <= grip {
+                range.set_end(initial.end() + delta);
+            } else {
+                range.pan(delta);
+            }
+            ui.ctx().request_repaint();
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<TimelineRange>(drag_id));
+    }
+    if hit.double_clicked() {
+        range.fit();
+    } else if hit.clicked() {
+        hit.request_focus();
+        if let Some(p) = hit.interact_pointer_pos() {
+            let at = fraction(p.x);
+            if !(range.start()..=range.end()).contains(&at) {
+                range.pan(at - (range.start() + range.end()) * 0.5);
+            }
+        }
+    }
+    if hit.has_focus() {
+        let (direction, mods, fit) = ui.input(|i| {
+            (
+                i32::from(i.key_pressed(egui::Key::ArrowRight)) - i32::from(i.key_pressed(egui::Key::ArrowLeft)),
+                i.modifiers,
+                i.key_pressed(egui::Key::Home),
+            )
+        });
+        let delta = f64::from(direction) * range.span() * 0.1;
+        if fit {
+            range.fit();
+        } else if direction != 0 {
+            if mods.shift {
+                range.set_start(range.start() + delta);
+            } else if mods.alt {
+                range.zoom_at((range.start() + range.end()) * 0.5, if direction > 0 { 1.1 } else { 1.0 / 1.1 });
+            } else if mods.ctrl || mods.command {
+                range.set_end(range.end() + delta);
+            } else {
+                range.pan(delta);
+            }
+        }
+    }
+    let thumb = egui::Rect::from_min_max(egui::pos2(x(range.start()), track.top()), egui::pos2(x(range.end()), track.bottom()));
+    let p = ui.painter_at(r);
+    p.rect_filled(track, t.control_radius, t.panel);
+    p.rect_filled(thumb, t.control_radius, t.accent.gamma_multiply(0.65));
+    if hit.has_focus() {
+        p.rect_stroke(track, t.control_radius, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    }
+    for edge in [thumb.left(), thumb.right()] {
+        let edge = edge.clamp(track.left() + t.space_2, track.right() - t.space_2);
+        p.line_segment(
+            [egui::pos2(edge, track.top() + t.space_2), egui::pos2(edge, track.bottom() - t.space_2)],
+            egui::Stroke::new(t.space_2, t.text),
+        );
+    }
+    if hit.hovered() {
+        if let Some(p) = hit.hover_pos() {
+            let edge = (p.x - thumb.left()).abs().min((p.x - thumb.right()).abs()) <= t.space_8;
+            ui.ctx().set_cursor_icon(if edge { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grab });
+        }
+    }
+    let label = tr!(app, "animation.navigator.help");
+    hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), range.span(), label));
+    let hit = hit.backing_on_hover_text(label);
+    crate::scenario::publish_target("animation:timeline:navigator", hit.rect);
+    crate::scenario::publish_handle("animation:timeline:navigator:left", egui::pos2(thumb.left(), thumb.center().y));
+    crate::scenario::publish_handle("animation:timeline:navigator:right", egui::pos2(thumb.right(), thumb.center().y));
+    crate::scenario::publish_handle("animation:timeline:navigator:body", thumb.center());
 }
 
 fn clip_action(ui: &mut egui::Ui, label: &str, icon: &str, enabled: bool, row_width: f32) -> egui::Response {
@@ -457,6 +726,11 @@ fn clip_action(ui: &mut egui::Ui, label: &str, icon: &str, enabled: bool, row_wi
 
 pub(crate) fn actions_enabled(app: &SolveApp) -> bool {
     crate::workspace::switcher_available(app) && app.dialog.is_none() && app.tool.is_none()
+}
+/// The Animation editor owns the upper Browser and lower timeline only while
+/// the read-only editor layout is active. Native authoring restores the host.
+pub(crate) fn owns_editor_layout(app: &SolveApp) -> bool {
+    active(app) && actions_enabled(app)
 }
 
 /// The ribbon can paint before this view's timeline. Resolve the study
@@ -499,10 +773,32 @@ fn timeline_bounds(mut bounds: egui::Rect, left_panels: &[egui::Rect], gap: f32)
     bounds
 }
 
+pub(crate) const EDIT_TAB: &str = "ANIMATION EDIT";
 pub(crate) const EXPORT_TAB: &str = "ANIMATION EXPORT";
 
 pub(crate) fn ribbon_tab(tab: &str) -> bool {
-    matches!(tab, "ANIMATION" | EXPORT_TAB)
+    matches!(tab, "ANIMATION" | EDIT_TAB | EXPORT_TAB)
+}
+
+/// Edit uses the same native key selection and guarded transaction as Properties.
+pub(crate) fn edit_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
+    if !rect.is_positive() {
+        return;
+    }
+    let owner = (app.session.uid, app.docs.views.active().id);
+    let mut state = std::mem::take(&mut app.animation_workspace_state);
+    state.enter_owner(owner, app.preferences.animation_legacy_export_resolution);
+    let t = Tokens::get();
+    let mut body =
+        ui.new_child(egui::UiBuilder::new().id_salt(("animation:edit:ribbon", owner)).max_rect(rect.shrink2(egui::vec2(t.space_8, t.space_2))));
+    body.set_clip_rect(body.clip_rect().intersect(rect));
+    if actions_enabled(app) && state.selection_revision == Some(app.session.revision) {
+        retime_controls(app, &mut body, &mut state, "animation:edit:retime:apply");
+    } else {
+        body.label(tr!(app, "animation.workspace.empty"));
+    }
+    app.animation_workspace_state = state;
+    crate::scenario::publish_rect("animation:edit:ribbon", body.min_rect());
 }
 
 /// Render the controls in the shared Export tab, not in a second viewport
@@ -525,7 +821,17 @@ pub(crate) fn export_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::R
         .or_else(|| {
             sources.studies.first().map(|study| Clip::Study(study.id)).or_else(|| sources.exploded.first().map(|view| Clip::Exploded(view.id)))
         });
-    let enabled = actions_enabled(app) && !state.playing && clip.is_some() && state.video.is_none();
+    let unavailable = if !actions_enabled(app) {
+        Some(tr!(app, "animation.export.finish_tool"))
+    } else if state.playing {
+        Some(tr!(app, "animation.export.stop_playback"))
+    } else if clip.is_none() {
+        Some(tr!(app, "animation.workspace.empty"))
+    } else if state.video.is_some() {
+        Some(tr!(app, "animation.export.job_active"))
+    } else {
+        None
+    };
     let scope = ui.scope_id().with(("animation:export:ribbon", owner));
     let t = Tokens::get();
     let rect = rect.shrink2(egui::vec2(t.space_8, t.space_2));
@@ -536,7 +842,27 @@ pub(crate) fn export_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::R
         // them beneath another row of settings at small window sizes.
         show_video_progress(app, &mut body, task);
     } else {
-        let action = animation_export_settings::show(app, &mut body, scope, &mut state.export, enabled);
+        let action = animation_export_settings::show(app, &mut body, scope, &mut state.export, unavailable);
+        if let Some(clip) = clip {
+            let frames = match clip {
+                Clip::Study(id) => sources.studies.iter().find(|s| s.id == id).map_or(1, |s| s.steps) as usize,
+                Clip::Exploded(_) => {
+                    if state.back {
+                        80
+                    } else {
+                        40
+                    }
+                }
+            };
+            let count = state.export_marks.as_ref().map_or(frames, |span| span.len());
+            let note = if state.export.penumbra() {
+                format!("MP4 · {count} · {:.2} s", count as f64 / FPS)
+            } else {
+                format!("GIF/APNG · {}", tr!(app, "animation.export.full_clip"))
+            };
+            body.label(note);
+        }
+
         if let Some((clip, action)) = clip.zip(action) {
             state.ribbon_export = Some((app.session.revision, clip, action));
         }
@@ -586,6 +912,262 @@ fn show_video_progress(app: &SolveApp, ui: &mut egui::Ui, task: &crate::animatio
     ui_kit::progress(ui, "animation:video:progress", progress.fraction);
     ui.ctx().request_repaint_after(Duration::from_millis(100));
 }
+fn retime_controls(app: &SolveApp, ui: &mut egui::Ui, state: &mut State, handle: &str) {
+    let count = state.selected_keys.keys().len();
+    ui.label(format!("{} · {count}", tr!(app, "ui.selection")));
+    let available = count > 0 && !state.playing && state.selected_keys.keys().iter().all(|k| !state.locked_tracks.contains(&k.track()));
+    ui.add_enabled_ui(available, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!(app, "ui.offset"));
+            ui_kit::number_field(ui, &mut state.retime_offset, -100_000.0..=100_000.0, 1.0, " f");
+            ui.label(tr!(app, "ui.scale"));
+            ui_kit::number_field(ui, state.retime_scale.get_or_insert(1.0), 0.001..=1000.0, 0.01, "×");
+            let apply = ui_kit::text_button(ui, tr!(app, "ui.apply"), true);
+            crate::scenario::publish_target(handle, apply.rect);
+            if apply.clicked() {
+                state.request_retime(app.session.revision, state.retime_offset, state.retime_scale.unwrap_or(1.0));
+            }
+        });
+    });
+}
+
+fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut State, steps: u32, clip_name: Option<&str>) {
+    egui::ScrollArea::vertical().id_salt(id.with("properties_scroll")).max_height(ui.available_height()).show(ui, |ui| {
+        ui.label(clip_name.unwrap_or(tr!(app, "animation.workspace.empty")));
+        ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, f64::from(steps) / FPS));
+        if let Some(Clip::Study(study)) = state.selected {
+            if let Some(study) = app.session.doc.assembly.studies.iter().find(|s| s.id == study) {
+                ui.separator();
+                ui.label(format!("{} · {}", tr!(app, "Motion"), study.keys.len()));
+                for track in &study.keys {
+                    let name = app.session.doc.joint(track.joint).map_or_else(|| format!("#{}", track.joint), |j| j.name.clone());
+                    let label = format!("{name} · {}", track.index + 1);
+                    let address = (track.joint, track.index);
+                    if ui_kit::list_picker(
+                        ui,
+                        &format!("animation:properties:track:{}:{}", track.joint, track.index),
+                        &label,
+                        state.active_track == Some(address),
+                    )
+                    .clicked()
+                    {
+                        state.active_track = Some(address);
+                        state.selected_keys.clear();
+                    }
+                }
+                if let Some(address) = state.active_track {
+                    let mut locked = state.locked_tracks.contains(&address);
+                    ui_kit::checkbox(ui, tr!(app, "ui.lock"), &mut locked);
+                    if locked {
+                        state.locked_tracks.insert(address);
+                    } else {
+                        state.locked_tracks.remove(&address);
+                    }
+                }
+                if let [address] = state.selected_keys.keys()
+                    && let Some(track) = study.keys.iter().find(|k| (k.joint, k.index) == address.track())
+                    && let Some((i, (_, value))) = track.points.iter().enumerate().find(|(_, p)| p.0 == address.step)
+                {
+                    let angle = app.session.doc.joint(track.joint).is_some_and(|j| j.kind.is_angle(track.index));
+                    ui.label(format!(
+                        "{:.3} s · {:.3} {}",
+                        address.step / FPS,
+                        if angle { value.to_degrees() } else { *value },
+                        if angle { "°" } else { "mm" }
+                    ));
+                    if let Some(expr) = track.exprs.get(i).and_then(Option::as_deref) {
+                        ui.label(expr);
+                    }
+                }
+                retime_controls(app, ui, state, "animation:retime:apply");
+            }
+        }
+    });
+}
+
+fn animation_browser_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.strong(tr!(app, "ui.browser_title"));
+        let search = ui_kit::icon_action(ui, tr!(app, "ui.browser_search_hint"), "zoom", true, false);
+        if search.clicked() {
+            if crate::browser_search::bar_shown(app) {
+                app.tree.search.clear();
+            } else {
+                app.tree.search.show();
+            }
+        }
+    });
+    crate::browser::panel_contents(app, ui);
+}
+
+/// Draw one existing native viewport inside the measured monitor. Only the
+/// header and inspector are registered as occluders; the picture owns input.
+#[allow(clippy::too_many_arguments)]
+fn draw_monitor(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    area: egui::Rect,
+    state: &mut State,
+    steps: u32,
+    clip_name: Option<&str>,
+    target: Option<PoseKey>,
+) {
+    if !area.is_positive() {
+        app.viewport.rect = None;
+        return;
+    }
+    let t = Tokens::get();
+    let chrome = ui_kit::Container::for_layout(ui_kit::LayoutMode::Floating, ui_kit::Surface::Chrome);
+    let frame = chrome.frame(ui.ctx(), t.toolbar, crate::frame::Side::Left).inner_margin(egui::Margin::same(t.space_6 as i8));
+    let split = monitor_layout::monitor_width(area.width(), chrome.gap(), state.monitor_fraction.unwrap_or(0.55), state.monitor_maximized);
+    let monitor = egui::Rect::from_min_max(egui::pos2(area.right() - split, area.top()), area.max);
+    if monitor.left() > area.left() + chrome.gap() {
+        let inspector = egui::Rect::from_min_max(area.min, egui::pos2(monitor.left() - chrome.gap(), area.bottom()));
+        ui_kit::Container::paint_frame(ui.painter(), frame, inspector - frame.total_margin());
+        crate::shell::register_panel(app, "animation:properties", Some(inspector));
+        crate::scenario::publish_rect("animation:properties", inspector);
+        let mut body = ui.new_child(egui::UiBuilder::new().id_salt(id.with("properties")).max_rect(inspector - frame.total_margin()));
+        body.set_clip_rect(body.clip_rect().intersect(inspector));
+        let inner = inspector - frame.total_margin();
+        let browser_visible = app.ui.show_browser;
+        if browser_visible && inner.width() >= 385.0 {
+            let browser_width = (inner.width() * 0.43).max(155.0).min(inner.width() - 190.0);
+            let browser = egui::Rect::from_min_max(inner.min, egui::pos2(inner.left() + browser_width, inner.bottom()));
+            let props = egui::Rect::from_min_max(egui::pos2(browser.right() + chrome.gap(), inner.top()), inner.max);
+            let mut left = ui.new_child(egui::UiBuilder::new().id_salt(id.with("browser")).max_rect(browser));
+            left.set_clip_rect(left.clip_rect().intersect(browser));
+            animation_browser_contents(app, &mut left);
+            crate::scenario::publish_rect("animation:browser", browser);
+            let mut right = ui.new_child(egui::UiBuilder::new().id_salt(id.with("properties_wide")).max_rect(props));
+            right.set_clip_rect(right.clip_rect().intersect(props));
+            right.strong(tr!(app, "ui.properties"));
+            properties_contents(app, &mut right, id, state, steps, clip_name);
+        } else {
+            if browser_visible {
+                body.horizontal_wrapped(|ui| {
+                    let browser = ui_kit::text_button(ui, tr!(app, "ui.browser_title"), true);
+                    let props = ui_kit::text_button(ui, tr!(app, "ui.properties"), true);
+                    if browser.clicked() {
+                        state.properties_tab = false;
+                    }
+                    if props.clicked() {
+                        state.properties_tab = true;
+                    }
+                    crate::scenario::publish_target("animation:browser:tab", browser.rect);
+                    crate::scenario::publish_target("animation:properties:tab", props.rect);
+                });
+            }
+            if browser_visible && !state.properties_tab {
+                animation_browser_contents(app, &mut body);
+                crate::scenario::publish_rect("animation:browser", inspector);
+            } else {
+                properties_contents(app, &mut body, id, state, steps, clip_name);
+            }
+        }
+        let grip = egui::Rect::from_min_max(egui::pos2(inspector.right(), area.top()), egui::pos2(monitor.left(), area.bottom()));
+        let response = ui
+            .interact(grip, id.with("monitor_split"), egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .backing_on_hover_text(tr!(app, "ui.panel_host.resize"));
+        if response.double_clicked() {
+            state.monitor_fraction = None;
+            ui.ctx().request_repaint();
+        } else if let Some(v) = panel_drag(ui, &response, egui::vec2(split, 0.0), egui::vec2(-1.0, 0.0)) {
+            state.monitor_fraction = Some((v.x / area.width()).clamp(0.35, 0.85));
+            ui.ctx().request_repaint();
+        }
+        crate::scenario::publish_target("animation:monitor:split", grip);
+    }
+    ui_kit::Container::paint_frame(ui.painter(), frame, monitor - frame.total_margin());
+    crate::scenario::publish_rect("animation:monitor", monitor);
+    let inner = monitor - frame.total_margin();
+    if !inner.is_positive() {
+        app.viewport.rect = None;
+        return;
+    }
+    let header = egui::Rect::from_min_max(inner.min, egui::pos2(inner.right(), (inner.top() + t.control_height).min(inner.bottom())));
+    let mut head = ui.new_child(
+        egui::UiBuilder::new().id_salt(id.with("monitor_header")).max_rect(header).layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    head.set_clip_rect(head.clip_rect().intersect(header));
+    let (label, icon) = if state.monitor_maximized { (tr!(app, "ui.restore"), "restore") } else { (tr!(app, "ui.expand"), "fit") };
+    let toggle = ui_kit::icon_action(&mut head, label, icon, true, false);
+    crate::scenario::publish_target(if state.monitor_maximized { "animation:monitor:restore" } else { "animation:monitor:maximize" }, toggle.rect);
+    if toggle.clicked() {
+        state.monitor_maximized = !state.monitor_maximized;
+        ui.ctx().request_repaint();
+    }
+    if let Some(task) = &state.video {
+        let p = task.progress();
+        let label = format!("MP4 · {}/{}", p.done, p.total);
+        let button =
+            ui_kit::compact_icon_label_button(&mut head, &label, "export", true).backing_on_hover_text(tr!(app, "animation.export.job_active"));
+        if button.clicked() {
+            app.ui.tab = EXPORT_TAB.into();
+            ui.ctx().request_repaint();
+        }
+        crate::scenario::publish_target("animation:monitor:export_job", button.rect);
+    }
+    head.add(egui::Label::new(tr!(app, "Preview")).truncate());
+    crate::shell::register_panel(app, "animation:monitor:header", Some(header));
+    let footer_h = t.control_height.min((inner.bottom() - header.bottom()).max(0.0));
+    let picture = egui::Rect::from_min_max(egui::pos2(inner.left(), header.bottom()), egui::pos2(inner.right(), inner.bottom() - footer_h));
+    if picture.is_positive() {
+        ui.painter().rect_filled(picture, t.radius_sm, t.panel);
+        let (w, h) = state.export.size;
+        let (width, height) = monitor_layout::aspect_size(picture.width(), picture.height(), w, h);
+        let canvas = egui::Rect::from_center_size(picture.center(), egui::vec2(width, height));
+        if canvas.is_positive() {
+            let mut viewport = ui.new_child(egui::UiBuilder::new().id_salt(id.with("monitor_canvas")).max_rect(canvas));
+            viewport.set_clip_rect(viewport.clip_rect().intersect(canvas));
+            crate::scenario::publish_rect("animation:monitor:canvas", canvas);
+            app.animation_preview = state.shown.as_ref().and_then(|(key, pose)| {
+                let target = target?;
+                (target.revision == app.session.revision
+                    && key.owner == target.owner
+                    && key.revision == target.revision
+                    && key.clip == target.clip
+                    && key.back == target.back
+                    && key.last == target.last)
+                    .then(|| Pose { doc: pose.doc.clone(), world: pose.world.clone() })
+            });
+            crate::viewport::show(app, &mut viewport);
+            app.animation_preview = None;
+        } else {
+            app.viewport.rect = None;
+        }
+    } else {
+        app.viewport.rect = None;
+    }
+    if footer_h > 0.0 {
+        let footer = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - footer_h), inner.max);
+        let mut row = ui.new_child(
+            egui::UiBuilder::new().id_salt(id.with("monitor_status")).max_rect(footer).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row.set_clip_rect(row.clip_rect().intersect(footer));
+        let current = target.and_then(|k| state.shown.as_ref().map(|(shown, _)| *shown == k));
+        let status = if state.selected.is_none() {
+            tr!(app, "animation.workspace.empty")
+        } else if target.is_some() && state.failed == target {
+            tr!(app, "animation.workspace.preview_stopped")
+        } else if current != Some(true) {
+            tr!(app, "animation.monitor.resolving")
+        } else if target.is_some_and(|k| k.last != steps as usize) {
+            tr!(app, "animation.monitor.sampled")
+        } else {
+            tr!(app, "animation.monitor.exact")
+        };
+        let shown_time = state.shown.as_ref().map(|(k, _)| f64::from(steps) * k.index as f64 / k.last.max(1) as f64 / FPS);
+        let text = shown_time.map_or_else(
+            || format!("{} · {:.2} s", status, state.cursor / FPS),
+            |shown| format!("{} · {:.2} / {:.2} s", status, shown, state.cursor / FPS),
+        );
+        row.add(egui::Label::new(text).truncate());
+        crate::scenario::publish_rect("animation:monitor:status", footer);
+    }
+}
+
 /// Join the timeline to the bottom of the measured command ribbon. Only
 /// intersecting ribbon cards at the top of this view can shift its second band.
 fn timeline_ribbon_bottom(domain: egui::Rect, cards: &[egui::Rect]) -> f32 {
@@ -620,6 +1202,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let id = ui.scope_id().with(("native_animation", owner));
     let mut state = std::mem::take(&mut app.animation_workspace_state);
     state.enter_owner(owner, app.preferences.animation_legacy_export_resolution);
+    if state.selection_revision != Some(app.session.revision) {
+        state.clear_selection();
+        state.selection_revision = Some(app.session.revision);
+    }
     let prior = state.selected;
     let was_back = state.back;
     state.selected = choose(&clips, prior);
@@ -633,6 +1219,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rect = ui.available_rect_before_wrap();
     crate::shell::register_panel(app, TIMELINE_PANEL, None);
     crate::shell::register_panel(app, FLOATING_TIMELINE, None);
+    crate::shell::register_panel(app, "animation:monitor:header", None);
+    crate::shell::register_panel(app, "animation:properties", None);
     let bounds = crate::shell::bottom_readout_rect(app, crate::shell::workspace_content(app, rect));
     let bounds = timeline_card_bounds(bounds, rect, chrome.gap());
     let bounds = timeline_bounds(bounds, &crate::shell::left_panels(app), chrome.gap());
@@ -772,6 +1360,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         state.shown = None;
                         state.failed = None;
                         state.export_marks = None;
+                        state.time_range.fit();
+                        state.clear_selection();
+                        state.locked_tracks.clear();
                     }
                     let steps = match state.selected {
                         Some(Clip::Study(id)) => app.session.doc.assembly.studies.iter().find(|s| s.id == id).map_or(1, |s| s.steps).max(1),
@@ -780,6 +1371,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         None => 1,
                     };
                     let last = f64::from(steps);
+                    state.time_range.set_duration(steps);
                     if state.export_marks.as_ref().is_some_and(|span| span.is_empty() || span.end > steps as usize) {
                         state.export_marks = None;
                     }
@@ -826,6 +1418,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 };
                             }
                             ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
+                            let mut snap = !state.snap_disabled;
+                            ui_kit::checkbox(ui, tr!(app, "animation.selection.snap"), &mut snap);
+                            state.snap_disabled = !snap;
                         });
                         ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
                         for (forward, label, icon, handle) in [
@@ -844,24 +1439,31 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
-                    // The nested track scroller may reserve width (solid bars)
+                    // The single track scroller may reserve width (solid bars)
                     // or overlay the last key (floating bars). Keep both the
                     // ruler and every track on the same stable time axis.
                     let scroll = ui.spacing().scroll;
                     let reserve = scroll.allocated_width().max(scroll.bar_width + scroll.bar_outer_margin);
-                    let lane_width = (ui.available_width() - 2.0 * reserve).max(0.0);
+                    let lane_width = (ui.available_width() - reserve).max(0.0);
+                    let axis = TimeAxis { last, range: state.time_range };
                     if state.selected.is_some() {
                         let scrub = ui
                             .add_enabled_ui(idle, |ui| {
-                                key_lane(ui, lane_width, last, state.cursor, &tracks, timeline_label, Lane::Ruler(state.export_marks.as_ref()))
+                                key_lane(ui, lane_width, axis, state.cursor, &tracks, timeline_label, Lane::Ruler(state.export_marks.as_ref()))
                             })
                             .inner;
-                        if let Some(at) = scrub {
+                        if let Some(LaneEvent::Seek(at)) = scrub {
                             state.cursor = at;
                             state.playing = false;
                         }
                     }
-                    let body_height = (band.bottom() - ui.cursor().top() - frame.inner_margin.bottomf() - frame.stroke.width).max(0.0);
+                    let body_height = (band.bottom()
+                        - ui.cursor().top()
+                        - frame.inner_margin.bottomf()
+                        - frame.stroke.width
+                        - t.control_height
+                        - ui.spacing().item_spacing.y)
+                        .max(0.0);
                     egui::ScrollArea::vertical()
                         .id_salt(id.with("timeline_controls"))
                         .content_margin(egui::Margin::ZERO)
@@ -890,6 +1492,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     if end.clicked() {
                                         state.export_marks = Some(current.start..at);
                                     }
+                                    ui.label(format!(
+                                        "{} · {:.2} s",
+                                        state.export_marks.as_ref().map_or(full, |s| s.len()),
+                                        state.export_marks.as_ref().map_or(full, |s| s.len()) as f64 / FPS
+                                    ));
                                     let clear = ui_kit::icon_action(ui, tr!(app, "ui.clear"), "cancel", idle && state.export_marks.is_some(), false)
                                         .backing_on_hover_text(tr!(app, "animation.help.clear"));
                                     crate::scenario::publish_target("animation:mark:clear", clear.rect);
@@ -907,42 +1514,87 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             if let Some(Clip::Study(id)) = state.selected
                                 && let Some(study) = sources.studies.iter().find(|study| study.id == id)
                             {
-                                let row_height = key_lane_height(&t, true);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("native_joint_lanes")
-                                    .content_margin(egui::Margin::ZERO)
-                                    .max_height(row_height * 3.0 + ui.spacing().item_spacing.y * 2.0)
-                                    .min_scrolled_height(0.0)
-                                    .show_rows(ui, row_height, study.keys.len(), |ui, range| {
-                                        for i in range {
-                                            let Some(key) = study.keys.get(i) else { continue };
-                                            let joint =
-                                                source_doc.joint(key.joint).map_or_else(|| format!("#{}", key.joint), |joint| joint.name.clone());
-                                            let label = format!("{joint} · {}", key.index + 1);
-                                            let seek = ui
-                                                .add_enabled_ui(idle, |ui| {
-                                                    ui.push_id((key.joint, key.index), |ui| {
-                                                        key_lane(
-                                                            ui,
-                                                            lane_width,
-                                                            last,
-                                                            state.cursor,
-                                                            &[&key.points],
-                                                            &label,
-                                                            Lane::Joint(key.joint, key.index),
-                                                        )
-                                                    })
-                                                    .inner
+                                let group = ui_kit::text_button(
+                                    ui,
+                                    &format!("{} {}", if state.movement_folded { "▸" } else { "▾" }, tr!(app, "Motion")),
+                                    true,
+                                );
+                                crate::scenario::publish_target("animation:tracks:movement:group", group.rect);
+                                if group.clicked() {
+                                    state.movement_folded = !state.movement_folded;
+                                }
+                                if !state.movement_folded {
+                                    for key in &study.keys {
+                                        let joint = source_doc.joint(key.joint).map_or_else(|| format!("#{}", key.joint), |joint| joint.name.clone());
+                                        let label = format!("{joint} · {}", key.index + 1);
+                                        let seek = ui
+                                            .add_enabled_ui(idle, |ui| {
+                                                ui.push_id((key.joint, key.index), |ui| {
+                                                    key_lane(
+                                                        ui,
+                                                        lane_width,
+                                                        axis,
+                                                        state.cursor,
+                                                        &[&key.points],
+                                                        &label,
+                                                        Lane::Joint {
+                                                            joint: key.joint,
+                                                            dof: key.index,
+                                                            active: state.active_track == Some((key.joint, key.index)),
+                                                            selected: state.selected_keys.keys(),
+                                                            locked: state.locked_tracks.contains(&(key.joint, key.index)),
+                                                            snap: !state.snap_disabled,
+                                                        },
+                                                    )
                                                 })
-                                                .inner;
-                                            if let Some(at) = seek {
-                                                state.cursor = at;
-                                                state.playing = false;
+                                                .inner
+                                            })
+                                            .inner;
+                                        if let Some(event) = seek {
+                                            let track = (key.joint, key.index);
+                                            match event {
+                                                LaneEvent::Seek(at) => {
+                                                    state.cursor = at;
+                                                    state.playing = false;
+                                                }
+                                                LaneEvent::Track => {
+                                                    state.active_track = Some(track);
+                                                    state.selected_keys.clear();
+                                                }
+                                                LaneEvent::Key(step) | LaneEvent::DragStart(step) => {
+                                                    let address = MovementKey { joint: key.joint, dof: key.index, step };
+                                                    let dragging = matches!(event, LaneEvent::DragStart(_));
+                                                    let mods = ui.input(|i| i.modifiers);
+                                                    state.active_track = Some(track);
+                                                    if dragging {
+                                                        if !state.selected_keys.keys().contains(&address) {
+                                                            state.selected_keys.replace(address);
+                                                        }
+                                                    } else if mods.shift {
+                                                        state.selected_keys.extend_range(address, &key.points);
+                                                    } else if mods.command || mods.ctrl {
+                                                        state.selected_keys.toggle(address);
+                                                    } else {
+                                                        state.selected_keys.replace(address);
+                                                    }
+                                                    state.cursor = step;
+                                                    state.playing = false;
+                                                }
+                                                LaneEvent::DragEnd(step, offset) => {
+                                                    let address = MovementKey { joint: key.joint, dof: key.index, step };
+                                                    if state.selected_keys.keys().contains(&address) {
+                                                        state.request_retime(app.session.revision, offset, 1.0);
+                                                    }
+                                                }
                                             }
                                         }
-                                    });
+                                    }
+                                }
                             }
                         });
+                    if state.selected.is_some() {
+                        time_navigator(app, ui, lane_width, &mut state.time_range);
+                    }
                     steps
                 })
                 .inner
@@ -961,6 +1613,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     state.failed = None;
                     state.pending_track_delete = None;
                     state.export_marks = None;
+                    state.time_range.fit();
+                    state.clear_selection();
+                    state.locked_tracks.clear();
                     ui.ctx().request_repaint();
                 }
             }
@@ -978,7 +1633,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     movement_tools::confirm(app, ui.ctx(), track_study, &mut state.pending_track_delete);
     let target = state.selected.filter(|_| idle && app.dialog.is_none()).map(|clip| {
-        let (index, last) = frame_at(state.cursor, steps);
+        let (index, last) = frame_at(state.cursor, steps, state.playing);
         PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }
     });
     if let Some(pending) = state.pending.take() {
@@ -1023,16 +1678,50 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     // A read-only scratch pose is visible only while drawing this animation canvas.
     // Leaving the view or entering a native tool exposes the real CAD session again.
-    app.animation_preview = state.shown.as_ref().and_then(|(key, pose)| {
-        let t = target?;
-        (key.owner == t.owner && key.revision == t.revision && key.clip == t.clip && key.back == t.back && key.last == t.last)
-            .then(|| Pose { doc: pose.doc.clone(), world: pose.world.clone() })
-    });
-    let mut viewport = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    crate::viewport::show(app, &mut viewport);
+    if idle {
+        let mut upper = bounds;
+        if !floating {
+            upper.max.y = (band.top() - chrome.gap()).clamp(upper.top(), upper.bottom());
+        }
+        draw_monitor(app, ui, id, upper, &mut state, steps, selected.map(|(_, name)| name.as_str()), target);
+    } else {
+        // Native tools retain their existing live CAD canvas; never route an
+        // editing dialog through the read-only output monitor.
+        let mut viewport = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        crate::viewport::show(app, &mut viewport);
+    }
     app.animation_preview = None;
     let output_frames = state.export_marks.clone();
+    let retime = state.retime_request.take();
+    let export = if retime.is_some() || !Arc::ptr_eq(&source_doc, &app.session.doc) { None } else { export };
     app.animation_workspace_state = state;
+    if let Some(edit) = retime
+        && edit.revision == app.session.revision
+        && Arc::ptr_eq(&source_doc, &app.session.doc)
+        && idle
+        && !app.animation_workspace_state.playing
+        && app.animation_workspace_state.selected == Some(Clip::Study(edit.study))
+        && edit.keys.iter().all(|key| !app.animation_workspace_state.locked_tracks.contains(&key.track()))
+    {
+        let keys: Vec<_> = edit.keys.iter().map(|k| json!({"joint":k.joint,"index":k.dof,"step":k.step})).collect();
+        match app.run("motion.study", json!({"study":edit.study,"retime_movement":{"keys":keys,"offset":edit.offset,"scale":edit.scale}})) {
+            Ok(_) => {
+                let state = &mut app.animation_workspace_state;
+                state.selected_keys.after_retime(edit.offset, edit.scale);
+                if let [key] = state.selected_keys.keys() {
+                    state.cursor = key.step;
+                }
+                state.selection_revision = Some(app.session.revision);
+                state.retime_offset = 0.0;
+                state.retime_scale = None;
+                state.cancel_preview();
+                state.shown = None;
+                state.failed = None;
+                ui.ctx().request_repaint();
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    }
     if let Some((action, selector, name, size)) = export {
         match action {
             animation_export_settings::Action::Cad => crate::dialogs_motion::export_saved_animation(app, selector, &name, size),
@@ -1245,10 +1934,14 @@ mod tests {
     }
     #[test]
     fn bounded_interactive_frames_preserve_time_endpoints() {
-        assert_eq!(frame_at(0.0, 1440), (0, 120));
-        assert_eq!(frame_at(720.0, 1440), (60, 120));
-        assert_eq!(frame_at(1440.0, 1440), (120, 120));
-        assert_eq!(frame_at(40.0, 80), (40, 80));
+        assert_eq!(frame_at(0.0, 1440, true), (0, 120));
+        assert_eq!(frame_at(720.0, 1440, true), (60, 120));
+        assert_eq!(frame_at(1440.0, 1440, true), (120, 120));
+        assert_eq!(frame_at(40.0, 80, true), (40, 80));
+        assert_eq!(frame_at(240.0, 528, false), (240, 528));
+        assert_eq!(frame_at(241.0, 528, false), (241, 528));
+        assert_eq!(frame_at(3599.0, 3600, false), (3599, 3600));
+        assert_eq!(frame_at(100_000.0, 100_000, false), (120, 120));
     }
 
     #[test]
@@ -1264,10 +1957,12 @@ mod tests {
         assert_eq!(nearby_key(tracks, 9.5, 12.0, 7.0), Some(9.5));
         assert_eq!(nearby_key(tracks, 0.25, 12.0, 0.25), Some(0.0));
         assert_eq!(nearby_key(tracks, 6.0, 12.0, 0.1), None);
-        let bins = key_bins(tracks, 12.0, 12);
+        let bins = key_bins(tracks, 0.0, 12.0, 12);
         assert_eq!(bins[0], Some(0.0));
         assert_eq!(bins[3], Some(3.25));
         assert_eq!(bins[12], Some(12.0));
+        let zoomed = key_bins(tracks, 3.0, 10.0, 7);
+        assert_eq!(zoomed.into_iter().flatten().collect::<Vec<_>>(), vec![3.25, 9.5]);
     }
 
     #[test]

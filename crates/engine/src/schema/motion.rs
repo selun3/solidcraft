@@ -523,6 +523,10 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_study_joint_track", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudyJointTrack")]
     pub remove_joint_track: Option<MotionStudyJointTrack>,
+    /// Atomic affine retime of explicitly addressed native Movement keys.
+    #[serde(default, deserialize_with = "present_retime", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudyRetime")]
+    pub retime_movement: Option<MotionStudyRetime>,
     /// Step-keyed configuration row switches `[{step, config}]`, replacing any the study has.
     #[serde(default, deserialize_with = "study_configs", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_configs_schema")]
@@ -543,6 +547,29 @@ pub struct MotionStudyJointTrack {
 // Omission is valid; explicit null is not a joint track and the handler rejects it.
 fn present_study_joint_track<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudyJointTrack>, D::Error> {
     MotionStudyJointTrack::deserialize(d).map(Some)
+}
+
+/// Address each authored key by stable joint/DOF and exact fractional step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyRetimeKey {
+    pub joint: u64,
+    pub index: usize,
+    pub step: f64,
+}
+
+/// Retime relative to the earliest selected key (adding offset after scaling).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyRetime {
+    #[schemars(length(min = 1, max = 10000))]
+    pub keys: Vec<MotionStudyRetimeKey>,
+    pub offset: f64,
+    pub scale: f64,
+}
+
+fn present_retime<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MotionStudyRetime>, D::Error> {
+    MotionStudyRetime::deserialize(d).map(Some)
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its

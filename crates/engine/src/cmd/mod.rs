@@ -303,6 +303,7 @@ mod metadata;
 pub mod mode;
 mod model_selection;
 pub(crate) mod motion;
+mod motion_retime;
 mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;

@@ -47,6 +47,10 @@ impl ExportSettings {
         self.environment.as_deref()
     }
 
+    pub(super) fn penumbra(&self) -> bool {
+        self.backend == Backend::Penumbra
+    }
+
     fn select_backend(&mut self, backend: Backend) {
         self.backend = backend;
     }
@@ -65,7 +69,7 @@ impl ExportSettings {
     }
 
     fn accepts_cad_size(&self) -> bool {
-        self.backend == Backend::Cad && self.size.0 <= self.max_side() && self.size.1 <= self.max_side()
+        self.backend == Backend::Cad && (16..=self.max_side()).contains(&self.size.0) && (16..=self.max_side()).contains(&self.size.1)
     }
 
     fn accepts_video_size(&self) -> bool {
@@ -91,7 +95,7 @@ fn pick(ui: &mut egui::Ui, target: &str, label: &str, selected: bool) -> bool {
     r.clicked()
 }
 
-pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut ExportSettings, can_export: bool) -> Option<Action> {
+pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut ExportSettings, unavailable: Option<&str>) -> Option<Action> {
     ui.vertical(|ui| {
         let picker_width = ((ui.available_width() - 112.0) / 4.0).clamp(76.0, 174.0);
         let mut action = None;
@@ -141,24 +145,19 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
                     }
                 });
                 crate::scenario::publish_target("animation:export:quality", response.rect);
-                let ready = crate::render_workspace::animation_video_available(app);
-                let button = ui_kit::compact_icon_label_button(
-                    ui,
-                    tr!(app, "animation.workspace.export_mp4"),
-                    "export",
-                    can_export && ready && state.accepts_video_size(),
-                );
+                let reason = unavailable
+                    .or_else(|| (!crate::render_workspace::animation_video_available(app)).then(|| tr!(app, "render.gpu_unavailable")))
+                    .or_else(|| (!state.accepts_video_size()).then(|| tr!(app, "animation.export.even_dimensions")));
+                let button = ui_kit::compact_icon_label_button(ui, tr!(app, "animation.workspace.export_mp4"), "export", reason.is_none());
+                let button = if let Some(reason) = reason { button.backing_on_disabled_hover_text(reason) } else { button };
                 crate::scenario::publish_target("animation:export:video", button.rect);
                 if button.clicked() {
                     action = Some(Action::Video(state.video_options()));
                 }
             } else {
-                let button = ui_kit::compact_icon_label_button(
-                    ui,
-                    tr!(app, "animation.workspace.export_viewport"),
-                    "export",
-                    can_export && state.accepts_cad_size(),
-                );
+                let reason = unavailable.or_else(|| (!state.accepts_cad_size()).then(|| tr!(app, "animation.export.cad_dimensions")));
+                let button = ui_kit::compact_icon_label_button(ui, tr!(app, "animation.workspace.export_viewport"), "export", reason.is_none());
+                let button = if let Some(reason) = reason { button.backing_on_disabled_hover_text(reason) } else { button };
                 crate::scenario::publish_target("animation:export:viewport", button.rect);
                 if button.clicked() {
                     action = Some(Action::Cad);
@@ -168,8 +167,8 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
         ui.horizontal_wrapped(|ui| {
             if state.backend == Backend::Penumbra {
                 show_studios(app, ui, id, state);
-                let shot = state.shot.as_deref().map_or_else(|| tr!(app, "animation.workspace.export_current_view"), |name| name);
-                let response = ui_kit::bounded_dropdown_menu(ui, id.with("animation_export_shot"), shot, picker_width, |ui| {
+                let shot = state.shot.clone().unwrap_or_else(|| tr!(app, "animation.workspace.export_current_view").to_owned());
+                let response = ui_kit::bounded_dropdown_menu(ui, id.with("animation_export_shot"), &shot, picker_width, |ui| {
                     if pick(ui, "animation:export:shot:current", tr!(app, "animation.workspace.export_current_view"), state.shot.is_none()) {
                         state.shot = None;
                     }

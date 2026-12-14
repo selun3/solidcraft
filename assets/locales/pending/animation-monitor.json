@@ -1,0 +1,52 @@
+{
+  "en": {
+    "animation.monitor.exact": "Exact frame",
+    "animation.monitor.resolving": "Resolving preview…",
+    "animation.monitor.sampled": "Sampled preview"
+  },
+  "es": {
+    "animation.monitor.exact": "Fotograma exacto",
+    "animation.monitor.resolving": "Calculando previsualización…",
+    "animation.monitor.sampled": "Previsualización muestreada"
+  },
+  "ca": {
+    "animation.monitor.exact": "Fotograma exacte",
+    "animation.monitor.resolving": "Calculant la previsualització…",
+    "animation.monitor.sampled": "Previsualització mostrejada"
+  },
+  "de": {
+    "animation.monitor.exact": "Exaktes Einzelbild",
+    "animation.monitor.resolving": "Vorschau wird berechnet…",
+    "animation.monitor.sampled": "Abgetastete Vorschau"
+  },
+  "ar": {
+    "animation.monitor.exact": "إطار دقيق",
+    "animation.monitor.resolving": "جارٍ حساب المعاينة…",
+    "animation.monitor.sampled": "معاينة تقريبية"
+  },
+  "he": {
+    "animation.monitor.exact": "פריים מדויק",
+    "animation.monitor.resolving": "מחשב תצוגה מקדימה…",
+    "animation.monitor.sampled": "תצוגה מקדימה מדוגמת"
+  },
+  "ja": {
+    "animation.monitor.exact": "正確なフレーム",
+    "animation.monitor.resolving": "プレビューを計算中…",
+    "animation.monitor.sampled": "サンプリングプレビュー"
+  },
+  "ko": {
+    "animation.monitor.exact": "정확한 프레임",
+    "animation.monitor.resolving": "미리 보기 계산 중…",
+    "animation.monitor.sampled": "샘플링 미리 보기"
+  },
+  "vi": {
+    "animation.monitor.exact": "Khung hình chính xác",
+    "animation.monitor.resolving": "Đang tính bản xem trước…",
+    "animation.monitor.sampled": "Xem trước lấy mẫu"
+  },
+  "zh": {
+    "animation.monitor.exact": "精确帧",
+    "animation.monitor.resolving": "正在计算预览…",
+    "animation.monitor.sampled": "采样预览"
+  }
+}

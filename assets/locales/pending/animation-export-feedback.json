@@ -1,0 +1,82 @@
+{
+  "en": {
+    "animation.export.cad_dimensions": "Choose a supported CAD output size.",
+    "animation.export.even_dimensions": "Choose even MP4 dimensions between 16 and 8192.",
+    "animation.export.finish_tool": "Finish the active tool or dialog first.",
+    "animation.export.full_clip": "Full clip",
+    "animation.export.job_active": "An MP4 export is active. Open Export for controls.",
+    "animation.export.stop_playback": "Pause playback before exporting."
+  },
+  "es": {
+    "animation.export.cad_dimensions": "Elige un tamaño de salida CAD compatible.",
+    "animation.export.even_dimensions": "Elige dimensiones MP4 pares entre 16 y 8192.",
+    "animation.export.finish_tool": "Termina primero la herramienta o el diálogo activo.",
+    "animation.export.full_clip": "Clip completo",
+    "animation.export.job_active": "Hay una exportación MP4 activa. Abre Exportar para ver los controles.",
+    "animation.export.stop_playback": "Pausa la reproducción antes de exportar."
+  },
+  "ca": {
+    "animation.export.cad_dimensions": "Tria una mida de sortida CAD compatible.",
+    "animation.export.even_dimensions": "Tria dimensions MP4 parelles entre 16 i 8192.",
+    "animation.export.finish_tool": "Acaba primer l’eina o el diàleg actiu.",
+    "animation.export.full_clip": "Clip complet",
+    "animation.export.job_active": "Hi ha una exportació MP4 activa. Obre Exporta per veure els controls.",
+    "animation.export.stop_playback": "Atura la reproducció abans d’exportar."
+  },
+  "de": {
+    "animation.export.cad_dimensions": "Wähle eine unterstützte CAD-Ausgabegröße.",
+    "animation.export.even_dimensions": "Wähle gerade MP4-Abmessungen zwischen 16 und 8192.",
+    "animation.export.finish_tool": "Beende zuerst das aktive Werkzeug oder den Dialog.",
+    "animation.export.full_clip": "Ganzer Clip",
+    "animation.export.job_active": "Ein MP4-Export läuft. Öffne Exportieren für die Steuerung.",
+    "animation.export.stop_playback": "Wiedergabe vor dem Export anhalten."
+  },
+  "ar": {
+    "animation.export.cad_dimensions": "اختر حجم إخراج CAD مدعومًا.",
+    "animation.export.even_dimensions": "اختر أبعاد MP4 زوجية بين 16 و8192.",
+    "animation.export.finish_tool": "أنه الأداة أو الحوار النشط أولاً.",
+    "animation.export.full_clip": "المقطع الكامل",
+    "animation.export.job_active": "تصدير MP4 نشط. افتح التصدير للتحكم.",
+    "animation.export.stop_playback": "أوقف التشغيل مؤقتًا قبل التصدير."
+  },
+  "he": {
+    "animation.export.cad_dimensions": "בחרו גודל פלט CAD נתמך.",
+    "animation.export.even_dimensions": "בחרו ממדי MP4 זוגיים בין 16 ל-8192.",
+    "animation.export.finish_tool": "סיימו תחילה את הכלי או הדו-שיח הפעיל.",
+    "animation.export.full_clip": "קליפ מלא",
+    "animation.export.job_active": "ייצוא MP4 פעיל. פתחו את ייצוא לפקדים.",
+    "animation.export.stop_playback": "השהו את ההפעלה לפני הייצוא."
+  },
+  "ja": {
+    "animation.export.cad_dimensions": "対応する CAD 出力サイズを選択してください。",
+    "animation.export.even_dimensions": "16～8192 の偶数の MP4 寸法を選択してください。",
+    "animation.export.finish_tool": "先に使用中のツールまたはダイアログを終了してください。",
+    "animation.export.full_clip": "クリップ全体",
+    "animation.export.job_active": "MP4 の出力中です。エクスポートを開いて操作できます。",
+    "animation.export.stop_playback": "出力前に再生を一時停止してください。"
+  },
+  "ko": {
+    "animation.export.cad_dimensions": "지원되는 CAD 출력 크기를 선택하세요.",
+    "animation.export.even_dimensions": "16~8192 사이의 짝수 MP4 크기를 선택하세요.",
+    "animation.export.finish_tool": "활성 도구 또는 대화상자를 먼저 완료하세요.",
+    "animation.export.full_clip": "전체 클립",
+    "animation.export.job_active": "MP4 내보내기 중입니다. 내보내기에서 제어하세요.",
+    "animation.export.stop_playback": "내보내기 전에 재생을 일시 정지하세요."
+  },
+  "vi": {
+    "animation.export.cad_dimensions": "Chọn kích thước đầu ra CAD được hỗ trợ.",
+    "animation.export.even_dimensions": "Chọn kích thước MP4 chẵn từ 16 đến 8192.",
+    "animation.export.finish_tool": "Hoàn tất công cụ hoặc hộp thoại đang mở.",
+    "animation.export.full_clip": "Toàn bộ clip",
+    "animation.export.job_active": "Đang xuất MP4. Mở Xuất để điều khiển.",
+    "animation.export.stop_playback": "Tạm dừng phát trước khi xuất."
+  },
+  "zh": {
+    "animation.export.cad_dimensions": "请选择支持的 CAD 输出尺寸。",
+    "animation.export.even_dimensions": "请选择 16 到 8192 之间的偶数 MP4 尺寸。",
+    "animation.export.finish_tool": "请先完成活动工具或对话框。",
+    "animation.export.full_clip": "完整片段",
+    "animation.export.job_active": "MP4 正在导出。打开导出查看控制项。",
+    "animation.export.stop_playback": "导出前请暂停播放。"
+  }
+}

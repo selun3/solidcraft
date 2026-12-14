@@ -1425,6 +1425,7 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
 pub(crate) fn tab_title(app: &SolveApp, tab: &str) -> String {
     app.toolbar_custom.tab_names.get(tab).cloned().unwrap_or_else(|| match tab {
         "ANIMATION" => tr!(app, "Animate").to_owned(),
+        crate::animation_workspace::EDIT_TAB => tr!(app, "ui.edit").to_owned(),
         crate::animation_workspace::EXPORT_TAB => tr!(app, "file_menu.export").to_owned(),
         _ => ribbon_label(app, tab),
     })
@@ -1467,7 +1468,7 @@ pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
     if crate::plugin_workspaces::active_id(app).is_some() {
         Vec::new()
     } else if animation_owns_ribbon(app) {
-        vec!["ANIMATION", crate::animation_workspace::EXPORT_TAB]
+        vec!["ANIMATION", crate::animation_workspace::EDIT_TAB, crate::animation_workspace::EXPORT_TAB]
     } else {
         crate::workspace::visible_tabs(app)
     }
@@ -1571,7 +1572,11 @@ pub(crate) fn tabs_only(app: &SolveApp) -> bool {
 
 /// Export has two native rows of choices even if the command labels are hidden.
 fn expanded_ribbon_height(app: &SolveApp) -> f32 {
-    ribbon_height(app.preferences.ribbon_labels || (animation_owns_ribbon(app) && app.ui.tab == crate::animation_workspace::EXPORT_TAB))
+    ribbon_height(
+        app.preferences.ribbon_labels
+            || (animation_owns_ribbon(app)
+                && matches!(app.ui.tab.as_str(), crate::animation_workspace::EDIT_TAB | crate::animation_workspace::EXPORT_TAB)),
+    )
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
@@ -2390,6 +2395,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             let surface = Rect::from_min_max(pos2(ribbon_left, r.top() + TAB_ROW_HEIGHT), r.max);
             if app.ui.tab == crate::animation_workspace::EXPORT_TAB {
                 crate::animation_workspace::export_ribbon(app, ui, surface);
+            } else if app.ui.tab == crate::animation_workspace::EDIT_TAB {
+                crate::animation_workspace::edit_ribbon(app, ui, surface);
             } else {
                 animation_ribbon(app, ui, surface);
             }

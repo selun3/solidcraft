@@ -183,9 +183,10 @@ impl Product {
             return false;
         }
         let render = crate::render_workspace::active(app);
+        let animate = crate::animation_workspace::owns_editor_layout(app);
         match self {
-            Self::Browser => !render && !crate::render_ui::focused(app),
-            Self::History => !render && !crate::drawing_workspace::active(app) && !app.preferences.history_in_browser,
+            Self::Browser => !render && !animate && !crate::render_ui::focused(app),
+            Self::History => !render && !animate && !crate::drawing_workspace::active(app) && !app.preferences.history_in_browser,
             Self::Timeline2d => false,
             Self::Assistant => crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped,
             Self::RenderBrowser | Self::RenderLibrary | Self::RenderInspector | Self::RenderShots => render && !crate::render_ui::focused(app),

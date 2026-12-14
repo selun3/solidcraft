@@ -1,0 +1,32 @@
+{
+  "en": {
+    "animation.navigator.help": "Drag the ends to zoom, drag the middle to pan. Double-click or Home to fit. Arrow keys pan; Shift or Ctrl changes an edge."
+  },
+  "es": {
+    "animation.navigator.help": "Arrastra los extremos para ampliar o reducir la escala y el centro para desplazarte. Doble clic o Inicio para ajustar. Flechas para desplazar; Mayús o Ctrl ajustan un extremo."
+  },
+  "ca": {
+    "animation.navigator.help": "Arrossega els extrems per canviar l’escala i el centre per desplaçar-te. Doble clic o Inici per ajustar. Fletxes per desplaçar; Maj o Ctrl ajusten un extrem."
+  },
+  "de": {
+    "animation.navigator.help": "Enden ziehen zum Zoomen, Mitte zum Verschieben. Doppelklick oder Pos1 zum Einpassen. Pfeiltasten verschieben; Umschalt oder Strg ändert eine Kante."
+  },
+  "ar": {
+    "animation.navigator.help": "اسحب الطرفين للتكبير أو التصغير والوسط للتحريك. انقر مرتين أو اضغط Home للملاءمة. الأسهم للتحريك وShift أو Ctrl لتغيير طرف."
+  },
+  "he": {
+    "animation.navigator.help": "גררו קצוות לשינוי קנה המידה ומרכז להזזה. לחיצה כפולה או Home להתאמה. חצים להזזה, Shift או Ctrl לשינוי קצה."
+  },
+  "ja": {
+    "animation.navigator.help": "両端をドラッグしてズーム、中央をドラッグして移動。ダブルクリックまたは Home で全体表示。矢印で移動、Shift または Ctrl で端を調整。"
+  },
+  "ko": {
+    "animation.navigator.help": "끝을 드래그하여 확대/축소하고 가운데를 드래그하여 이동합니다. 더블 클릭 또는 Home으로 전체 표시. 화살표로 이동, Shift 또는 Ctrl로 끝 조절."
+  },
+  "vi": {
+    "animation.navigator.help": "Kéo hai đầu để thu phóng, kéo giữa để di chuyển. Nhấp đúp hoặc Home để vừa toàn bộ. Phím mũi tên để di chuyển, Shift hoặc Ctrl để chỉnh đầu."
+  },
+  "zh": {
+    "animation.navigator.help": "拖动两端缩放，拖动中间平移。双击或 Home 显示全程。方向键平移，Shift 或 Ctrl 调整一端。"
+  }
+}

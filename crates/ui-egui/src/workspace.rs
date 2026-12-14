@@ -1658,7 +1658,7 @@ pub fn sync_context(app: &mut crate::SolveApp) {
         sync_history(app);
         return;
     }
-    if crate::render_workspace::active(app) || crate::drawing_workspace::active(app) {
+    if crate::render_workspace::active(app) || crate::drawing_workspace::active(app) || crate::animation_workspace::active(app) {
         return;
     }
     let context = focused_sketch(app)

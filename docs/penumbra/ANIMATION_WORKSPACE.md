@@ -83,4 +83,40 @@ For Penumbra MP4, the Start and End marks select an inclusive-In/exclusive-Out i
 
 The consolidated candidate is a draft. Source-level integration does not qualify the native export, performance, or image quality on its own; exact-head native tests, captures and GitHub checks must be recorded separately.
 
-The workspace timeline includes play/pause, loop, start/end and single-step navigation, time display, and scrubbing for saved studies and named explosions. Edit joint keys opens the existing native Motion Study editor at the selected time. The foreground timeline reuses the native evaluator on a scratch session, coalesces outstanding requests, rejects stale poses, and bounds preview to 121 samples while retaining source duration. This interactive sampling bound does not change the native export limits or solver. The workflow reference is the [Fusion Animation overview](https://help.autodesk.com/cloudhelp/ENU/Fusion-Animate/files/GUID-25E6D2E0-8057-4BFF-93B3-E7AEE2C4404A.htm); SolidCraft retains its own icons and assembly semantics.
+The workspace timeline includes play/pause, loop, start/end and single-step navigation, time display, and scrubbing for saved studies and named explosions. Edit joint keys opens the existing native Motion Study editor at the selected time. The foreground timeline reuses the native evaluator on a scratch session, coalesces outstanding requests and rejects stale poses. Playback uses up to 121 samples while retaining source duration. Paused inspection requests the exact source frame for clips up to 3,600 frames; longer clips retain sampled inspection. The monitor reports resolving, exact or sampled status and displayed/requested time. These preview policies do not change native export limits or the solver. The workflow reference is the [Fusion Animation overview](https://help.autodesk.com/cloudhelp/ENU/Fusion-Animate/files/GUID-25E6D2E0-8057-4BFF-93B3-E7AEE2C4404A.htm); SolidCraft retains its own icons and assembly semantics.
+
+
+### Editor layout and key editing
+
+The experimental Animation view owns one native monitor in its upper-right area,
+with an aspect-fitted picture, adjustable splitter, maximize/restore control
+and a lower timeline spanning the editor width. The upper-left reuses the
+native Browser and contextual Properties; narrow layouts combine them as tabs.
+While a native tool or dialog is active, the ordinary host layout remains
+available. No second viewport or renderer is instantiated.
+
+The Animate, Edit and Export tabs share the same workspace state. The timeline
+has a single vertical lane scroller, fixed transport and ruler, and a bottom
+time navigator. Drag either navigator end to change the visible time span,
+drag its body to pan, and double-click or press Home to fit. Arrow keys pan;
+Shift/Ctrl with arrows move the ends, and Alt with arrows changes zoom.
+The navigation interval is independent of the MP4 export In/Out marks.
+
+Movement keys support pointer selection, Ctrl/Cmd toggling and Shift range
+selection on the same track. Drag a selected key to offset selected keys;
+the Edit tab and Properties provide frame-offset and scale fields. Snap rounds
+drag offsets to whole frames. The native retime command validates the source
+study, key identities, bounds, collisions and order, preserves payloads and
+commits one undoable transaction. The local track lock prevents retiming
+through these controls; it does not mute motion or disable the separate native
+Motion Study editor. A track can be selected in the lane gutter or Properties.
+Escape cancels an uncommitted drag. The export tab retains its existing
+backends, shows disabled-action reasons and identifies the range and duration;
+the monitor exposes an active MP4 job link.
+
+This is the first editor implementation, not a finished authoring system.
+Camera/light/visibility authoring, camera cuts, markers, muting, marquee and
+clipboard operations, and a guarded native interpolation/curve editor remain
+separate integration work. The native study format and solver are not silently
+extended by UI-only controls. Source tests and compiler checks must be reported
+separately from desktop screenshots, runtime interaction, GPU export and CI.

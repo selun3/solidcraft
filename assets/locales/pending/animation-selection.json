@@ -1,0 +1,32 @@
+{
+  "en": {
+    "animation.selection.snap": "Snap"
+  },
+  "es": {
+    "animation.selection.snap": "Ajustar"
+  },
+  "ca": {
+    "animation.selection.snap": "Ajustar"
+  },
+  "de": {
+    "animation.selection.snap": "Einrasten"
+  },
+  "ar": {
+    "animation.selection.snap": "محاذاة"
+  },
+  "he": {
+    "animation.selection.snap": "הצמדה"
+  },
+  "ja": {
+    "animation.selection.snap": "スナップ"
+  },
+  "ko": {
+    "animation.selection.snap": "스냅"
+  },
+  "vi": {
+    "animation.selection.snap": "Bắt dính"
+  },
+  "zh": {
+    "animation.selection.snap": "吸附"
+  }
+}
