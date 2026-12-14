@@ -30,12 +30,7 @@ pub(crate) struct Pilot {
 
 impl Pilot {
     pub(crate) fn new(risk: Risk) -> Self {
-        Self {
-            count: 0,
-            mean: [0.0; 4],
-            m2: [0.0; 4],
-            risk,
-        }
+        Self { count: 0, mean: [0.0; 4], m2: [0.0; 4], risk }
     }
 
     pub(crate) fn add(&mut self, rgba: [f32; 4]) -> Result<(), PolicyError> {
@@ -80,9 +75,7 @@ impl Policy {
         optical_event_probability: f64,
         optical_miss_probability: f64,
     ) -> Result<Self, PolicyError> {
-        let final_cap = total_cap
-            .checked_sub(pilot)
-            .ok_or(PolicyError::Configuration)?;
+        let final_cap = total_cap.checked_sub(pilot).ok_or(PolicyError::Configuration)?;
         let probability = |p: f64| 0.0 < p && p < 1.0;
         if pilot < 2
             || minimum_final == 0
@@ -101,43 +94,23 @@ impl Policy {
         let rounds = |n: f64| n * (-optical_event_probability).ln_1p();
         let n = floor.ceil();
         // Round conservatively if division rounded down across the bound.
-        let n = if rounds(n) > optical_miss_probability.ln() {
-            n + 1.0
-        } else {
-            n
-        };
+        let n = if rounds(n) > optical_miss_probability.ln() { n + 1.0 } else { n };
         // Do not silently run an optical policy whose stated probability bound
         // is unaffordable. The caller can keep fixed sampling in that case.
         if !n.is_finite() || n > f64::from(final_cap) {
             return Err(PolicyError::Configuration);
         }
-        Ok(Self {
-            pilot,
-            minimum_final,
-            final_cap,
-            optical_floor: n.max(1.0) as u32,
-            absolute_rgb,
-            relative_rgb,
-            coverage,
-        })
+        Ok(Self { pilot, minimum_final, final_cap, optical_floor: n.max(1.0) as u32, absolute_rgb, relative_rgb, coverage })
     }
 
     fn count_for(self, pilot: &Pilot, risk: Risk) -> u32 {
         if risk == Risk::Unknown {
             return self.final_cap;
         }
-        let min = if risk == Risk::Optical {
-            self.minimum_final.max(self.optical_floor)
-        } else {
-            self.minimum_final
-        };
+        let min = if risk == Risk::Optical { self.minimum_final.max(self.optical_floor) } else { self.minimum_final };
         let mut wanted = f64::from(min);
         for (i, (&mean, &m2)) in pilot.mean.iter().zip(&pilot.m2).enumerate() {
-            let tolerance = if i == 3 {
-                self.coverage
-            } else {
-                self.absolute_rgb.max(self.relative_rgb * mean.abs())
-            };
+            let tolerance = if i == 3 { self.coverage } else { self.absolute_rgb.max(self.relative_rgb * mean.abs()) };
             let variance = m2.max(0.0) / f64::from(pilot.count - 1);
             // Dividing the standard deviation avoids squaring tiny inputs.
             let ratio = variance.sqrt() / tolerance;
@@ -149,18 +122,8 @@ impl Policy {
     /// Summaries are row-major over the core plus its complete one-pixel
     /// neighborhood, clipped only at global image boundaries. No tile-local
     /// clamping is allowed inside the film.
-    pub(crate) fn freeze(
-        self,
-        film: [u32; 2],
-        core: Region,
-        summaries: &[Pilot],
-    ) -> Result<FinalBudget, PolicyError> {
-        let Region {
-            x,
-            y,
-            width,
-            height,
-        } = core;
+    pub(crate) fn freeze(self, film: [u32; 2], core: Region, summaries: &[Pilot]) -> Result<FinalBudget, PolicyError> {
+        let Region { x, y, width, height } = core;
         let [fw, fh] = film;
         let x_end = x.checked_add(width).ok_or(PolicyError::FilmRegion)?;
         let y_end = y.checked_add(height).ok_or(PolicyError::FilmRegion)?;
@@ -172,22 +135,16 @@ impl Policy {
         let right = x_end.saturating_add(1).min(fw);
         let bottom = y_end.saturating_add(1).min(fh);
         let stride = (right - left) as usize;
-        let input_len = stride
-            .checked_mul((bottom - top) as usize)
-            .ok_or(PolicyError::FilmRegion)?;
+        let input_len = stride.checked_mul((bottom - top) as usize).ok_or(PolicyError::FilmRegion)?;
         if summaries.len() != input_len {
             return Err(PolicyError::InputLength);
         }
         if summaries.iter().any(|p| p.count != self.pilot) {
             return Err(PolicyError::PilotCount);
         }
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(PolicyError::FilmRegion)?;
+        let len = (width as usize).checked_mul(height as usize).ok_or(PolicyError::FilmRegion)?;
         let mut counts = Vec::new();
-        counts
-            .try_reserve_exact(len)
-            .map_err(|_| PolicyError::Allocation)?;
+        counts.try_reserve_exact(len).map_err(|_| PolicyError::Allocation)?;
         let at = |gx: u32, gy: u32| &summaries[(gy - top) as usize * stride + (gx - left) as usize];
         for gy in y..y_end {
             for gx in x..x_end {
@@ -228,12 +185,7 @@ impl FinalBudget {
 
     /// Normalize only final signal; incomplete/canceled work is not a final
     /// result. A progressive checkpoint uses a different, actual-count API.
-    pub(crate) fn finish(
-        &self,
-        pixel: usize,
-        sum: [f64; 4],
-        completed: u32,
-    ) -> Result<[f64; 4], PolicyError> {
+    pub(crate) fn finish(&self, pixel: usize, sum: [f64; 4], completed: u32) -> Result<[f64; 4], PolicyError> {
         if self.counts.get(pixel).copied() != Some(completed) {
             return Err(PolicyError::FinalCount);
         }
