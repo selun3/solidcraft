@@ -113,7 +113,7 @@ impl TimelinePanel {
         let min_height = (header + t.control_height * 2.0).min(max_height);
         let height =
             if self.minimized { header.min(max_height) } else { self.height.unwrap_or(t.control_height * 6.0).clamp(min_height, max_height) };
-        let width = if self.floating_origin.is_some() { bounds.width().min(t.form_label_width * 4.5) } else { bounds.width() };
+        let width = if self.floating_origin.is_some() { bounds.width().min(t.form_label_width * 7.5) } else { bounds.width() };
         let origin = self.floating_origin.unwrap_or(egui::pos2(bounds.left(), bounds.bottom() - height));
         let extent = bounds.max - egui::vec2(width, height);
         // Rectangular bounds can be thinner than the header on very small windows.
@@ -665,7 +665,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     (true, tr!(app, "animation.workspace.next_key"), "animation_next_key", "animation:key:next"),
                                 ] {
                                     let key = adjacent_key(&tracks, state.cursor, last, forward);
-                                    let response = clip_action(ui, label, icon, interactive && key.is_some(), row_width);
+                                    let key_width = if row_width < t.control_height * 20.0 { t.control_height } else { row_width };
+                                    let response = clip_action(ui, label, icon, interactive && key.is_some(), key_width);
                                     crate::scenario::publish_target(handle, response.rect);
                                     if response.clicked()
                                         && let Some(key) = key
