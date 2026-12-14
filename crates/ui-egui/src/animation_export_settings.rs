@@ -3,8 +3,10 @@
 #[cfg(test)]
 use crate::render_quick_catalog::QUALITY_IDS;
 use crate::render_quick_catalog::{QUICK_ENVIRONMENTS, QUICK_QUALITIES, SIZE_PRESETS};
-use crate::{SolveApp, ui_kit};
-#[cfg(test)]
+use crate::{
+    SolveApp,
+    ui_kit::{self, BackingTooltipExt as _},
+};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,7 +20,9 @@ pub(crate) struct ExportSettings {
     pub(crate) size: (u32, u32),
     custom: bool,
     quality: usize,
-    environment: Option<usize>,
+    environment: Option<String>,
+    studio_query: String,
+    studios: Option<Vec<StudioChoice>>,
 }
 
 impl Default for ExportSettings {
@@ -31,7 +35,7 @@ impl ExportSettings {
     /// Apply the preference only when constructing a fresh set of workspace controls.
     pub(crate) fn with_legacy_initial_resolution(legacy: bool) -> Self {
         let size = if legacy { (800, 500) } else { (1920, 1080) };
-        Self { backend: Backend::Cad, size, custom: legacy, quality: 1, environment: None }
+        Self { backend: Backend::Cad, size, custom: legacy, quality: 1, environment: None, studio_query: String::new(), studios: None }
     }
 
     fn select_backend(&mut self, backend: Backend) {
@@ -53,7 +57,7 @@ impl ExportSettings {
         json!({
             "width": self.size.0, "height": self.size.1,
             "quality": QUALITY_IDS[self.quality],
-            "environment": self.environment.map(|index| QUICK_ENVIRONMENTS[index].2),
+            "environment": self.environment.as_deref(),
         })
     }
 }
@@ -124,18 +128,7 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
                     },
                 );
                 crate::scenario::publish_target("animation:export:quality", response.rect);
-                let label = state.environment.map_or_else(|| tr!(app, "animation.workspace.export_scene"), |i| app.tr_by_id(QUICK_ENVIRONMENTS[i].1));
-                let response = ui_kit::compact_dropdown_menu(ui, id.with("export_environment"), label, |ui| {
-                    if pick(ui, "animation:export:environment:scene", tr!(app, "animation.workspace.export_scene"), state.environment.is_none()) {
-                        state.environment = None;
-                    }
-                    for (i, &(key, label, _)) in QUICK_ENVIRONMENTS.iter().enumerate() {
-                        if pick(ui, &format!("animation:export:environment:{key}"), app.tr_by_id(label), state.environment == Some(i)) {
-                            state.environment = Some(i);
-                        }
-                    }
-                });
-                crate::scenario::publish_target("animation:export:environment", response.rect);
+                show_studios(app, ui, id, state);
             } else {
                 let button = ui_kit::compact_icon_label_button(
                     ui,
@@ -165,9 +158,129 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut 
     .unwrap_or(false)
 }
 
+const STUDIO_LIMIT: usize = 128;
+
+#[derive(Debug, PartialEq, Eq)]
+struct StudioChoice {
+    id: String,
+    name: String,
+}
+
+fn studio_choices(reply: &Value) -> Option<Vec<StudioChoice>> {
+    let rows = reply.get("items")?.as_array()?;
+    if reply.get("kind")?.as_str()? != "native_scenes"
+        || reply.get("offset")?.as_u64()? != 0
+        || !reply.get("next_offset")?.is_null()
+        || reply.get("total")?.as_u64()? != rows.len() as u64
+        || rows.len() > STUDIO_LIMIT
+    {
+        return None;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    rows.iter()
+        .map(|row| {
+            let id = row.get("id")?.as_str()?;
+            let name = row.get("name")?.as_str()?;
+            if !id.starts_with("NATIVE-STUDIO-")
+                || id.len() > 128
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                || name.trim().is_empty()
+                || row["projection"]["status"].as_str()? != "native_composition"
+                || !ids.insert(id)
+            {
+                return None;
+            }
+            Some(StudioChoice { id: id.to_owned(), name: name.to_owned() })
+        })
+        .collect()
+}
+
+fn list_studios(session: &solidcraft_engine::Session) -> Option<Vec<StudioChoice>> {
+    let reply = session
+        .scratch()
+        .execute("render.library.list", &json!({"kind":"native_scenes","availability":"usable","offset":0,"limit":STUDIO_LIMIT}))
+        .ok()?;
+    studio_choices(&reply)
+}
+
+fn studio_label<'a>(app: &'a SolveApp, studio: &'a StudioChoice) -> &'a str {
+    QUICK_ENVIRONMENTS.iter().find(|row| row.2 == studio.id).map_or(studio.name.as_str(), |row| app.tr_by_id(row.1))
+}
+
+fn studio_matches(studio: &StudioChoice, local_label: &str, folded_query: &str) -> bool {
+    folded_query.is_empty()
+        || local_label.to_lowercase().contains(folded_query)
+        || studio.name.to_lowercase().contains(folded_query)
+        || studio.id.to_ascii_lowercase().contains(folded_query)
+}
+
+fn show_studios(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &mut ExportSettings) {
+    let title = tr!(app, "render.stage_panels.studios");
+    let selection = state.environment.as_deref().map_or_else(
+        || tr!(app, "animation.workspace.export_scene"),
+        |key| state.studios.as_deref().unwrap_or_default().iter().find(|studio| studio.id == key).map_or(key, |studio| studio_label(app, studio)),
+    );
+    let response = ui_kit::compact_icon_label_button(ui, title, "render_scene", true)
+        .backing_on_hover_text(format!("{}\n{selection}", tr!(app, "render.stage_panels.subtitle_studio")));
+    crate::scenario::publish_target("animation:export:environment", response.rect);
+    if response.clicked() && state.studios.as_ref().is_some_and(Vec::is_empty) {
+        state.studios = None;
+    }
+    ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup).menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
+        |ui| {
+            ui.set_min_width(210.0);
+            if state.studios.is_none() {
+                state.studios = Some(list_studios(&app.session).unwrap_or_default());
+            }
+            if pick(ui, "animation:export:environment:scene", tr!(app, "animation.workspace.export_scene"), state.environment.is_none()) {
+                state.environment = None;
+                ui.close();
+                return;
+            }
+            let search_hint = tr!(app, "render.stage_panels.search_studios");
+            let search =
+                ui_kit::search_field(ui, id.with("animation_studio_search"), &mut state.studio_query, search_hint).backing_on_hover_text(search_hint);
+            crate::scenario::publish_target("animation:export:studio-search", search.rect);
+            let extent = state.studio_query.char_indices().nth(128).map_or(state.studio_query.len(), |(offset, _)| offset);
+            state.studio_query.truncate(extent);
+            let query = state.studio_query.trim().to_lowercase();
+            let mut shown = false;
+            egui::ScrollArea::vertical().id_salt(id.with("studio_catalog")).max_height(148.0).show(ui, |ui| {
+                for studio in state.studios.as_deref().unwrap_or_default() {
+                    let label = studio_label(app, studio);
+                    if !studio_matches(studio, label, &query) {
+                        continue;
+                    }
+                    shown = true;
+                    let key = QUICK_ENVIRONMENTS.iter().find(|row| row.2 == studio.id).map_or(studio.id.as_str(), |row| row.0);
+                    if pick(ui, &format!("animation:export:environment:{key}"), label, state.environment.as_deref() == Some(studio.id.as_str())) {
+                        state.environment = Some(studio.id.clone());
+                        ui.close();
+                    }
+                }
+            });
+            if !shown {
+                ui.small(tr!(app, "render.library_empty"));
+            }
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_studio_catalog_shares_render_names_and_stable_ids() {
+        let studios = list_studios(&solidcraft_engine::Session::default()).expect("complete native Render catalog");
+        assert!(studios.len() > QUICK_ENVIRONMENTS.len());
+        assert!(studios.iter().any(|studio| studio.id == "NATIVE-STUDIO-025"));
+        let studio = &studios[0];
+        assert!(studio_matches(studio, "Saló", "saló"));
+        assert!(studio_matches(studio, "Saló", &studio.name.to_lowercase()));
+        assert!(studio_matches(studio, "Saló", &studio.id.to_ascii_lowercase()));
+        assert!(!studio_matches(studio, "Saló", "no-studio-with-this-name"));
+    }
+
     #[test]
     fn initial_resolution_can_opt_out_without_resetting_size_on_engine_switch() {
         for (legacy, initial) in [(false, (1920, 1080)), (true, (800, 500))] {
@@ -193,8 +306,8 @@ mod tests {
         let mut s = ExportSettings::default();
         assert_eq!(s.penumbra_options(), json!({"width":1920,"height":1080,"quality":"Q-002","environment":null}));
         s.quality = 2;
-        s.environment = Some(1);
-        assert_eq!(s.penumbra_options(), json!({"width":1920,"height":1080,"quality":"Q-003","environment":"NATIVE-STUDIO-006"}));
+        s.environment = Some("NATIVE-STUDIO-025".into());
+        assert_eq!(s.penumbra_options(), json!({"width":1920,"height":1080,"quality":"Q-003","environment":"NATIVE-STUDIO-025"}));
         s.size = (7680, 4320);
         assert!(!s.accepts_cad_size());
     }
