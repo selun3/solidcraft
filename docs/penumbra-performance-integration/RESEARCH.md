@@ -37,6 +37,8 @@ source and original reproduction receipts:
 | Candidate | Existing evidence | Decision / next qualification |
 | --- | --- | --- |
 | [Parallel BVH and packing](../penumbra-parallel-preparation/runtime.md) | Exact buffers, combined warm CPU path 833.861 to 298.483 ms on synthetic 2.26M random triangles | Implemented as bounded opt-in; actual crate/GPU, RSS and full-job validation pending |
+| [Immutable pipeline residency](../penumbra-pipeline-residency/README.md) | Native base shader compiled, nine exact synthetic chains, warm recreation 10.119 ms vs resident hit ~0.002 ms | Runtime opt-in implemented; whole-render parity and memory pending |
+| [Sparse dispatch negative results](../penumbra-dispatch-occupancy/README.md) | Historical 58.5–60% fewer groups, both standalone and producer args regress cheap kernels | Retain dense default; do not repeat unqualified general indirect route |
 | [Exact replay continuation](../penumbra-replay-resume/full-frame.md) | One 4K frame, 32 spp/depth 8, mean 267.100 to 232.414 s, same protected RT and byte-identical PNG/EXR | Highest traversal priority: port exact state, qualify contacts and fallback, independent low-replay/optical holdouts |
 | [Persistent session](../penumbra-persistent/README.md) | Two 4K frames through H.264, 331.754 to 296.961 s, same hybrid baseline | Highest animation priority; test session/device/pipeline leases separately from geometry and RT |
 | [Secondary hardware RT](../penumbra-secondary/README.md), [hybrid](../penumbra-hybrid/README.md) | Nearest-hit disagreements including different occurrence/material; protected camera reduced but did not prove equality | Do not accept fast misses or candidate distance alone as certification; keep classic fallback and qualify all accepted hits |
@@ -50,6 +52,9 @@ cumulative speedup is established. The exact replay synthetic reference
 has 15,600 cases and zero mismatches; it is not native GPU validation.
 
 ## Experiment design: sparse dispatch
+
+**Recovered outcome:** [both historical indirect experiments](../penumbra-dispatch-occupancy/README.md) regressed on the measured scheduling witness. This supersedes treating general sparse dispatch as an untested first priority. Only a distinct native expensive-traversal experiment could change that decision.
+
 
 Bibliography and open-source reference: Laine, Karras & Aila (2013),
 [wavefront path tracing](https://research.nvidia.com/publication/2013-07_megakernels-considered-harmful-wavefront-path-tracing-gpus);
@@ -89,6 +94,9 @@ to first preview and pause/cancel latency. Avoid growing retained command
 buffers or unbounded GPU queues. No production batch change yet.
 
 ## Experiment design: immutable device/pipeline and resource residency
+
+**Implemented first slice:** [bounded immutable pipeline residency](../penumbra-pipeline-residency/README.md), disabled by default. Native helper/shader qualification passed; session persistence and mutable resource leases remain separate experiments.
+
 
 Separate persistent document/session cost from resource residency and
 pipeline compilation. `Run::new` currently creates its shader module,

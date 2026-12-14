@@ -1,0 +1,52 @@
+{
+  "0": {
+    "active_by_bounce": [
+      32768,
+      32739,
+      17541,
+      7651,
+      6004,
+      4813,
+      3896,
+      3169
+    ],
+    "median_replay_marked_by_bounce": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "dense_groups_per_stage": 131072,
+    "active_groups_upper": 54396,
+    "ideal_replay_groups_lower": 0
+  },
+  "1": {
+    "active_by_bounce": [
+      32768,
+      30840,
+      13777,
+      9622,
+      6836,
+      5066,
+      3345,
+      2489
+    ],
+    "median_replay_marked_by_bounce": [
+      2192,
+      2325,
+      1430,
+      723,
+      165,
+      185,
+      161,
+      142
+    ],
+    "dense_groups_per_stage": 131072,
+    "active_groups_upper": 52465,
+    "ideal_replay_groups_lower": 3800
+  }
+}

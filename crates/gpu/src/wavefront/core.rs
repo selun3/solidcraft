@@ -486,12 +486,17 @@ pub(super) struct BondDiagnosticHit {
     pub(super) bond_ordinal: Option<usize>,
 }
 
+#[path = "pipeline_cache.rs"]
+mod pipeline_cache;
+use pipeline_cache::{PipelineCache, Pipelines};
+
 pub(super) struct Device {
     importance_lights: bool,
     occlusion_hint: bool,
     pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
     pub(super) info: wgpu::AdapterInfo,
     healthy: Arc<AtomicBool>,
+    pipelines: PipelineCache,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
@@ -557,7 +562,16 @@ impl Device {
             lost.store(false, Ordering::Release);
             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
         });
-        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+        Ok(Self {
+            info: adapter.get_info(),
+            device,
+            queue,
+            healthy,
+            pipelines: PipelineCache::default(),
+            importance_lights: false,
+            occlusion_hint: false,
+            benchmark_panels: None,
+        })
     }
     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
@@ -787,11 +801,7 @@ pub(super) struct Run {
     film_bytes: u64,
     even: wgpu::BindGroup,
     odd: wgpu::BindGroup,
-    primary: wgpu::ComputePipeline,
-    intersect: wgpu::ComputePipeline,
-    shade: wgpu::ComputePipeline,
-    shadow: wgpu::ComputePipeline,
-    sum: wgpu::ComputePipeline,
+    pipelines: Arc<Pipelines>,
     depth: u32,
     pixels: u32,
     adaptive: Option<Arc<[u8]>>,
@@ -930,8 +940,13 @@ impl Run {
         };
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
+        let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
+        // Retention is diagnostic-only; a cache hit requires exact generated
+        // shader source and layout, on this same healthy Device.
+        let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let cached = if retain { gpu.pipelines.lookup(&source, binding_count) } else { None };
+        let miss = cached.is_none();
+        let pipelines = cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, &source, binding_count)));
         use wgpu::BufferUsages as B;
         let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
@@ -950,71 +965,22 @@ impl Run {
             .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
             .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
         let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE));
-        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 0 || binding == 7 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || binding >= 8 }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let group = |a: &wgpu::Buffer, b: &wgpu::Buffer| {
             let mut all = vec![&params, &triangles, &bvh, &paths, a, b, &film, &lights];
             all.extend(auxiliary.iter());
             all.extend(hdr.iter());
             let entries: Vec<_> =
                 all.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries })
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipelines.layout, entries: &entries })
         };
         let even = group(&q0, &q1);
         let odd = group(&q1, &q0);
-        let pipe = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let primary = pipe("primary");
-        let intersect = pipe("intersect");
-        let shade = pipe("shade");
-        let shadow = pipe("shadow");
-        let sum = pipe("accumulate");
         finish_setup_scopes(validation, allocation)?;
-        Ok(Self {
-            gpu,
-            params,
-            q0,
-            q1,
-            film,
-            readback,
-            film_bytes,
-            even,
-            odd,
-            primary,
-            intersect,
-            shade,
-            shadow,
-            sum,
-            pixels,
-            depth,
-            adaptive,
-            sample: 0,
-        })
+        gpu.ensure_available()?;
+        if retain && miss {
+            gpu.pipelines.publish(&source, binding_count, &pipelines);
+        }
+        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, pipelines, pixels, depth, adaptive, sample: 0 })
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
@@ -1052,15 +1018,15 @@ impl Run {
         if self.adaptive.is_some() && self.sample >= 24 {
             encoder.clear_buffer(&self.q0, 0, Some(4));
         }
-        dispatch(&mut encoder, &self.even, &self.primary);
+        dispatch(&mut encoder, &self.even, &self.pipelines.primary);
         for b in 0..self.depth {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
             encoder.clear_buffer(next, 0, Some(4));
-            dispatch(&mut encoder, bind, &self.intersect);
-            dispatch(&mut encoder, bind, &self.shade);
-            dispatch(&mut encoder, bind, &self.shadow);
+            dispatch(&mut encoder, bind, &self.pipelines.intersect);
+            dispatch(&mut encoder, bind, &self.pipelines.shade);
+            dispatch(&mut encoder, bind, &self.pipelines.shadow);
         }
-        dispatch(&mut encoder, &self.even, &self.sum);
+        dispatch(&mut encoder, &self.even, &self.pipelines.sum);
         self.wait(queue.submit([encoder.finish()]))?;
         self.sample += 1;
         Ok(())

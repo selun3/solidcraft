@@ -78,6 +78,10 @@ or native GPU claim. Serial is the default.
 architecture, references, prior results, negative findings, priorities,
 ownership and acceptance criteria for subsequent optimization rounds.
 
+## Native pipeline residency and recovered negative evidence
+
+[One-entry per-device immutable pipeline cache](../penumbra-pipeline-residency/README.md): opt-in runtime path, exact source/layout, native shader and synthetic dispatch witness passed. [Sparse dispatch historical controls](../penumbra-dispatch-occupancy/README.md): both indirect approaches regressed inexpensive stages; dense remains the baseline.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.
