@@ -329,9 +329,16 @@ fn key_lane_left_inset(width: f32, t: &Tokens) -> f32 {
     (width * 0.22).min(t.form_label_width) + t.space_12
 }
 
-fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], label: &str, joint_track: Option<(u64, usize)>) -> Option<f64> {
+fn key_lane(
+    ui: &mut egui::Ui,
+    width: f32,
+    last: f64,
+    cursor: f64,
+    tracks: &[KeyTrack<'_>],
+    label: &str,
+    joint_track: Option<(u64, usize)>,
+) -> Option<f64> {
     let t = Tokens::get();
-    let width = ui.available_width();
     let inset = key_lane_left_inset(width, &t);
     if width <= inset + t.space_12 {
         return None;
@@ -841,8 +848,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 study_action =
                                     ui.add_enabled_ui(idle && !state.playing, |ui| movement_tools::show(app, ui, &source_doc, study)).inner;
                             }
+                            // The nested track scroller may reserve width (solid bars)
+                            // or overlay the last key (floating bars). Keep both the
+                            // ruler and every track on the same stable time axis.
+                            let scroll = ui.spacing().scroll;
+                            let reserve = scroll.allocated_width().max(scroll.bar_width + scroll.bar_outer_margin);
+                            let lane_width = (ui.available_width() - reserve).max(0.0);
                             if state.selected.is_some() {
-                                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &tracks, timeline_label, None)).inner;
+                                let scrub =
+                                    ui.add_enabled_ui(idle, |ui| key_lane(ui, lane_width, last, state.cursor, &tracks, timeline_label, None)).inner;
                                 if let Some(at) = scrub {
                                     state.cursor = at;
                                     state.playing = false;
@@ -851,10 +865,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             if let Some(Clip::Study(id)) = state.selected
                                 && let Some(study) = sources.studies.iter().find(|study| study.id == id)
                             {
-                                let row_height = key_lane_height(&t, true) + ui.spacing().item_spacing.y;
+                                let row_height = key_lane_height(&t, true);
                                 egui::ScrollArea::vertical()
                                     .id_salt("native_joint_lanes")
-                                    .max_height(row_height * 3.0)
+                                    .content_margin(egui::Margin::ZERO)
+                                    .max_height(row_height * 3.0 + ui.spacing().item_spacing.y * 2.0)
                                     .min_scrolled_height(0.0)
                                     .show_rows(ui, row_height, study.keys.len(), |ui, range| {
                                         for i in range {
@@ -865,7 +880,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             let seek = ui
                                                 .add_enabled_ui(idle, |ui| {
                                                     ui.push_id((key.joint, key.index), |ui| {
-                                                        key_lane(ui, last, state.cursor, &[&key.points], &label, Some((key.joint, key.index)))
+                                                        key_lane(
+                                                            ui,
+                                                            lane_width,
+                                                            last,
+                                                            state.cursor,
+                                                            &[&key.points],
+                                                            &label,
+                                                            Some((key.joint, key.index)),
+                                                        )
                                                     })
                                                     .inner
                                                 })
