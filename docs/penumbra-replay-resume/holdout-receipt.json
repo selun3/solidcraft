@@ -1,0 +1,86 @@
+{
+  "81": [
+    {
+      "arm": "rtnearsafepair",
+      "gpu_ms": 1448.48036,
+      "replay_ms": 0.07448,
+      "wall_s": 5.611413,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "3e7f3478c9ca66bac840608f955d16ddb959b3d7752740f17fb0bff5e58dd532"
+    },
+    {
+      "arm": "rtnearsafepairresume",
+      "gpu_ms": 1451.32612,
+      "replay_ms": 0.07532,
+      "wall_s": 3.514648,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "3e7f3478c9ca66bac840608f955d16ddb959b3d7752740f17fb0bff5e58dd532"
+    },
+    {
+      "arm": "rtnearsafepairresume2",
+      "gpu_ms": 1175.38928,
+      "replay_ms": 0.0716,
+      "wall_s": 3.231185,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "3e7f3478c9ca66bac840608f955d16ddb959b3d7752740f17fb0bff5e58dd532"
+    },
+    {
+      "arm": "rtnearsafepair2",
+      "gpu_ms": 1170.02316,
+      "replay_ms": 0.07052,
+      "wall_s": 3.227224,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "3e7f3478c9ca66bac840608f955d16ddb959b3d7752740f17fb0bff5e58dd532"
+    }
+  ],
+  "107": [
+    {
+      "arm": "rtnearsafepair",
+      "gpu_ms": 7828.88624,
+      "replay_ms": 5999.51144,
+      "wall_s": 20.803631,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "12cb0f6d4d4d6c15b743f79710e2780eaebab276b55ada9b52fc2c5acc289b67"
+    },
+    {
+      "arm": "rtnearsafepairresume",
+      "gpu_ms": 5947.15688,
+      "replay_ms": 4112.70804,
+      "wall_s": 22.745747,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "12cb0f6d4d4d6c15b743f79710e2780eaebab276b55ada9b52fc2c5acc289b67"
+    },
+    {
+      "arm": "rtnearsafepairresume2",
+      "gpu_ms": 6010.80708,
+      "replay_ms": 4175.58196,
+      "wall_s": 8.077507,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "12cb0f6d4d4d6c15b743f79710e2780eaebab276b55ada9b52fc2c5acc289b67"
+    },
+    {
+      "arm": "rtnearsafepair2",
+      "gpu_ms": 7714.67376,
+      "replay_ms": 5894.3636,
+      "wall_s": 9.796785,
+      "changed": 0,
+      "alpha_changed": 0,
+      "max_abs_diff": 0.0,
+      "hash": "12cb0f6d4d4d6c15b743f79710e2780eaebab276b55ada9b52fc2c5acc289b67"
+    }
+  ]
+}

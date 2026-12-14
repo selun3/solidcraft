@@ -1,0 +1,24 @@
+{
+  "synthetic": {
+    "cases": 15600,
+    "suspended": 8063,
+    "exact_differences": 0,
+    "repeated_candidates_with_restart": 1154364,
+    "remaining_candidates_with_resume": 795467,
+    "median_saved_fraction": 0.30656934306569344,
+    "stale_tickets_rejected": 16126
+  },
+  "capture": {
+    "batches": 256,
+    "live": 3159621,
+    "replay_marked": 124354,
+    "fraction": 0.039357252024847286,
+    "min_mark": 60,
+    "max_mark": 2205,
+    "dense_dispatches_full_tile": 131072,
+    "groups_scanning_only_live": 49474,
+    "ideal_packed_groups": 2061,
+    "peak_checkpoint_bytes_bound": 352800
+  },
+  "scope": "Reference continuation for a synthetic ordered traversal only. Captured marks are from one real tile, old diagnostic build; packed group counts and 160-byte ticket are estimates, not timing or GPU integration."
+}
