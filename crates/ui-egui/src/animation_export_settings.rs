@@ -51,6 +51,16 @@ impl ExportSettings {
         self.backend == Backend::Penumbra
     }
 
+    /// The fixed camera used outside authored clip coverage.
+    pub(super) fn output_base_camera(&self, app: &SolveApp) -> solidcraft_viewport::Camera {
+        if self.penumbra()
+            && let Some(setup) = self.shot.as_ref().and_then(|name| app.session.doc.render.setups.get(name))
+        {
+            return setup.camera;
+        }
+        crate::viewport::inspection_camera(app)
+    }
+
     fn select_backend(&mut self, backend: Backend) {
         self.backend = backend;
     }

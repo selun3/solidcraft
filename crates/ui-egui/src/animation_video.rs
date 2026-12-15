@@ -239,7 +239,7 @@ fn open_picker_with(
     if app.animation_workspace_state.video.is_some() {
         return;
     }
-    let camera = app.cam;
+    let camera = crate::viewport::inspection_camera(app);
     let document = Arc::downgrade(&app.session.doc);
     let design = app.session.uid;
     let revision = app.session.revision;

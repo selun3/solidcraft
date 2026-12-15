@@ -1217,7 +1217,8 @@ fn save_animation(
     motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static,
 ) {
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
-    let (camera, guides) = (app.cam, crate::control::window_guides(app));
+    let camera = if crate::animation_workspace::active(app) { crate::viewport::inspection_camera(app) } else { app.cam };
+    let guides = crate::control::window_guides(app);
     let bg = match app.preferences.viewport_background_colours() {
         Some(b) if b.middle.is_none() && b.top == b.bottom => json!(b.top),
         Some(b) => match b.middle {

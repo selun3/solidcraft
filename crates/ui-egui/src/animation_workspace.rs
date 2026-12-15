@@ -1398,7 +1398,7 @@ fn draw_monitor(
             {
                 return None;
             }
-            study.camera_at(key.index as f64 / key.last.max(1) as f64)
+            Some(study.camera_at(key.index as f64 / key.last.max(1) as f64).unwrap_or_else(|| state.export.output_base_camera(app)))
         })
         .flatten();
     head.add(egui::Label::new(tr!(app, "Preview")).truncate());
