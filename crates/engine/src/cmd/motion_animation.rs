@@ -225,7 +225,7 @@ pub(super) fn export_with_budget(
         .get("study")
         .and_then(|_| super::study_index(s, p, cmd).ok())
         .and_then(|i| s.doc.assembly.studies.get(i))
-        .filter(|study| !study.camera_keys.is_empty());
+        .filter(|study| study.has_camera_track());
     let saved = authored.filter(|_| camera_keys.is_none());
     let frame_camera = |k: usize, n: usize| {
         saved

@@ -1,0 +1,214 @@
+//! Native camera source placements: edit only the placement, not the sampled curve.
+use super::{TimeAxis, key_lane_height, key_lane_left_inset};
+use crate::{
+    SolveApp,
+    ui_kit::{self, BackingTooltipExt as _},
+};
+use serde_json::{Value, json};
+use solidcraft_engine::doc::{
+    motion::{MotionStudy, StudyEasing},
+    motion_preset_plan::ClipPlacement,
+    study_camera::StudyCameraKey,
+};
+use solidcraft_theme::Tokens;
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) open: bool,
+    selected: Option<u64>,
+    duration: Option<f64>,
+}
+#[derive(Clone, Copy)]
+enum Handle {
+    Start,
+    Move,
+    End,
+}
+#[derive(Clone, Copy)]
+struct Drag {
+    revision: u64,
+    origin: f32,
+    frames_per_pixel: f64,
+    handle: Handle,
+    placement: ClipPlacement,
+}
+impl State {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn packet(app: &SolveApp, study: &MotionStudy, op: Value) -> Value {
+        json!({"study":study.id,"camera_clip":{"revision":app.session.revision,"operation":op}})
+    }
+    pub(super) fn controls(&mut self, app: &SolveApp, ui: &mut egui::Ui, study: &MotionStudy, cursor: f64, enabled: bool) -> Option<Value> {
+        ui.strong(tr!(app, "animation.clips.edit"));
+        if !study.camera_keys.is_empty() {
+            let b =
+                ui_kit::text_button(ui, tr!(app, "animation.clips.convert"), enabled).backing_on_hover_text(tr!(app, "animation.clips.convert_help"));
+            crate::scenario::publish_target("animation:clip:convert", b.rect);
+            if b.clicked() {
+                return Some(Self::packet(app, study, json!({"op":"convert_keys"})));
+            }
+            return None;
+        }
+        let film = study.camera_clips.as_ref();
+        let duration = self.duration.get_or_insert(24.0_f64.min(f64::from(study.steps)));
+        *duration = duration.clamp(1.0, f64::from(study.steps.max(1)));
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.label(tr!(app, "animation.clips.duration"));
+            ui_kit::number_field(ui, duration, 1.0..=f64::from(study.steps.max(1)), 1.0, " f");
+        });
+        let length = *duration;
+        let can_add = enabled
+            && cursor >= 0.0
+            && cursor + length <= f64::from(study.steps)
+            && film.is_none_or(|f| f.clips.iter().all(|c| c.visible.end <= cursor || c.visible.start >= cursor + length));
+        let freeze = ui_kit::text_button(ui, tr!(app, "animation.clips.freeze"), can_add);
+        crate::scenario::publish_target("animation:clip:freeze", freeze.rect);
+        if freeze.clicked() {
+            let camera = crate::viewport::inspection_camera(app);
+            let keys = [0.0, 1.0].map(|at| StudyCameraKey { at, camera, easing: StudyEasing::Step, name: String::new() });
+            return Some(Self::packet(
+                app,
+                study,
+                json!({"op":"insert","at":cursor,"duration":length,"name":tr!(app,"animation.clips.freeze"),"keys":keys}),
+            ));
+        }
+        let film = film?;
+        for clip in &film.clips {
+            let name = film.sources.iter().find(|s| s.id == clip.source_id).map_or("Camera", |s| s.name.as_str());
+            let label = format!("{name} · {:.2}–{:.2} s", clip.visible.start / 24.0, clip.visible.end / 24.0);
+            if ui_kit::list_picker(ui, &format!("animation:clip:select:{}", clip.id), &label, self.selected == Some(clip.id)).clicked() {
+                self.selected = Some(clip.id);
+            }
+        }
+        let clip = film.clips.iter().find(|c| Some(c.id) == self.selected)?;
+        let mut result = None;
+        ui.horizontal_wrapped(|ui| {
+            let cut = ui_kit::text_button(ui, tr!(app, "animation.clips.split"), enabled && clip.visible.start < cursor && cursor < clip.visible.end);
+            crate::scenario::publish_target("animation:clip:cut", cut.rect);
+            if cut.clicked() {
+                result = Some(Self::packet(app, study, json!({"op":"cut","clip":clip.id,"at":cursor})));
+            }
+            let delete = ui_kit::text_button(ui, tr!(app, "ui.delete"), enabled);
+            crate::scenario::publish_target("animation:clip:delete", delete.rect);
+            if delete.clicked() {
+                result = Some(Self::packet(app, study, json!({"op":"delete","clip":clip.id})));
+                self.selected = None;
+            }
+        });
+        result
+    }
+    pub(super) fn lane(
+        &mut self,
+        app: &SolveApp,
+        ui: &mut egui::Ui,
+        width: f32,
+        axis: TimeAxis,
+        study: &MotionStudy,
+        enabled: bool,
+    ) -> Option<Value> {
+        let film = study.camera_clips.as_ref()?;
+        if film.clips.is_empty() {
+            return None;
+        }
+        let t = Tokens::get();
+        let (row, _) = ui.allocate_exact_size(egui::vec2(width, key_lane_height(&t, true)), egui::Sense::hover());
+        if !ui.is_rect_visible(row) {
+            return None;
+        }
+        let left = row.left() + key_lane_left_inset(width, &t);
+        let right = row.right() - t.space_12;
+        if right <= left {
+            return None;
+        }
+        let p = ui.painter_at(row);
+        p.rect_filled(row, t.radius_sm, t.panel);
+        ui_kit::paint_anchored(
+            &p,
+            egui::pos2(row.left() + t.space_12, row.center().y),
+            egui::Align2::LEFT_CENTER,
+            ui_kit::ellipsize_middle(
+                ui,
+                tr!(app, "animation.clips.edit"),
+                egui::FontId::proportional(t.font_caption),
+                (left - row.left() - 2.0 * t.space_12).max(0.0),
+            ),
+            egui::FontId::proportional(t.font_caption),
+            t.text,
+        );
+        let mut result = None;
+        let gutter = egui::Rect::from_min_max(row.min, egui::pos2(left, row.bottom()));
+        if ui.interact(gutter, ui.scope_id().with("camera_clip_gutter"), egui::Sense::click()).clicked() {
+            self.open = true;
+        }
+        for clip in &film.clips {
+            let (a, b) = (axis.x(left, right, clip.visible.start), axis.x(left, right, clip.visible.end));
+            if b <= a {
+                continue;
+            }
+            let bounds = egui::Rect::from_min_max(egui::pos2(a, row.top() + t.space_2), egui::pos2(b, row.bottom() - t.space_2));
+            let ink = if self.selected == Some(clip.id) { t.accent } else { t.selected_bg };
+            p.rect_filled(bounds, t.radius_sm, ink);
+            let grip = (bounds.width() / 4.0).min(t.space_8);
+            let middle = egui::Rect::from_min_max(bounds.min + egui::vec2(grip, 0.0), bounds.max - egui::vec2(grip, 0.0));
+            let name = film.sources.iter().find(|s| s.id == clip.source_id).map_or("Camera", |s| s.name.as_str());
+            p.with_clip_rect(middle).text(middle.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(t.font_caption), t.text);
+            let segments = [
+                (Handle::Start, "start", egui::Rect::from_min_max(bounds.min, egui::pos2(a + grip, bounds.bottom()))),
+                (Handle::Move, "move", middle),
+                (Handle::End, "end", egui::Rect::from_min_max(egui::pos2(b - grip, bounds.top()), bounds.max)),
+            ];
+            for (handle, name, rect) in segments {
+                let id = ui.scope_id().with((study.id, clip.id, name));
+                let hit = ui.interact(rect, id, egui::Sense::click_and_drag());
+                crate::scenario::publish_target(&format!("animation:clip:{}:{name}", clip.id), rect);
+                if hit.clicked() || hit.drag_started() {
+                    self.selected = Some(clip.id);
+                    self.open = true;
+                    hit.request_focus();
+                }
+                if enabled
+                    && hit.drag_started()
+                    && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            id,
+                            Drag {
+                                revision: app.session.revision,
+                                origin: origin.x,
+                                frames_per_pixel: (axis.end() - axis.first()) / f64::from(right - left),
+                                handle,
+                                placement: *clip,
+                            },
+                        )
+                    });
+                }
+                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if cancel || hit.drag_stopped() {
+                    let drag = ui.ctx().data_mut(|d| {
+                        let v = d.get_temp::<Drag>(id);
+                        d.remove::<Drag>(id);
+                        v
+                    });
+                    if enabled
+                        && !cancel
+                        && let Some(drag) = drag.filter(|d| d.revision == app.session.revision)
+                        && let Some(at) = hit.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                    {
+                        let delta = f64::from(at.x - drag.origin) * drag.frames_per_pixel;
+                        if delta.is_finite() && delta != 0.0 {
+                            let old = drag.placement.visible;
+                            let op = match drag.handle {
+                                Handle::Start => json!({"op":"trim","clip":clip.id,"start":old.start+delta,"end":old.end}),
+                                Handle::Move => json!({"op":"move","clip":clip.id,"start":old.start+delta}),
+                                Handle::End => json!({"op":"trim","clip":clip.id,"start":old.start,"end":old.end+delta}),
+                            };
+                            result = Some(Self::packet(app, study, op));
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+}

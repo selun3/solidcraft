@@ -451,6 +451,9 @@ pub(super) fn clone_assembly_with_joint_ids(
             let mut item = old.clone();
             item.id = next_id(&mut item_id)?;
             item.name = unique_name(&old.name, &mut study_names)?;
+            if let Some(film) = &mut item.camera_clips {
+                film.study = item.id;
+            }
             for key in &mut item.keys {
                 key.joint = *joints.get(&key.joint).ok_or_else(|| invalid("missing copied study joint"))?;
             }

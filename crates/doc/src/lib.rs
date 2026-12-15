@@ -91,6 +91,8 @@ pub mod midsurface;
 pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
+pub mod motion_camera_clip;
+pub mod motion_preset_plan;
 pub mod notes;
 pub use notes::Note;
 mod name_lookup;

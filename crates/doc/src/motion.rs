@@ -439,11 +439,63 @@ pub struct MotionStudy {
     pub params: Vec<StudyParamKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::study_camera::deserialize")]
     pub camera_keys: Vec<crate::study_camera::StudyCameraKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_clips: Option<crate::motion_camera_clip::CameraClips>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<StudyMarker>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyMarker {
+    pub step: f64,
+    pub name: String,
+}
+pub fn validate_markers(steps: u32, markers: &[StudyMarker]) -> Result<(), &'static str> {
+    if markers.len() > 1000 {
+        return Err("too many study markers");
+    }
+    if markers.iter().any(|m| {
+        !m.step.is_finite()
+            || !(0.0..=f64::from(steps)).contains(&m.step)
+            || m.name.trim().is_empty()
+            || m.name.chars().count() > 80
+            || m.name.chars().any(char::is_control)
+    }) || markers.windows(2).any(|p| p[0].step >= p[1].step)
+    {
+        return Err("markers require sorted distinct valid steps and names");
+    }
+    Ok(())
+}
 impl MotionStudy {
+    pub fn has_camera_track(&self) -> bool {
+        !self.camera_keys.is_empty() || self.camera_clips.as_ref().is_some_and(|film| !film.clips.is_empty())
+    }
+    pub fn validate_editor_metadata(&self) -> Result<(), &'static str> {
+        if let Some(film) = &self.camera_clips {
+            if film.study != self.id || (!film.clips.is_empty() && !self.camera_keys.is_empty()) {
+                return Err("invalid camera clip owner or conflicting camera keys");
+            }
+            film.validate(self.steps)?;
+        }
+        validate_markers(self.steps, &self.markers)
+    }
+
     pub fn camera_at(&self, fraction: f64) -> Option<solidcraft_viewport::Camera> {
-        crate::study_camera::sample(&self.camera_keys, fraction)
+        self.camera_clips
+            .as_ref()
+            .and_then(|film| {
+                let tick = fraction * f64::from(self.steps);
+                film.camera_at(tick).or_else(|| {
+                    if fraction != 1.0 {
+                        return None;
+                    }
+                    let clip = film.clips.iter().find(|clip| clip.visible.end == f64::from(self.steps))?;
+                    let source = film.sources.iter().find(|src| src.id == clip.source_id)?;
+                    crate::study_camera::sample(&source.keys, clip.terminal_tick()? / source.duration)
+                })
+            })
+            .or_else(|| crate::study_camera::sample(&self.camera_keys, fraction))
     }
 
     /// Whether this study keys configuration switches or parameter overrides alongside/instead of joints.
@@ -584,6 +636,8 @@ mod tests {
         // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
         doc.assembly.studies.push(MotionStudy {
             camera_keys: Vec::new(),
+            camera_clips: None,
+            markers: Vec::new(),
             id: 1,
             name: "S".into(),
             steps: 10,
@@ -615,6 +669,8 @@ mod tests {
 
         let study = MotionStudy {
             camera_keys: Vec::new(),
+            camera_clips: None,
+            markers: Vec::new(),
             id: 2,
             name: "Modes".into(),
             steps: 20,

@@ -185,6 +185,8 @@ fn every_source() -> Document {
     doc.add_feature(crate::FeatureKind::CapturePosition { moves: Vec::new(), joints }, None).unwrap();
     doc.assembly.studies.push(MotionStudy {
         camera_keys: Vec::new(),
+        camera_clips: None,
+        markers: Vec::new(),
         id: 1,
         name: "S".into(),
         steps: 10,

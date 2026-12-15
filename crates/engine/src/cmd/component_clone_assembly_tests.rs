@@ -99,6 +99,8 @@ fn documents() -> (Document, Document) {
     source.assembly.studies = vec![
         MotionStudy {
             camera_keys: Vec::new(),
+            camera_clips: None,
+            markers: Vec::new(),
             id: 3,
             name: "Internal study".into(),
             steps: 10,
@@ -108,6 +110,8 @@ fn documents() -> (Document, Document) {
         },
         MotionStudy {
             camera_keys: Vec::new(),
+            camera_clips: None,
+            markers: Vec::new(),
             id: 4,
             name: "Cross study".into(),
             steps: 10,

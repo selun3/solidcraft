@@ -23,7 +23,20 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ContactEditParams>(), &["delete", "name", "occurrences", "set", "suppressed"]);
     assert_keys(
         input_schema_for::<MotionStudyParams>(),
-        &["camera_keys", "configs", "keys", "name", "params", "remove_joint_track", "retime_movement", "segment_easing", "steps", "study"],
+        &[
+            "camera_clip",
+            "camera_keys",
+            "configs",
+            "keys",
+            "markers",
+            "name",
+            "params",
+            "remove_joint_track",
+            "retime_movement",
+            "segment_easing",
+            "steps",
+            "study",
+        ],
     );
     assert_keys(input_schema_for::<MotionListParams>(), &[]);
     assert_keys(input_schema_for::<MotionStudyDeleteParams>(), &["study"]);

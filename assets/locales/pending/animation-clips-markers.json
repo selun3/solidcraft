@@ -1,0 +1,112 @@
+{
+  "en": {
+    "animation.clips.convert": "Convert keys to clip",
+    "animation.clips.convert_help": "Preserve the authored camera curve as one editable source placement.",
+    "animation.clips.duration": "Clip duration",
+    "animation.clips.edit": "Camera clips",
+    "animation.clips.freeze": "Freeze inspection view",
+    "animation.clips.split": "Split at playhead",
+    "animation.markers.add": "Add marker",
+    "animation.markers.edit": "Markers",
+    "animation.markers.name": "Marker name"
+  },
+  "es": {
+    "animation.clips.convert": "Convertir claves en clip",
+    "animation.clips.convert_help": "Conserva la curva de cámara como una colocación editable.",
+    "animation.clips.duration": "Duración del clip",
+    "animation.clips.edit": "Clips de cámara",
+    "animation.clips.freeze": "Congelar vista de inspección",
+    "animation.clips.split": "Dividir en el cabezal",
+    "animation.markers.add": "Añadir marcador",
+    "animation.markers.edit": "Marcadores",
+    "animation.markers.name": "Nombre del marcador"
+  },
+  "ca": {
+    "animation.clips.convert": "Converteix claus en clip",
+    "animation.clips.convert_help": "Conserva la corba de càmera com una col·locació editable.",
+    "animation.clips.duration": "Durada del clip",
+    "animation.clips.edit": "Clips de càmera",
+    "animation.clips.freeze": "Congela la vista d'inspecció",
+    "animation.clips.split": "Divideix al capçal",
+    "animation.markers.add": "Afegeix marcador",
+    "animation.markers.edit": "Marcadors",
+    "animation.markers.name": "Nom del marcador"
+  },
+  "de": {
+    "animation.clips.convert": "Schlüssel in Clip umwandeln",
+    "animation.clips.convert_help": "Erhält die Kamerakurve als bearbeitbare Platzierung.",
+    "animation.clips.duration": "Cliplänge",
+    "animation.clips.edit": "Kameraclips",
+    "animation.clips.freeze": "Inspektionsansicht einfrieren",
+    "animation.clips.split": "Am Abspielkopf teilen",
+    "animation.markers.add": "Marker hinzufügen",
+    "animation.markers.edit": "Marker",
+    "animation.markers.name": "Markername"
+  },
+  "ar": {
+    "animation.clips.convert": "تحويل المفاتيح إلى مقطع",
+    "animation.clips.convert_help": "حفظ منحنى الكاميرا كموضع قابل للتحرير.",
+    "animation.clips.duration": "مدة المقطع",
+    "animation.clips.edit": "مقاطع الكاميرا",
+    "animation.clips.freeze": "تجميد عرض الفحص",
+    "animation.clips.split": "تقسيم عند المؤشر",
+    "animation.markers.add": "إضافة علامة",
+    "animation.markers.edit": "العلامات",
+    "animation.markers.name": "اسم العلامة"
+  },
+  "he": {
+    "animation.clips.convert": "המרת מפתחות לקליפ",
+    "animation.clips.convert_help": "שימור עקומת המצלמה כמיקום שניתן לעריכה.",
+    "animation.clips.duration": "משך הקליפ",
+    "animation.clips.edit": "קליפי מצלמה",
+    "animation.clips.freeze": "הקפאת תצוגת הבדיקה",
+    "animation.clips.split": "פיצול בסמן הזמן",
+    "animation.markers.add": "הוספת סמן",
+    "animation.markers.edit": "סמנים",
+    "animation.markers.name": "שם הסמן"
+  },
+  "ja": {
+    "animation.clips.convert": "キーをクリップに変換",
+    "animation.clips.convert_help": "カメラ曲線を編集可能な配置として保持します。",
+    "animation.clips.duration": "クリップの長さ",
+    "animation.clips.edit": "カメラクリップ",
+    "animation.clips.freeze": "検査ビューを固定",
+    "animation.clips.split": "再生ヘッドで分割",
+    "animation.markers.add": "マーカーを追加",
+    "animation.markers.edit": "マーカー",
+    "animation.markers.name": "マーカー名"
+  },
+  "ko": {
+    "animation.clips.convert": "키를 클립으로 변환",
+    "animation.clips.convert_help": "카메라 곡선을 편집 가능한 배치로 보존합니다.",
+    "animation.clips.duration": "클립 길이",
+    "animation.clips.edit": "카메라 클립",
+    "animation.clips.freeze": "검사 뷰 고정",
+    "animation.clips.split": "재생 헤드에서 분할",
+    "animation.markers.add": "마커 추가",
+    "animation.markers.edit": "마커",
+    "animation.markers.name": "마커 이름"
+  },
+  "vi": {
+    "animation.clips.convert": "Chuyển khóa thành clip",
+    "animation.clips.convert_help": "Giữ đường cong camera dưới dạng vị trí chỉnh sửa được.",
+    "animation.clips.duration": "Thời lượng clip",
+    "animation.clips.edit": "Clip camera",
+    "animation.clips.freeze": "Đóng băng góc nhìn kiểm tra",
+    "animation.clips.split": "Tách tại đầu phát",
+    "animation.markers.add": "Thêm dấu mốc",
+    "animation.markers.edit": "Dấu mốc",
+    "animation.markers.name": "Tên dấu mốc"
+  },
+  "zh": {
+    "animation.clips.convert": "将关键帧转换为片段",
+    "animation.clips.convert_help": "将相机曲线保留为可编辑的放置位置。",
+    "animation.clips.duration": "片段时长",
+    "animation.clips.edit": "相机片段",
+    "animation.clips.freeze": "冻结检查视图",
+    "animation.clips.split": "在播放头处分割",
+    "animation.markers.add": "添加标记",
+    "animation.markers.edit": "标记",
+    "animation.markers.name": "标记名称"
+  }
+}
