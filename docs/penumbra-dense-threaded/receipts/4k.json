@@ -1,0 +1,90 @@
+[
+  {
+    "mode": "base",
+    "arm": 1,
+    "width": 3840,
+    "height": 2160,
+    "samples": 2,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 112.892987,
+        "submit_to_complete_ms": 40352.231155,
+        "wall_ms": 40476.448662
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 0,
+    "rss_kib": 598800,
+    "vram_peak_bytes": 2192510976,
+    "process_s": 40.77554219099693
+  },
+  {
+    "mode": "threaded",
+    "arm": 2,
+    "width": 3840,
+    "height": 2160,
+    "samples": 2,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 114.072319,
+        "submit_to_complete_ms": 30509.378439,
+        "wall_ms": 30634.871808
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 1,
+    "rss_kib": 598668,
+    "vram_peak_bytes": 2192510976,
+    "process_s": 30.89512907504104
+  },
+  {
+    "mode": "threaded",
+    "arm": 3,
+    "width": 3840,
+    "height": 2160,
+    "samples": 2,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 112.181995,
+        "submit_to_complete_ms": 30466.789369,
+        "wall_ms": 30590.389887
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 1,
+    "rss_kib": 598996,
+    "vram_peak_bytes": 2193825792,
+    "process_s": 30.843703470018227
+  },
+  {
+    "mode": "base",
+    "arm": 4,
+    "width": 3840,
+    "height": 2160,
+    "samples": 2,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 113.182033,
+        "submit_to_complete_ms": 40551.449601,
+        "wall_ms": 40675.951868
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 0,
+    "rss_kib": 598840,
+    "vram_peak_bytes": 2192510976,
+    "process_s": 40.95524094096618
+  }
+]

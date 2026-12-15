@@ -1,0 +1,46 @@
+[
+  {
+    "mode": "base",
+    "arm": 1,
+    "width": 320,
+    "height": 180,
+    "samples": 2,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 112.842563,
+        "submit_to_complete_ms": 1947.689871,
+        "wall_ms": 2060.711784
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 0,
+    "rss_kib": 603404,
+    "vram_peak_bytes": 2192510976,
+    "process_s": 2.2713418370112777
+  },
+  {
+    "mode": "threaded",
+    "arm": 2,
+    "width": 320,
+    "height": 180,
+    "samples": 2,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 112.050184,
+        "submit_to_complete_ms": 1783.76473,
+        "wall_ms": 1895.959227
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 1,
+    "rss_kib": 598732,
+    "vram_peak_bytes": 2192510976,
+    "process_s": 2.0879229940474033
+  }
+]

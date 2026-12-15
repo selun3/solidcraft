@@ -1,0 +1,17 @@
+{
+  "review_head": "194d5d8cc3281ff1677ca7d20ba46a97f1d879be",
+  "gpu_implementation": "57432613fc9a44e2155faffc6e78af4c53ba4c76",
+  "gpu_instrumented_source": "7cb27c321310fce2d6564e86e2b85ead87e51e8c",
+  "gpu_artifact": {
+    "artifact": "libsolidcraft_gpu-6833712190be3db2.rlib",
+    "sha256": "d5b959da7f5325504e92d336f5071ff807151a1dc25b36ee07f49f14ea1253a7"
+  },
+  "capture": "same private filtered basic-PBR geometry as dense CAD holdout; no private data published",
+  "triangles": 1204109,
+  "tools": {
+    "render.rs": "c19c624c4e39016a8c91666719882360ca874624c8420ebd913c283a02f3876b",
+    "render": "20a4895a9b38f7e2889bbab880b04631afe19ee6fcffc75ec9c95bf29e5f5948",
+    "run.py": "4829721f205cfe0ba090850907b6517f495bb6c5507c747553991beac1b81c40"
+  },
+  "installed_release_unchanged": "56c22b55333b441bca366160176c2e38efb6f47b"
+}

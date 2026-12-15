@@ -157,6 +157,10 @@ byte-identical and is not promoted.
 
 [Native dense CAD study](../penumbra-dense-cad/README.md): actual visible 981-body, 1,204,191-triangle assembly; full geometry rejected by narrow-triangle admission. Separately filtered opaque PBR control removes 82 triangles (1,204,109 remain), no guard disabled. Parallel-only vs serial A/B/B/A: 640x360/4 spp 3.828→3.541 s mean frame (-7.50%), 1080p/8 spp 43.574→43.487 s (-0.20%, within observed variation). 24 exact PNG/EXR comparisons, six actual parallel builds, peak RSS/VRAM recorded. Actual full optical design, isolated tiled phase timings, 4K, exporter and CI not qualified. No private asset/output published, no defaults changed.
 
+## Dense canonical threaded BVH at 4K (2026-12-15)
+
+[Native holdout and receipts](../penumbra-dense-threaded/README.md): same private 1,204,109-triangle filtered opaque control, identical GPU source and artifact. Only threaded BVH enabled; actual conversion confirmed and parallel preparation off. 1080p/2 spp A/B/B/A mean 11.991→9.149 s (-23.71%); 4K/2 spp 40.576→30.613 s (-24.56%). 20 exact file comparisons including smoke and reference repeats, five active conversions, negligible observed RSS/VRAM difference. Tiled full-frame wall, not isolated GPU timestamps. Higher spp, full optical design, full admission and app export remain pending. No source/default/install changes.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

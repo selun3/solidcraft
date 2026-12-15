@@ -106,6 +106,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Native report and aggregate receipts](../penumbra-dense-cad/README.md): 1.204M triangles; full geometry rejected, filtered opaque control exact in 24 file comparisons. Parallel-only -7.50% at 640x360/4 spp, negligible -0.20% at 1080p/8 spp. GPU tracing-dominated workloads need separate optimization; no full optical/4K claim.
 
+## Dense canonical threaded BVH at 4K
+
+[Native report and aggregate receipts](../penumbra-dense-threaded/README.md): same 1.204M-triangle filtered private CAD holdout, only canonical threaded BVH enabled, actual conversion and byte-identical output confirmed. 1080p/2 spp -23.71%, 4K/2 spp -24.56% total frame wall, 20 exact file comparisons including smoke. Higher-sample and full optical admission qualification pending; not a default change.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.
