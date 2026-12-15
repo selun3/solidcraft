@@ -110,6 +110,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Native report and aggregate receipts](../penumbra-dense-threaded/README.md): same 1.204M-triangle filtered private CAD holdout, only canonical threaded BVH enabled, actual conversion and byte-identical output confirmed. 1080p/2 spp -23.71%, 4K/2 spp -24.56% total frame wall, 20 exact file comparisons including smoke. Higher-sample and full optical admission qualification pending; not a default change.
 
+## Dense tiled phase profiling and batch interaction
+
+[Native report and receipts](../penumbra-dense-batches/README.md): optional aggregate phase timing and actual completed sample histograms. 640x360/8 spp batching has negligible benefit and materially longer waits. Threaded alone advanced to 4K/4 spp, mean 80.661→60.533 s; trace submit/wait ~26% lower. 32 exact file comparisons, no default change.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.

@@ -1,0 +1,266 @@
+[
+  {
+    "mode": "base",
+    "arm": 1,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 112.640647,
+        "submit_to_complete_ms": 6862.911479,
+        "wall_ms": 6975.802564,
+        "tiled_prepare_ms": 573.974189,
+        "trace_wait_ms": 6203.152645,
+        "readback_merge_ms": 5.082126,
+        "encoding_ms": 77.140978,
+        "max_wait_ms": 213.58773,
+        "batches": [
+          72,
+          0,
+          0,
+          0
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 0,
+    "rss_kib": 598856,
+    "vram_peak_bytes": 2208124928,
+    "process_s": 7.1949961360078305
+  },
+  {
+    "mode": "threaded",
+    "arm": 2,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 115.164932,
+        "submit_to_complete_ms": 5377.283436,
+        "wall_ms": 5492.774336,
+        "tiled_prepare_ms": 590.53994,
+        "trace_wait_ms": 4699.86191,
+        "readback_merge_ms": 4.489328,
+        "encoding_ms": 79.066025,
+        "max_wait_ms": 160.139145,
+        "batches": [
+          72,
+          0,
+          0,
+          0
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 1,
+    "rss_kib": 600164,
+    "vram_peak_bytes": 2224398336,
+    "process_s": 5.7316752670449205
+  },
+  {
+    "mode": "batch4",
+    "arm": 3,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 112.232161,
+        "submit_to_complete_ms": 6829.558056,
+        "wall_ms": 6942.048235,
+        "tiled_prepare_ms": 572.335051,
+        "trace_wait_ms": 6171.746918,
+        "readback_merge_ms": 4.373637,
+        "encoding_ms": 78.011708,
+        "max_wait_ms": 728.576752,
+        "batches": [
+          0,
+          0,
+          0,
+          18
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 0,
+    "rss_kib": 598232,
+    "vram_peak_bytes": 2244100096,
+    "process_s": 7.166168903000653
+  },
+  {
+    "mode": "threaded-batch4",
+    "arm": 4,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 115.214476,
+        "submit_to_complete_ms": 5355.633471,
+        "wall_ms": 5471.097533,
+        "tiled_prepare_ms": 587.252986,
+        "trace_wait_ms": 4682.190401,
+        "readback_merge_ms": 5.500469,
+        "encoding_ms": 77.325987,
+        "max_wait_ms": 587.913433,
+        "batches": [
+          0,
+          0,
+          0,
+          18
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 1,
+    "rss_kib": 598496,
+    "vram_peak_bytes": 2246885376,
+    "process_s": 5.718246344011277
+  },
+  {
+    "mode": "threaded-batch4",
+    "arm": 5,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 112.936719,
+        "submit_to_complete_ms": 5356.53912,
+        "wall_ms": 5469.833146,
+        "tiled_prepare_ms": 583.206507,
+        "trace_wait_ms": 4686.559188,
+        "readback_merge_ms": 4.748939,
+        "encoding_ms": 78.770069,
+        "max_wait_ms": 581.971377,
+        "batches": [
+          0,
+          0,
+          0,
+          18
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 1,
+    "rss_kib": 598608,
+    "vram_peak_bytes": 2246885376,
+    "process_s": 5.685575130977668
+  },
+  {
+    "mode": "batch4",
+    "arm": 6,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 113.494328,
+        "submit_to_complete_ms": 6855.063893,
+        "wall_ms": 6968.81261,
+        "tiled_prepare_ms": 585.393515,
+        "trace_wait_ms": 6183.422351,
+        "readback_merge_ms": 4.164635,
+        "encoding_ms": 78.079651,
+        "max_wait_ms": 734.193767,
+        "batches": [
+          0,
+          0,
+          0,
+          18
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 0,
+    "rss_kib": 599016,
+    "vram_peak_bytes": 2246885376,
+    "process_s": 7.182575346028898
+  },
+  {
+    "mode": "threaded",
+    "arm": 7,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 114.456081,
+        "submit_to_complete_ms": 5391.464989,
+        "wall_ms": 5506.278517,
+        "tiled_prepare_ms": 588.269052,
+        "trace_wait_ms": 4718.659357,
+        "readback_merge_ms": 4.579114,
+        "encoding_ms": 76.544153,
+        "max_wait_ms": 162.188427,
+        "batches": [
+          72,
+          0,
+          0,
+          0
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 1,
+    "rss_kib": 598392,
+    "vram_peak_bytes": 2227183616,
+    "process_s": 5.730694925994612
+  },
+  {
+    "mode": "base",
+    "arm": 8,
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 113.948988,
+        "submit_to_complete_ms": 6862.465966,
+        "wall_ms": 6976.77989,
+        "tiled_prepare_ms": 574.906559,
+        "trace_wait_ms": 6200.703538,
+        "readback_merge_ms": 4.547705,
+        "encoding_ms": 78.916468,
+        "max_wait_ms": 215.346891,
+        "batches": [
+          72,
+          0,
+          0,
+          0
+        ]
+      }
+    ],
+    "exact_files": 2,
+    "parallel_builds": 0,
+    "threaded_conversions": 0,
+    "rss_kib": 597916,
+    "vram_peak_bytes": 2227183616,
+    "process_s": 7.194925156014506
+  }
+]

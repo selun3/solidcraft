@@ -161,6 +161,10 @@ byte-identical and is not promoted.
 
 [Native holdout and receipts](../penumbra-dense-threaded/README.md): same private 1,204,109-triangle filtered opaque control, identical GPU source and artifact. Only threaded BVH enabled; actual conversion confirmed and parallel preparation off. 1080p/2 spp A/B/B/A mean 11.991→9.149 s (-23.71%); 4K/2 spp 40.576→30.613 s (-24.56%). 20 exact file comparisons including smoke and reference repeats, five active conversions, negligible observed RSS/VRAM difference. Tiled full-frame wall, not isolated GPU timestamps. Higher spp, full optical design, full admission and app export remain pending. No source/default/install changes.
 
+## Dense tiled phase profiling and batch interaction (2026-12-15)
+
+[Native report and aggregate receipts](../penumbra-dense-batches/README.md): diagnostic source 80e6db5, new pinned Cargo library build; same 1.204M-triangle private filtered opaque control. 640x360/8 spp four-arm mean wall: base 6.976 s, threaded 5.500, batch4 6.955, both 5.470; only 0.53% incremental benefit from batching with threaded, longest call 162→588 ms. 4K/4 spp A/B/B/A mean 80.661→60.533 s (~25% lower), summed trace submit/wait 77.284→57.149 s (~26% lower). 32 exact file comparisons including smoke, eight actual threaded conversions, completed sample histogram checks. No full optical or 32/64 spp claim. No defaults or install changes.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,
