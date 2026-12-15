@@ -34,11 +34,15 @@ pub(super) fn try_pack(triangles: &mut [Triangle]) -> Option<Result<(Vec<u8>, Ve
     let pool = preparation_pool()?;
     // From here the slice may be reordered. Propagate allocation or build
     // errors instead of retrying against an already partitioned capture.
-    Some(pool.install(|| {
+    let result = pool.install(|| {
         let tree = build_parallel(triangles, SPLIT_THRESHOLD)?;
         let geom = pack_parallel(triangles)?;
         Ok((geom, tree))
-    }))
+    });
+    if result.is_ok() && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+        eprintln!("PERF_ROUTE,parallel_build");
+    }
+    Some(result)
 }
 
 /// Serialize the current capture in a previously certified canonical order.
@@ -49,7 +53,11 @@ pub(super) fn try_pack_indexed(triangles: &[Triangle], order: &[u32]) -> Option<
     }
     let _lease = PREPARATION_LEASE.try_lock().ok()?;
     let pool = preparation_pool()?;
-    Some(pool.install(|| pack_indexed(triangles, order)))
+    let result = pool.install(|| pack_indexed(triangles, order));
+    if result.is_ok() && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+        eprintln!("PERF_ROUTE,parallel_indexed");
+    }
+    Some(result)
 }
 
 // A median split fixes the number of nodes before any geometry is inspected.

@@ -129,6 +129,8 @@ impl LinearScanlineSession {
         cancel: &CancelToken,
         mut row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
     ) -> Result<()> {
+        let diagnostic = std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
+        let start = std::time::Instant::now();
         cancel.check()?;
         if [request.width, request.height] != plan.output || options.supersampling != plan.scale {
             return Err(invalid("Penumbra film plan differs from output or supersampling request"));
@@ -158,6 +160,8 @@ impl LinearScanlineSession {
                 gpu
             }
         };
+        let opened = start.elapsed();
+        let prep_start = std::time::Instant::now();
         let executor = Executor {
             gpu,
             caustic: None,
@@ -175,6 +179,10 @@ impl LinearScanlineSession {
         band.try_reserve_exact(capacity).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
         band.resize(capacity, [0.0; 4]);
 
+        let preparation = prep_start.elapsed();
+        let mut trace = std::time::Duration::ZERO;
+        let mut readback = std::time::Duration::ZERO;
+        let mut sink = std::time::Duration::ZERO;
         for y in (0..height).step_by(tile_h as usize) {
             let h = tile_h.min(height - y);
             for x in (0..width).step_by(tile_w as usize) {
@@ -188,22 +196,45 @@ impl LinearScanlineSession {
                     let camera = camera_window(&tile_request, options, &studio, sun, rgb, &glass, [fw, fh, x * scale, y * scale])?;
                     run.reset_tile(&camera, sw * sh).map_err(device_error)?;
                 }
+                let trace_start = std::time::Instant::now();
                 while run.sample < options.samples {
                     cancel.check()?;
                     run.pass_until(options.samples, false).map_err(device_error)?;
                 }
                 cancel.check()?;
+                if diagnostic {
+                    trace += trace_start.elapsed();
+                }
+                let read_start = std::time::Instant::now();
                 let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
                 merge_tile(plan, x, w, h, &raw, &mut band);
+                if diagnostic {
+                    readback += read_start.elapsed();
+                }
             }
+            let sink_start = std::time::Instant::now();
             for j in 0..h {
                 cancel.check()?;
                 let start = (j * width) as usize;
                 row(y + j, &band[start..start + width as usize])?;
             }
+            if diagnostic {
+                sink += sink_start.elapsed();
+            }
         }
         cancel.check()?;
         run.finish_scanlines();
+        if diagnostic {
+            eprintln!(
+                "PERF_PHASE,{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
+                opened.as_secs_f64() * 1000.,
+                preparation.as_secs_f64() * 1000.,
+                trace.as_secs_f64() * 1000.,
+                readback.as_secs_f64() * 1000.,
+                sink.as_secs_f64() * 1000.,
+                start.elapsed().as_secs_f64() * 1000.
+            );
+        }
         Ok(())
     }
 
