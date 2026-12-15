@@ -2067,7 +2067,8 @@ impl ImageExecutor for Executor {
             + texture_bytes
             + hdr_bytes
             + self.gpu.threaded_reserve_bytes(triangles)
-            + self.gpu.timestamp_reserve_bytes();
+            + self.gpu.timestamp_reserve_bytes()
+            + self.gpu.sparse_tail_reserve_bytes();
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         let estimated_total_bytes = geometry_bytes

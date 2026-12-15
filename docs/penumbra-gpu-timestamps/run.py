@@ -2,7 +2,7 @@ import os,sys,time,json,subprocess,hashlib,signal,math
 from pathlib import Path
 root=Path(sys.argv[1]); width=int(sys.argv[2]); spp=int(sys.argv[3]); frames=int(sys.argv[4]); origin=sys.argv[5:8]; modes=sys.argv[8:]
 assert width>0 and width%16==0 and spp>0 and frames>0 and modes and modes[0]=="base"
-assert all(m.removesuffix("-occupancy").removesuffix("-profile") in ("base","threaded","threaded-batch2","threaded-batch4") for m in modes)
+assert all(m.removesuffix("-occupancy").removesuffix("-profile") in ("base","threaded","threaded-batch2","threaded-batch4","threaded-sparse") for m in modes)
 pci=Path('/sys/bus/pci/devices/0000:03:00.0')
 out=root/f"timestamp-{width}-{spp}-{frames}";out.mkdir()
 (out/"manifest.json").write_text(json.dumps({"width":width,"height":width*9//16,"samples":spp,"frames":frames,"modes":modes,"binary_sha256":hashlib.sha256((root/"render").read_bytes()).hexdigest()},indent=2)+"\n")
@@ -16,11 +16,15 @@ for i,mode in enumerate(modes):
  occupancy=mode.endswith("-occupancy")
  profiled=occupancy or mode.endswith("-profile")
  route=mode.removesuffix("-occupancy").removesuffix("-profile")
- if route not in ("base","threaded","threaded-batch2","threaded-batch4"):raise ValueError(mode)
+ if route not in ("base","threaded","threaded-batch2","threaded-batch4","threaded-sparse"):raise ValueError(mode)
  if route.startswith("threaded"):e["SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH"]="1"
  if "batch" in route:e["SOLIDCRAFT_EXPERIMENTAL_SAMPLE_BATCH"]=route[-1]
  if profiled:e["SOLIDCRAFT_EXPERIMENTAL_GPU_TIMESTAMPS"]="1"
  if occupancy:e["SOLIDCRAFT_EXPERIMENTAL_GPU_OCCUPANCY"]="1"
+ sparse=route=="threaded-sparse"
+ if sparse:
+  assert not occupancy,"sparse schedule requires a different launched-lane denominator"
+  e["SOLIDCRAFT_EXPERIMENTAL_SPARSE_TAIL"]="1"
  print("START",name,flush=True)
  start=time.perf_counter();vram=[];log=out/f"{name}.log";dest=out/name
  with log.open("w") as f:
@@ -36,7 +40,7 @@ for i,mode in enumerate(modes):
    raise
  logtext=log.read_text()
  if p.returncode:raise RuntimeError(logtext[-2000:])
- rows=[]; phases=[]; gpu=[]
+ rows=[]; phases=[]; gpu=[]; sparse_receipts=[]
  for l in logtext.splitlines():
   if l.startswith("OPUS_FRAME,"):
    a=l.split(",")
@@ -60,6 +64,10 @@ for i,mode in enumerate(modes):
    queues=gpu[-1].setdefault("gpu_queues",[])
    assert a[0]==len(queues),a
    queues.append(dict(zip(("live","launched","empty_samples"),a[1:])))
+  if l.startswith("PERF_SPARSE_TAIL,"):
+   a=list(map(int,l.split(",")[1:]))
+   assert len(a)==3
+   sparse_receipts.append(a)
   if l.startswith("RSS_KIB,"):rss=int(l.split(",")[1])
  assert len(rows)==len(phases)==frames,(len(rows),len(phases),frames)
  for row,phase in zip(rows,phases):
@@ -70,6 +78,11 @@ for i,mode in enumerate(modes):
   assert counts[batch-1]>0 and not any(counts[batch:]),(mode,counts)
   if spp%batch==0:assert sum(counts)==counts[batch-1],(mode,counts)
 
+ assert len(sparse_receipts)==(frames if sparse else 0)
+ for row,receipt in zip(rows,sparse_receipts):
+  samples=sum((i+1)*v for i,v in enumerate(row["batches"]))
+  assert receipt==[samples,samples*5,samples*10],receipt
+  row["sparse_completed_samples"],row["sparse_prepare_passes"],row["sparse_dispatches"]=receipt
  assert len(gpu)==(frames if profiled else 0),(mode,len(gpu),frames)
  if profiled:
   for row,timing in zip(rows,gpu):

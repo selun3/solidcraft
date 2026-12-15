@@ -532,6 +532,8 @@ use scanline_atlas::{AtlasEntry, ScanlineAtlas, ScanlineGeometry};
 pub use scanline_atlas::{ScanlineAtlasStats, ScanlineGeometryStats};
 #[path = "gpu_timestamps.rs"]
 mod gpu_timestamps;
+#[path = "sparse_tail.rs"]
+mod sparse_tail;
 #[path = "threaded_bvh.rs"]
 mod threaded_bvh;
 
@@ -545,6 +547,7 @@ pub(super) struct Device {
     scanline_atlas: Option<ScanlineAtlas>,
     scanline_geometry: Option<ScanlineGeometry>,
     threaded_bvh: bool,
+    sparse_tail: bool,
     threaded_conversions: AtomicU64,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -595,6 +598,9 @@ impl Device {
             limits.max_buffer_size = buffer;
             limits.max_storage_buffer_binding_size = storage;
         }
+        let sparse_tail = tiled_final
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_SPARSE_TAIL").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
         let requested_timestamps =
             tiled_final && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_GPU_TIMESTAMPS").as_deref() == Some(std::ffi::OsStr::new("1"));
         let timestamp_feature = wgpu::Features::TIMESTAMP_QUERY;
@@ -632,6 +638,7 @@ impl Device {
             scanline_atlas: None,
             scanline_geometry: None,
             threaded_conversions: AtomicU64::new(0),
+            sparse_tail,
             threaded_bvh: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").as_deref() == Some(std::ffi::OsStr::new("1")),
             importance_lights: false,
             occlusion_hint: false,
@@ -653,6 +660,9 @@ impl Device {
     }
     pub(super) fn atlas_stats(&self) -> Option<ScanlineAtlasStats> {
         self.scanline_atlas.as_ref().map(ScanlineAtlas::stats)
+    }
+    pub(super) fn sparse_tail_reserve_bytes(&self) -> u64 {
+        if self.sparse_tail { sparse_tail::RESERVE_BYTES } else { 0 }
     }
     pub(super) fn timestamp_reserve_bytes(&self) -> u64 {
         if self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) { gpu_timestamps::RESERVE_BYTES } else { 0 }
@@ -901,6 +911,7 @@ pub(super) struct Run {
     adaptive: Option<Arc<[u8]>>,
     batch_limit: u32,
     timestamp_profile: Option<gpu_timestamps::Profile>,
+    sparse_tail: Option<sparse_tail::SparseTail>,
     pub(super) sample: u32,
 }
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
@@ -1105,6 +1116,9 @@ impl Run {
         };
         let even = group(&q0, &q1);
         let odd = group(&q1, &q0);
+        // The queue probe reports dense launch denominators; do not combine
+        // it with this selective scheduler. Adaptive routes also stay dense.
+        let sparse_tail = (gpu.sparse_tail && depth > 3 && !occupancy && adaptive.is_none()).then(|| sparse_tail::SparseTail::new(device, &q0, &q1));
         let timestamp_profile =
             if gpu.timestamp_reserve_bytes() != 0 { gpu_timestamps::Profile::new(device, &gpu.queue, depth, occupancy) } else { None };
         if gpu.timestamp_reserve_bytes() != 0 && timestamp_profile.is_none() {
@@ -1134,6 +1148,7 @@ impl Run {
             adaptive,
             batch_limit,
             timestamp_profile,
+            sparse_tail,
             sample: 0,
         })
     }
@@ -1211,47 +1226,61 @@ impl Run {
         if let (Some(profile), Some(mapped), Some(submit), Some(wait_start)) = (&mut self.timestamp_profile, mapped, submit, wait_start) {
             profile.collect(count, self.pixels, mapped, submit, wait_start.elapsed())?;
         }
+        if let Some(sparse) = &mut self.sparse_tail {
+            sparse.completed(count, self.depth);
+        }
         self.sample = end;
         Ok(())
     }
     fn submit_sample(&self, ordinal: u32, slot: u32) -> wgpu::SubmissionIndex {
         let block_count = self.pixels.div_ceil(64);
         let mut pass_index = 0;
-        let mut dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
-            let timestamp_writes = self.timestamp_profile.as_ref().map(|p| p.writes(slot, pass_index));
-            pass_index += 1;
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(block_count, 1, 1);
-        };
+        let mut dispatch =
+            |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline, indirect: Option<&wgpu::Buffer>| {
+                let timestamp_writes = self.timestamp_profile.as_ref().map(|p| p.writes(slot, pass_index));
+                pass_index += 1;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                if let Some(args) = indirect {
+                    pass.dispatch_workgroups_indirect(args, 0);
+                } else {
+                    pass.dispatch_workgroups(block_count, 1, 1);
+                }
+            };
         let queue = &self.gpu.queue;
         queue.write_buffer(&self.params, 124, &ordinal.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         if self.adaptive.is_some() && ordinal >= 24 {
             encoder.clear_buffer(&self.q0, 0, Some(4));
         }
-        dispatch(&mut encoder, &self.even, &self.pipelines.primary);
+        dispatch(&mut encoder, &self.even, &self.pipelines.primary, None);
         if let Some(profile) = &self.timestamp_profile {
             profile.record_queue(&mut encoder, slot, 0, &self.q0);
         }
         for b in 0..self.depth {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
             encoder.clear_buffer(next, 0, Some(4));
-            dispatch(&mut encoder, bind, &self.pipelines.intersect);
-            dispatch(&mut encoder, bind, &self.pipelines.shade);
-            dispatch(&mut encoder, bind, &self.pipelines.shadow);
+            let indirect = self.sparse_tail.as_ref().and_then(|s| s.prepare(&mut encoder, b));
+            dispatch(&mut encoder, bind, &self.pipelines.intersect, indirect);
+            // Shade reads this incoming queue and only appends to outgoing.
+            // Reuse the same arguments for shadow without another producer.
+            dispatch(&mut encoder, bind, &self.pipelines.shade, None);
+            dispatch(&mut encoder, bind, &self.pipelines.shadow, indirect);
             if let Some(profile) = &self.timestamp_profile {
                 profile.record_queue(&mut encoder, slot, b + 1, next);
             }
         }
-        dispatch(&mut encoder, &self.even, &self.pipelines.sum);
+        dispatch(&mut encoder, &self.even, &self.pipelines.sum, None);
         if let Some(profile) = &self.timestamp_profile {
             profile.resolve(&mut encoder, slot);
         }
         queue.submit([encoder.finish()])
     }
     pub(super) fn emit_gpu_profile(&self) {
+        if let Some(sparse) = &self.sparse_tail {
+            sparse.emit();
+        }
         if let Some(profile) = &self.timestamp_profile {
             profile.emit();
         }
