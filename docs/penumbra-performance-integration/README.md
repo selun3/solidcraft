@@ -114,6 +114,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Native report and receipts](../penumbra-dense-batches/README.md): optional aggregate phase timing and actual completed sample histograms. 640x360/8 spp batching has negligible benefit and materially longer waits. Threaded alone advanced to 4K/4 spp, mean 80.661→60.533 s; trace submit/wait ~26% lower. 32 exact file comparisons, no default change.
 
+## Native GPU timestamps
+
+[Diagnostic and runner](../penumbra-gpu-timestamps/README.md): opt-in per-stage/per-bounce GPU intervals and separate host submission, wait and collection. Bounded query resources; exact profile on/off comparisons required. Three isolated CPU checks and wgpu module metadata check passed; full native integration/driver qualification blocked by shared compile lane.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.

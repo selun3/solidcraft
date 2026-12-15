@@ -530,6 +530,8 @@ mod atlas_delta;
 mod scanline_atlas;
 use scanline_atlas::{AtlasEntry, ScanlineAtlas, ScanlineGeometry};
 pub use scanline_atlas::{ScanlineAtlasStats, ScanlineGeometryStats};
+#[path = "gpu_timestamps.rs"]
+mod gpu_timestamps;
 #[path = "threaded_bvh.rs"]
 mod threaded_bvh;
 
@@ -593,9 +595,21 @@ impl Device {
             limits.max_buffer_size = buffer;
             limits.max_storage_buffer_binding_size = storage;
         }
+        let requested_timestamps =
+            tiled_final && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_GPU_TIMESTAMPS").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let timestamp_feature = wgpu::Features::TIMESTAMP_QUERY;
+        let required_features = if requested_timestamps && adapter.features().contains(timestamp_feature) {
+            timestamp_feature
+        } else {
+            if requested_timestamps {
+                log::warn!("Penumbra GPU timestamp profiling unavailable on this adapter");
+            }
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SolidCraft experimental wavefront"),
             required_limits: limits,
+            required_features,
             ..Default::default()
         }))?;
         let healthy = Arc::new(AtomicBool::new(true));
@@ -639,6 +653,9 @@ impl Device {
     }
     pub(super) fn atlas_stats(&self) -> Option<ScanlineAtlasStats> {
         self.scanline_atlas.as_ref().map(ScanlineAtlas::stats)
+    }
+    pub(super) fn timestamp_reserve_bytes(&self) -> u64 {
+        if self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) { gpu_timestamps::RESERVE_BYTES } else { 0 }
     }
     pub(super) fn threaded_reserve_bytes(&self, triangles: u64) -> u64 {
         if self.threaded_bvh { threaded_bvh::reserve_bytes(triangles) } else { 0 }
@@ -883,6 +900,7 @@ pub(super) struct Run {
     pixels: u32,
     adaptive: Option<Arc<[u8]>>,
     batch_limit: u32,
+    timestamp_profile: Option<gpu_timestamps::Profile>,
     pub(super) sample: u32,
 }
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
@@ -1082,6 +1100,10 @@ impl Run {
         };
         let even = group(&q0, &q1);
         let odd = group(&q1, &q0);
+        let timestamp_profile = if gpu.timestamp_reserve_bytes() != 0 { gpu_timestamps::Profile::new(device, &gpu.queue, depth) } else { None };
+        if gpu.timestamp_reserve_bytes() != 0 && timestamp_profile.is_none() {
+            log::warn!("Penumbra GPU timestamps unavailable for this run");
+        }
         finish_setup_scopes(validation, allocation)?;
         gpu.ensure_available()?;
         if retain && miss {
@@ -1105,6 +1127,7 @@ impl Run {
             depth,
             adaptive,
             batch_limit,
+            timestamp_profile,
             sample: 0,
         })
     }
@@ -1169,18 +1192,29 @@ impl Run {
         // Each ordinal gets its own write + submit. A single shared uniform
         // write before a combined submission would change the RNG sequence.
         // Wait for the last submission, which also completes earlier ones.
-        let mut last = self.submit_sample(self.sample);
+        let start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
+        let mut last = self.submit_sample(self.sample, 0);
         for ordinal in self.sample + 1..end {
-            last = self.submit_sample(ordinal);
+            last = self.submit_sample(ordinal, ordinal - self.sample);
         }
+        let mapped = self.timestamp_profile.as_ref().map(|p| p.map(count));
+        // Include mapping registration in the host submission interval.
+        let submit = start.map(|t| t.elapsed());
+        let wait_start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
         self.wait(last)?;
+        if let (Some(profile), Some(mapped), Some(submit), Some(wait_start)) = (&mut self.timestamp_profile, mapped, submit, wait_start) {
+            profile.collect(count, mapped, submit, wait_start.elapsed())?;
+        }
         self.sample = end;
         Ok(())
     }
-    fn submit_sample(&self, ordinal: u32) -> wgpu::SubmissionIndex {
+    fn submit_sample(&self, ordinal: u32, slot: u32) -> wgpu::SubmissionIndex {
         let block_count = self.pixels.div_ceil(64);
-        let dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut pass_index = 0;
+        let mut dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
+            let timestamp_writes = self.timestamp_profile.as_ref().map(|p| p.writes(slot, pass_index));
+            pass_index += 1;
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(block_count, 1, 1);
@@ -1200,7 +1234,15 @@ impl Run {
             dispatch(&mut encoder, bind, &self.pipelines.shadow);
         }
         dispatch(&mut encoder, &self.even, &self.pipelines.sum);
+        if let Some(profile) = &self.timestamp_profile {
+            profile.resolve(&mut encoder, slot);
+        }
         queue.submit([encoder.finish()])
+    }
+    pub(super) fn emit_gpu_profile(&self) {
+        if let Some(profile) = &self.timestamp_profile {
+            profile.emit();
+        }
     }
     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
         self.snapshot_with_region(None)

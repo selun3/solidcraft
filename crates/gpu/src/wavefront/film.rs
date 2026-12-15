@@ -700,7 +700,9 @@ impl ImageWork for TiledWork {
         let [tw, th] = self.plan.tile;
         if self.y == height {
             let start = self.perf.as_ref().map(|_| std::time::Instant::now());
-            self.run.take();
+            if let Some(run) = self.run.take() {
+                run.emit_gpu_profile();
+            }
             self.band = Vec::new();
             if let Some(exr) = self.exr.take() {
                 self.exr_bytes = Some(exr.finish()?);

@@ -165,6 +165,10 @@ byte-identical and is not promoted.
 
 [Native report and aggregate receipts](../penumbra-dense-batches/README.md): diagnostic source 80e6db5, new pinned Cargo library build; same 1.204M-triangle private filtered opaque control. 640x360/8 spp four-arm mean wall: base 6.976 s, threaded 5.500, batch4 6.955, both 5.470; only 0.53% incremental benefit from batching with threaded, longest call 162→588 ms. 4K/4 spp A/B/B/A mean 80.661→60.533 s (~25% lower), summed trace submit/wait 77.284→57.149 s (~26% lower). 32 exact file comparisons including smoke, eight actual threaded conversions, completed sample histogram checks. No full optical or 32/64 spp claim. No defaults or install changes.
 
+## Native GPU timestamp diagnostic (2026-12-15)
+
+[Design and qualification runner](../penumbra-gpu-timestamps/README.md): opt-in tiled-final wgpu TIMESTAMP_QUERY, actual primary/intersect/shade/shadow/sum GPU pass intervals and per-bounce totals, sample span and host submit/map/wait/collect separately. Four bounded query slots, no extra explicit queue submission or device poll per pass; instrumentation overhead must be measured. Actual-source decoder/layout tests 3 passed, module metadata check against wgpu 30.0.2 passed. Shared independent compile lock busy; full integration build and Radeon profiling not run. No native per-kernel numbers yet; prior host timings remain distinct.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

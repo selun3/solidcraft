@@ -2060,8 +2060,14 @@ impl ImageExecutor for Executor {
         } else {
             0
         };
-        let preparation_bytes =
-            triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes + self.gpu.threaded_reserve_bytes(triangles);
+        let preparation_bytes = triangles * 488
+            + (1 << 20)
+            + optical_bytes
+            + adaptive_bytes
+            + texture_bytes
+            + hdr_bytes
+            + self.gpu.threaded_reserve_bytes(triangles)
+            + self.gpu.timestamp_reserve_bytes();
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         let estimated_total_bytes = geometry_bytes
