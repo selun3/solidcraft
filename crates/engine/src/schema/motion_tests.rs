@@ -27,6 +27,7 @@ fn schemas_and_the_key_check_agree() {
             "camera_clip",
             "camera_keys",
             "configs",
+            "duplicate_movement",
             "keys",
             "markers",
             "name",
@@ -58,6 +59,21 @@ fn remove_joint_track_schema_matches_the_typed_contract() {
         (json!({"study":1,"remove_joint_track":{"joint":4,"index":0,"other":true}}), false),
         (json!({"study":1,"remove_joint_track":{"joint":"Hinge","index":0}}), false),
         (json!({"study":1,"remove_joint_track":{"joint":4,"index":-1}}), false),
+    ] {
+        assert_eq!(conforms(v, v, &params), valid, "schema: {params}");
+        assert_eq!(serde_json::from_value::<MotionStudyParams>(params.clone()).is_ok(), valid, "typed: {params}");
+    }
+}
+
+#[test]
+fn duplicate_movement_schema_matches_the_typed_contract() {
+    let contract = input_schema_for::<MotionStudyParams>();
+    let v = contract.as_value();
+    for (params, valid) in [
+        (json!({"study":1,"duplicate_movement":{"keys":[{"joint":4,"index":0,"step":2.25}],"offset":5.0}}), true),
+        (json!({"study":1,"duplicate_movement":null}), false),
+        (json!({"study":1,"duplicate_movement":{"keys":[{"joint":4,"index":0}],"offset":5.0}}), false),
+        (json!({"study":1,"duplicate_movement":{"keys":[{"joint":4,"index":0,"step":2.25}],"offset":5.0,"scale":2.0}}), false),
     ] {
         assert_eq!(conforms(v, v, &params), valid, "schema: {params}");
         assert_eq!(serde_json::from_value::<MotionStudyParams>(params.clone()).is_ok(), valid, "typed: {params}");

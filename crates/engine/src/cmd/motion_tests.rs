@@ -6264,6 +6264,52 @@ fn retime_selected_movement_keys_is_one_undo_without_editing_the_joint() {
 }
 
 #[test]
+fn duplicate_movement_at_playhead_keeps_keys_and_authored_segments_in_one_undo() {
+    let mut s = rail();
+    run(&mut s, "parameters.add", json!({"name":"travel","expression":"5 mm"}));
+    let study = run(
+        &mut s,
+        "motion.study",
+        json!({"steps":32,"keys":[
+            {"joint":"Rail","points":[[0,0],[4.25,"travel"],[10.5,8]],"easings":["linear","ease_in_out"],
+             "curves":["t * 5 mm",null]}
+        ]}),
+    )["study"]
+        .as_u64()
+        .unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    let joint = before.keys[0].joint;
+    let position = s.doc.assembly.joints[0].values.clone();
+    let selected = json!([{"joint":joint,"index":0,"step":0.0},{"joint":joint,"index":0,"step":4.25},{"joint":joint,"index":0,"step":10.5}]);
+    let edit = |offset| json!({"study":study,"duplicate_movement":{"keys":selected,"offset":offset}});
+    let undo = s.undo.len();
+    let mut mixed = edit(12.0);
+    mixed["name"] = json!("invalid mixed edit");
+    assert!(s.execute("motion.study", &mixed).is_err());
+    for offset in [0.0, 4.25, 1.0, -1.0, 30.0] {
+        assert!(s.execute("motion.study", &edit(offset)).is_err(), "{offset}");
+    }
+    assert_eq!(s.undo.len(), undo);
+    assert_eq!(s.doc.assembly.studies[0], before);
+
+    run(&mut s, "motion.study", edit(12.0));
+    let after = &s.doc.assembly.studies[0];
+    let track = &after.keys[0];
+    assert_eq!(track.points.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0.0, 4.25, 10.5, 12.0, 16.25, 22.5]);
+    assert_eq!(track.points[1].1, track.points[4].1);
+    assert_eq!(track.expr(1), track.expr(4));
+    assert_eq!(track.curve(0), track.curve(3));
+    assert_eq!(track.easing(1), track.easing(4));
+    assert!(track.easing(2).is_linear());
+    assert_eq!(s.doc.assembly.joints[0].values, position);
+    assert_eq!(s.undo.len(), undo + 1);
+    let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(loaded.assembly.studies[0], *after);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
+}
+
+#[test]
 fn segment_easing_preserves_payload_and_rejects_stale_endpoints() {
     let mut s = rail();
     run(&mut s, "parameters.add", json!({"name":"travel","expression":"5 mm"}));

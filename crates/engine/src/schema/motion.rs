@@ -595,6 +595,10 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_retime", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudyRetime")]
     pub retime_movement: Option<MotionStudyRetime>,
+    /// Copy the selected Movement keys to an offset on their original tracks.
+    #[serde(default, deserialize_with = "present_duplicate_movement", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudyDuplicate")]
+    pub duplicate_movement: Option<MotionStudyDuplicate>,
     /// Set easing on one existing segment, addressed by exact endpoints.
     #[serde(default, deserialize_with = "present_segment_easing", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudySegmentEasing")]
@@ -653,6 +657,18 @@ pub struct MotionStudyRetime {
 
 fn present_retime<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MotionStudyRetime>, D::Error> {
     MotionStudyRetime::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyDuplicate {
+    #[schemars(length(min = 1, max = 10000))]
+    pub keys: Vec<MotionStudyRetimeKey>,
+    pub offset: f64,
+}
+
+fn present_duplicate_movement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MotionStudyDuplicate>, D::Error> {
+    MotionStudyDuplicate::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

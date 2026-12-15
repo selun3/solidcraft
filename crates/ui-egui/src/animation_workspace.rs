@@ -146,10 +146,11 @@ struct RetimeRequest {
     keys: Vec<MovementKey>,
     offset: f64,
     scale: f64,
+    duplicate: bool,
 }
 
 impl State {
-    fn request_retime(&mut self, revision: u64, offset: f64, scale: f64) {
+    fn request_retime(&mut self, revision: u64, offset: f64, scale: f64, duplicate: bool) {
         let Some(Clip::Study(study)) = self.selected else {
             return;
         };
@@ -158,6 +159,7 @@ impl State {
             || keys.is_empty()
             || keys.iter().any(|key| self.locked_tracks.contains(&key.track()))
             || self.playing
+            || self.video.is_some()
             || self.retime_request.is_some()
             || !offset.is_finite()
             || !scale.is_finite()
@@ -165,7 +167,7 @@ impl State {
         {
             return;
         }
-        self.retime_request = Some(RetimeRequest { study, revision, keys: keys.to_vec(), offset, scale });
+        self.retime_request = Some(RetimeRequest { study, revision, keys: keys.to_vec(), offset, scale, duplicate });
     }
 
     fn clear_selection(&mut self) {
@@ -1117,7 +1119,8 @@ fn show_video_progress(app: &SolveApp, ui: &mut egui::Ui, task: &crate::animatio
 fn retime_controls(app: &SolveApp, ui: &mut egui::Ui, state: &mut State, handle: &str) {
     let count = state.selected_keys.keys().len();
     ui.label(format!("{} · {count}", tr!(app, "ui.selection")));
-    let available = count > 0 && !state.playing && state.selected_keys.keys().iter().all(|k| !state.locked_tracks.contains(&k.track()));
+    let available =
+        count > 0 && !state.playing && state.video.is_none() && state.selected_keys.keys().iter().all(|k| !state.locked_tracks.contains(&k.track()));
     ui.add_enabled_ui(available, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!(app, "ui.offset"));
@@ -1127,7 +1130,15 @@ fn retime_controls(app: &SolveApp, ui: &mut egui::Ui, state: &mut State, handle:
             let apply = ui_kit::text_button(ui, tr!(app, "ui.apply"), true);
             crate::scenario::publish_target(handle, apply.rect);
             if apply.clicked() {
-                state.request_retime(app.session.revision, state.retime_offset, state.retime_scale.unwrap_or(1.0));
+                state.request_retime(app.session.revision, state.retime_offset, state.retime_scale.unwrap_or(1.0), false);
+            }
+            let offset = state.selected_keys.keys().iter().map(|k| k.step).min_by(f64::total_cmp).map(|first| state.cursor - first);
+            let duplicate = ui_kit::text_button(ui, tr!(app, "animation.selection.duplicate_at_cursor"), offset.is_some_and(|offset| offset != 0.0));
+            crate::scenario::publish_target(&format!("{handle}:duplicate"), duplicate.rect);
+            if duplicate.clicked()
+                && let Some(offset) = offset
+            {
+                state.request_retime(app.session.revision, offset, 1.0, true);
             }
         });
     });
@@ -1869,7 +1880,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                 LaneEvent::DragEnd(step, offset) => {
                                                     let address = MovementKey { joint: key.joint, dof: key.index, step };
                                                     if state.selected_keys.keys().contains(&address) {
-                                                        state.request_retime(app.session.revision, offset, 1.0);
+                                                        state.request_retime(app.session.revision, offset, 1.0, false);
                                                     }
                                                 }
                                             }
@@ -2089,11 +2100,17 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         && Arc::ptr_eq(&source_doc, &app.session.doc)
         && idle
         && !app.animation_workspace_state.playing
+        && app.animation_workspace_state.video.is_none()
         && app.animation_workspace_state.selected == Some(Clip::Study(edit.study))
         && edit.keys.iter().all(|key| !app.animation_workspace_state.locked_tracks.contains(&key.track()))
     {
         let keys: Vec<_> = edit.keys.iter().map(|k| json!({"joint":k.joint,"index":k.dof,"step":k.step})).collect();
-        match app.run("motion.study", json!({"study":edit.study,"retime_movement":{"keys":keys,"offset":edit.offset,"scale":edit.scale}})) {
+        let packet = if edit.duplicate {
+            json!({"study":edit.study,"duplicate_movement":{"keys":keys,"offset":edit.offset}})
+        } else {
+            json!({"study":edit.study,"retime_movement":{"keys":keys,"offset":edit.offset,"scale":edit.scale}})
+        };
+        match app.run("motion.study", packet) {
             Ok(_) => {
                 let state = &mut app.animation_workspace_state;
                 state.selected_keys.after_retime(edit.offset, edit.scale);

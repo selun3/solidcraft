@@ -1,0 +1,32 @@
+{
+  "en": {
+    "animation.selection.duplicate_at_cursor": "Duplicate at playhead"
+  },
+  "es": {
+    "animation.selection.duplicate_at_cursor": "Duplicar en el cabezal"
+  },
+  "ca": {
+    "animation.selection.duplicate_at_cursor": "Duplica al capçal"
+  },
+  "de": {
+    "animation.selection.duplicate_at_cursor": "Am Abspielkopf duplizieren"
+  },
+  "ar": {
+    "animation.selection.duplicate_at_cursor": "تكرار عند رأس التشغيل"
+  },
+  "he": {
+    "animation.selection.duplicate_at_cursor": "שכפול בראש הנגינה"
+  },
+  "ja": {
+    "animation.selection.duplicate_at_cursor": "再生ヘッド位置に複製"
+  },
+  "ko": {
+    "animation.selection.duplicate_at_cursor": "재생 헤드에 복제"
+  },
+  "vi": {
+    "animation.selection.duplicate_at_cursor": "Nhân bản tại đầu phát"
+  },
+  "zh": {
+    "animation.selection.duplicate_at_cursor": "在播放头处复制"
+  }
+}

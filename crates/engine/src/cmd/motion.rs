@@ -134,6 +134,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
+         duplicate_movement?: {keys: [{joint,index,step}], offset} (copy selected Movement keys on their original tracks; cannot accompany other edits); \
          configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
          → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
@@ -1336,14 +1337,20 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         return edit_camera_clip(s, p, existing.ok_or_else(|| bad(cmd, "camera clip edit needs an existing study"))?, cmd);
     }
 
-    if let Some(raw) = p.get("retime_movement") {
-        if p.as_object().is_none_or(|args| args.keys().any(|key| !matches!(key.as_str(), "study" | "retime_movement"))) {
-            return Err(bad(cmd, "retime_movement cannot be combined with other study edits"));
+    if let Some((field, raw)) = ["retime_movement", "duplicate_movement"].into_iter().find_map(|field| p.get(field).map(|raw| (field, raw))) {
+        if p.as_object().is_none_or(|args| args.keys().any(|key| key != "study" && key != field)) {
+            return Err(bad(cmd, format!("{field} cannot be combined with other study edits")));
         }
-        let index = existing.ok_or_else(|| bad(cmd, "retime_movement requires an existing study"))?;
+        let index = existing.ok_or_else(|| bad(cmd, format!("{field} requires an existing study")))?;
         let before = &s.doc.assembly.studies[index];
-        let op = serde_json::from_value::<crate::schema::motion::MotionStudyRetime>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-        let keys = super::motion_retime::retimed_keys(&before.keys, before.steps, &op).map_err(|why| bad(cmd, why))?;
+        let keys = if field == "retime_movement" {
+            let op = serde_json::from_value::<crate::schema::motion::MotionStudyRetime>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            super::motion_retime::retimed_keys(&before.keys, before.steps, &op)
+        } else {
+            let op = serde_json::from_value::<crate::schema::motion::MotionStudyDuplicate>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            super::motion_retime::duplicated_keys(&before.keys, before.steps, &op)
+        }
+        .map_err(|why| bad(cmd, why))?;
         let mut after = before.clone();
         after.keys = keys;
         if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &after).into_iter().next() {
