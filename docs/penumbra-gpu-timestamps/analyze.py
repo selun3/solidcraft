@@ -34,6 +34,10 @@ def validate_and_summarize(manifest, complete, arms):
             raise ValueError("frame parity or count mismatch")
         if arm["threaded_conversions"] != frame_count * route_name(mode).startswith("threaded") or arm["parallel_builds"] != 0:
             raise ValueError("route mismatch")
+        for name, field in (("opaque", "opaque_conversions"), ("unroll", "unrolled_conversions")):
+            expected = frame_count if name in route_name(mode) else 0
+            if arm.get(field, 0) != expected:
+                raise ValueError(f"{name} route receipt mismatch")
         if [f["frame"] for f in arm["frames"]] != list(range(frame_count)):
             raise ValueError("missing frame")
         for f in arm["frames"]:

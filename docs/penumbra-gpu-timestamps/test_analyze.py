@@ -54,6 +54,23 @@ class TestAnalysis(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_and_summarize(m,c,a)
 
+    def test_traversal_specialization_receipts(self):
+        m,c,a=fixture()
+        m["modes"]=["threaded","threaded-opaque","threaded-opaque-unroll"]
+        for arm,mode in zip(a,m["modes"]):
+            arm.update(mode=mode,threaded_conversions=1,
+                       opaque_conversions=int("opaque" in mode),
+                       unrolled_conversions=int("unroll" in mode))
+        self.assertEqual(validate_and_summarize(m,c,a)["exact_files"],6)
+        for field in ("opaque_conversions","unrolled_conversions"):
+            bad=copy.deepcopy(a)
+            del bad[2][field]
+            with self.assertRaises(ValueError):
+                validate_and_summarize(m,c,bad)
+        a[0]["opaque_conversions"]=1
+        with self.assertRaises(ValueError):
+            validate_and_summarize(m,c,a)
+
     def test_reject_partial(self):
         m,c,a=fixture()
         with self.assertRaises(ValueError):

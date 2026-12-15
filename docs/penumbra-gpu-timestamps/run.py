@@ -2,7 +2,7 @@ import os,sys,time,json,subprocess,hashlib,signal,math
 from pathlib import Path
 root=Path(sys.argv[1]); width=int(sys.argv[2]); spp=int(sys.argv[3]); frames=int(sys.argv[4]); origin=sys.argv[5:8]; modes=sys.argv[8:]
 assert width>0 and width%16==0 and spp>0 and frames>0 and modes and modes[0] in ("base","threaded")
-assert all(m.removesuffix("-occupancy").removesuffix("-profile") in ("base","threaded","threaded-batch2","threaded-batch4","threaded-sparse") for m in modes)
+assert all(m.removesuffix("-occupancy").removesuffix("-profile") in ("base","threaded","threaded-batch2","threaded-batch4","threaded-sparse","threaded-opaque","threaded-unroll","threaded-opaque-unroll") for m in modes)
 pci=Path('/sys/bus/pci/devices/0000:03:00.0')
 out=root/f"timestamp-{width}-{spp}-{frames}";out.mkdir()
 (out/"manifest.json").write_text(json.dumps({"width":width,"height":width*9//16,"samples":spp,"frames":frames,"modes":modes,"binary_sha256":hashlib.sha256((root/"render").read_bytes()).hexdigest()},indent=2)+"\n")
@@ -16,8 +16,10 @@ for i,mode in enumerate(modes):
  occupancy=mode.endswith("-occupancy")
  profiled=occupancy or mode.endswith("-profile")
  route=mode.removesuffix("-occupancy").removesuffix("-profile")
- if route not in ("base","threaded","threaded-batch2","threaded-batch4","threaded-sparse"):raise ValueError(mode)
+ if route not in ("base","threaded","threaded-batch2","threaded-batch4","threaded-sparse","threaded-opaque","threaded-unroll","threaded-opaque-unroll"):raise ValueError(mode)
  if route.startswith("threaded"):e["SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH"]="1"
+ if "opaque" in route:e["SOLIDCRAFT_EXPERIMENTAL_OPAQUE_TRACE"]="1"
+ if "unroll" in route:e["SOLIDCRAFT_EXPERIMENTAL_UNROLLED_SLABS"]="1"
  if "batch" in route:e["SOLIDCRAFT_EXPERIMENTAL_SAMPLE_BATCH"]=route[-1]
  if profiled:e["SOLIDCRAFT_EXPERIMENTAL_GPU_TIMESTAMPS"]="1"
  if occupancy:e["SOLIDCRAFT_EXPERIMENTAL_GPU_OCCUPANCY"]="1"
@@ -113,9 +115,13 @@ for i,mode in enumerate(modes):
  if ref is None:ref=hashes
  exact=hashes==ref
  r=dict(mode=mode,arm=i+1,width=width,height=width*9//16,samples=spp,frames=rows,exact_files=sum(hashes.get(k)==v for k,v in ref.items()),parallel_builds=logtext.count("PERF_ROUTE,parallel_build"),threaded_conversions=logtext.count("PERF_ROUTE,threaded_bvh"),rss_kib=rss,vram_peak_bytes=max(vram),process_s=time.perf_counter()-start)
+ r["opaque_conversions"]=logtext.count("PERF_ROUTE,opaque_trace")
+ r["unrolled_conversions"]=logtext.count("PERF_ROUTE,unrolled_slabs")
  results.append(r);(out/"results.json").write_text(json.dumps(results,indent=2))
  print(r,flush=True)
  if not exact:raise RuntimeError("parity failed")
+ assert r["opaque_conversions"]==(frames if "opaque" in route else 0),r
+ assert r["unrolled_conversions"]==(frames if "unroll" in route else 0),r
  if r["threaded_conversions"] != (frames if route.startswith("threaded") else 0):raise RuntimeError("threaded route not verified")
 (out/"complete.json").write_text(json.dumps({"completed_arms":len(results),"exact_files":sum(r["exact_files"] for r in results)})+"\n")
 print("ALL PASS",len(results),flush=True)

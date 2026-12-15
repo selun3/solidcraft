@@ -26,7 +26,11 @@ pub(super) fn opaque_shader(source: &str) -> Option<String> {
     let canonical = super::threaded_bvh::shader(include_str!("wavefront.wgsl"))?;
     let (_, reference) = canonical.split_once(start)?;
     let (reference, _) = reference.split_once(end)?;
-    if old != reference || source.matches(start).count() != 1 {
+    // Pin the reviewed trace body so a future edit to the canonical WGSL
+    // also falls back until the specialization is reviewed again. FNV is
+    // a source-change sentinel, not a cryptographic identity.
+    let fingerprint = old.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    if fingerprint != 0xa3f3c5a9a3eb98b0 || old != reference || source.matches(start).count() != 1 {
         return None;
     }
     let body = r#"
