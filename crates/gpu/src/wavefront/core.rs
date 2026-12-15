@@ -365,6 +365,7 @@ pub(super) struct Device {
     importance_lights: bool,
     occlusion_hint: bool,
     light_tree: bool,
+    scene_recovery: bool,
     pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
     pub(super) info: wgpu::AdapterInfo,
     healthy: Arc<AtomicBool>,
@@ -411,6 +412,13 @@ impl Device {
             }
         }
         Ok(bytes)
+    }
+    pub(super) fn recovers_scene(&self) -> bool {
+        self.scene_recovery
+    }
+    pub(super) fn with_scene_recovery(mut self) -> Self {
+        self.scene_recovery = true;
+        self
     }
     pub(super) fn with_light_tree(mut self) -> Self {
         self.light_tree = true;
@@ -460,6 +468,7 @@ impl Device {
             importance_lights: false,
             occlusion_hint: false,
             light_tree: false,
+            scene_recovery: false,
             benchmark_panels: None,
         })
     }
@@ -855,6 +864,15 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
+        let source = if gpu.recovers_scene() {
+            let from = "const RECOVER_OPTICAL_PATHS: bool = false;";
+            if !source.contains(from) {
+                return Err("missing optical path recovery switch".into());
+            }
+            std::borrow::Cow::Owned(source.replace(from, "const RECOVER_OPTICAL_PATHS: bool = true;"))
+        } else {
+            source
+        };
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
@@ -868,7 +886,7 @@ impl Run {
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
-        let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
+        let film_bytes = u64::from(pixels) * if selected == 0 && !gpu.recovers_scene() { 16 } else { 32 };
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
@@ -946,7 +964,11 @@ impl Run {
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
         self.gpu.ensure_available()?;
-        if self.adaptive.is_some() || pixels == 0 || u64::from(pixels) * 16 > self.film_bytes || camera.len() as u64 != self.params.size() {
+        if self.adaptive.is_some()
+            || pixels == 0
+            || u64::from(pixels) * if self.gpu.recovers_scene() { 32 } else { 16 } > self.film_bytes
+            || camera.len() as u64 != self.params.size()
+        {
             return Err("invalid wavefront tile reset".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
@@ -1003,7 +1025,8 @@ impl Run {
             return Err("wavefront film contains no completed pass".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let read_bytes = u64::from(self.pixels) * 16;
+        let image_bytes = self.pixels as usize * 16;
+        let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
         encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, read_bytes);
         let index = self.gpu.queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..read_bytes);
@@ -1016,7 +1039,7 @@ impl Run {
         let mapped = slice.get_mapped_range()?;
         let mut image = Vec::new();
         image.try_reserve_exact(self.pixels as usize)?;
-        for (i, pixel) in mapped.as_chunks::<16>().0.iter().enumerate() {
+        for (i, pixel) in mapped[..image_bytes].as_chunks::<16>().0.iter().enumerate() {
             let mut v = [0.0; 4];
             let denom = self.adaptive.as_ref().map_or(self.sample, |a| self.sample.min(u32::from(a[i]))) as f32;
             for (value, bytes) in v.iter_mut().zip(pixel.as_chunks::<4>().0) {
@@ -1035,6 +1058,13 @@ impl Run {
             }
             debug_assert!(i < self.pixels as usize);
             image.push(v);
+        }
+        if self.gpu.recovers_scene() {
+            let recovered: f64 =
+                mapped[image_bytes..].as_chunks::<16>().0.iter().map(|p| f32::from_le_bytes(p[..4].try_into().unwrap()) as f64).sum();
+            if recovered > 0.0 {
+                log::warn!("Penumbra terminated {recovered:.0} ambiguous optical paths after {} passes; retained finite contributions", self.sample);
+            }
         }
         drop(mapped);
         self.readback.unmap();

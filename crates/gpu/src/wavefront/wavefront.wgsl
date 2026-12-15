@@ -68,6 +68,7 @@ const EPS: f32 = 1e-5;
 const PI: f32 = 3.141592653589793;
 const FAR: f32 = 1e30;
 const IMPORTANCE_LIGHTS: bool = false;
+const RECOVER_OPTICAL_PATHS: bool = false;
 const OCCLUSION_LIGHTS: bool = false;
 struct LightChoice { index:u32, inverse_pmf:f32 }
 fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32,draw:f32)->LightChoice {
@@ -904,7 +905,7 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
     let i=incoming.ids[id.x]; var ray=rays[i];
     let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
     var h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
-    if (camera.optical_meta.y&8u)!=0u && h.error==0u && camera.optical_meta.z>0u {
+    if (RECOVER_OPTICAL_PATHS || (camera.optical_meta.y&8u)!=0u) && h.error==0u && camera.optical_meta.z>0u {
         var retry_shell=0.0;
         if h.index==MISS {
             retry_shell=ray.medium.w;
@@ -920,7 +921,7 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         }
-        if retry_shell>0.0 && retained_subsurface(retry_shell).x>0.0 {
+        if retry_shell>0.0 && (RECOVER_OPTICAL_PATHS || retained_subsurface(retry_shell).x>0.0) {
             for(var k=0u;k<camera.optical_meta.x;k++){
                 if camera.optical[k].lo.w==retry_shell && camera.optical[k].hi.w<0.0 {
                     let recovered=recover_retained_crossing(ray.o.xyz,ray.d.xyz,h.distance,retry_shell,ray.state.y,low,ray.medium.w>0.0);
@@ -1362,6 +1363,35 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let primary_hit=ray.value.w==0.0;
     if primary_hit {ray.o.w=occurrence;}
     ray.value.w=1.0;
+    if RECOVER_OPTICAL_PATHS && glass.w<0.0 && ray.medium.w==0.0 {
+        // Uncertified boundary: passive, two-interface sheet approximation.
+        // Transmission is straight, reflection is specular; the medium stack
+        // is never modified, so open, overlapping and crossed sheets are safe.
+        let t=triangles[ray.state.y];
+        let outward=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+        let n=select(-outward,outward,dot(ray.d.xyz,outward)<0.0);
+        let eta=-glass.w;
+        let f=smooth_interface(ray.d.xyz,n,1.0,eta,0.5).reflectance;
+        let reflectance=2.0*f/(1.0+f);
+        var rng=ray.state.x;
+        let reflected=random(&rng)<reflectance;
+        if reflected {
+            ray.d=vec4(normalize(reflect(ray.d.xyz,n)),1.0);
+        } else {
+            let ci=clamp(-dot(ray.d.xyz,n),0.0,1.0);
+            let ct=sqrt(max(1.0e-6,1.0-(1.0-ci*ci)/(eta*eta)));
+            ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(glass.xyz,1.0/ct),1.0);
+            ray.d.w=1.0;
+        }
+        ray.weight.w=1.0;
+        ray.state.x=rng;
+        ray.o=vec4(ray.hit.xyz,ray.o.w);
+        if any(ray.weight.xyz>vec3<f32>(0.0)) {
+            let q=atomicAdd(&outgoing.size,1u);
+            if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        }
+        rays[i]=ray;return;
+    }
     if glass.w>0.0 {
         let entering=select(dot(ray.d.xyz,n0)<0.0,ray.medium.w==0.0,analytic_hit);
         if (entering && ray.medium.w!=0.0) || (!entering && ray.medium.w!=occurrence) {
@@ -1816,7 +1846,17 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}
     let ray=rays[i];
     if any(film[i]<vec4<f32>(0)) {return;}
-    if ray.state.w!=0u {film[i]=vec4(-f32(ray.state.w),ray.o.xyz);return;}
+    if ray.state.w!=0u {
+        // Only optical contradictions (miss inside medium, incompatible
+        // crossing, unexpected opaque contact). Queue/stack faults and
+        // nonfinite transport remain fatal. Do not invent a boundary.
+        if RECOVER_OPTICAL_PATHS && (ray.state.w&28u)==ray.state.w &&
+            all(ray.value>=vec4(0.0)) && all(ray.value<=vec4(3.402823e38)) && ray.value.w<=1.0 {
+            film[camera.dims.x*camera.dims.y+i].x+=1.0;
+        } else {
+            film[i]=vec4(-f32(ray.state.w),ray.o.xyz);return;
+        }
+    }
     film[i]+=vec4(ray.value.xyz,select(1.0,ray.value.w,camera.environment.w>0.0));
     if camera.sun.w>0.0 && ray.o.w==camera.sun.w && ray.value.w>0.0 {
         film[camera.dims.x*camera.dims.y+i]+=vec4<f32>(1.0,0.0,0.0,0.0);

@@ -126,26 +126,23 @@ fn prepare_run(
         textured::certify_dielectric_metallic(maps, scene, cancel)?;
     }
     let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &executor.gpu)?;
-    let mut glass = optical_volumes(scene, tile_request, options, executor.workload)?;
-    let geometry = lower_scene_profile(
+    let [fw, fh] = plan.sampled_size();
+    let (geometry, glass) = prepare_scene_geometry(
         scene,
-        request.camera.target,
+        tile_request,
+        options,
+        executor.workload,
         limits.triangle_count() as usize,
-        options.metal_energy_compensation,
-        &mut glass,
         cancel,
-        executor.workload.recover_opaque_triangle(),
+        executor.gpu.recovers_scene(),
+        |glass| camera_window(tile_request, options, &studio, sun, rgb, glass, [fw, fh, 0, 0]).map(|_| ()),
     )?;
-    if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-        retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
-    }
     let lights = executor.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
     let textures = request
         .textures
         .as_deref()
         .map(|maps| textured::pack(&executor.gpu, maps, scene.meshes.len(), request.camera.target, cancel, executor.workload.atlas_for(maps)))
         .transpose()?;
-    let [fw, fh] = plan.sampled_size();
     let camera = camera_window(tile_request, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
     cancel.check()?;
     let run = Run::new(
@@ -253,22 +250,18 @@ impl ImageExecutor for TiledExecutor {
             textured::certify_dielectric_metallic(maps, scene, cancel)?;
         }
         let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &self.base.gpu)?;
-        let mut glass = optical_volumes(scene, &tile, options, self.base.workload)?;
-        let geometry = lower_scene_profile(
-            scene,
-            request.camera.target,
-            limits.triangle_count() as usize,
-            options.metal_energy_compensation,
-            &mut glass,
-            cancel,
-            self.base.workload.recover_opaque_triangle(),
-        )?;
-        if self.base.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-            retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
-        }
-        let _ = self.base.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(device_error)?;
         let [fw, fh] = plan.sampled_size();
-        let _ = camera_window(&tile, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
+        let _ = prepare_scene_geometry(
+            scene,
+            &tile,
+            options,
+            self.base.workload,
+            limits.triangle_count() as usize,
+            cancel,
+            self.base.gpu.recovers_scene(),
+            |glass| camera_window(&tile, options, &studio, sun, rgb, glass, [fw, fh, 0, 0]).map(|_| ()),
+        )?;
+        let _ = self.base.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(device_error)?;
         if let Some(hdr) = request.environment.as_deref() {
             let _ = hdr_environment::pack(hdr, cancel)?;
         }

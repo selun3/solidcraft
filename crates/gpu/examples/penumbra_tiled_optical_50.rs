@@ -110,7 +110,7 @@ fn refuse(h: &ImageHost, scene: ProductScene, r: &ImageRequest, o: JobOptions, m
 }
 fn subsurface_comparison(out: &Path) -> R<()> {
     use solidcraft_render::transmission::subsurface::Subsurface;
-    let host = wavefront::automatic_host()?;
+    let host = wavefront::strict_automatic_host()?;
     let request: ImageRequest = serde_json::from_value(json!({
         "width": 96, "height": 96, "transparent_background": false, "background": [18,20,22],
         "camera": {"target": [-63,-28,0], "yaw": 0.2, "pitch": 1.07, "distance": 28.0, "fov": 0.52},

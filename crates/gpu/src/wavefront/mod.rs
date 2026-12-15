@@ -13,7 +13,7 @@ pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod automatic;
 mod core;
 mod film;
-pub use automatic::automatic_host;
+pub use automatic::{automatic_host, strict_automatic_host};
 mod hdr_environment;
 mod light_tree;
 mod surface_emission;
@@ -951,6 +951,43 @@ fn appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSu
     Ok(Finish { color: color.map(|c| srgb8_to_linear(c) as f32), ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] })
 }
 
+// Render recovery is confined to the desktop automatic host. Qualification
+// hosts still reject unsupported transport and malformed geometry.
+fn recover_appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSurface>, transmission: bool, recover: bool) -> Result<Finish> {
+    match appearance(name, color, opacity, surface, transmission) {
+        Ok(finish) => Ok(finish),
+        Err(error) if recover && error.code == ErrorCode::InvalidScene => {
+            log::warn!("Penumbra recovered appearance on {name}: {}", error.message);
+            // Do not turn a rejected glass volume into an opaque black volume
+            // merely because the dielectric uses a black BSDF base.
+            let surface = if transmission { None } else { surface };
+            if let Ok(finish) = appearance(name, color, 1.0, surface, false) {
+                return Ok(finish);
+            }
+            let mut finish = appearance(name, color, 1.0, None, false)?;
+            if let Some(surface) = surface {
+                let rgb = vec(surface.base_color());
+                if rgb.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                    finish.color = rgb;
+                }
+            }
+            Ok(finish)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn recovery_sheet(transmission: Option<solidcraft_render::transmission::Transmission>, surface: Option<OpaqueSurface>) -> Option<[f32; 4]> {
+    let transmission = transmission?;
+    // Unknown closed-shell thickness is not guessed from a possibly corrupt
+    // AABB. Use an explicitly documented 1 mm nominal optical depth per
+    // interface; respect authored thin-wall thickness when present.
+    let thickness = transmission.thin_wall_thickness_mm().unwrap_or(1.0);
+    let tau = vec(transmission.extinction() * thickness);
+    let ior = surface.map_or(1.5, |s| s.dielectric_ior()).clamp(1.0, 3.0) as f32;
+    Some([tau[0], tau[1], tau[2], -ior])
+}
+
 fn vec(v: Vec3) -> V3 {
     [v.x as f32, v.y as f32, v.z as f32]
 }
@@ -1228,7 +1265,7 @@ fn lower_scene(
     optical: &mut [OpticalVolume],
     cancel: &CancelToken,
 ) -> Result<Vec<Triangle>> {
-    lower_scene_profile(scene, origin, n, compensation, optical, cancel, false)
+    lower_scene_profile(scene, origin, n, compensation, optical, cancel, false, false, &mut None)
 }
 
 fn lower_scene_profile(
@@ -1239,6 +1276,8 @@ fn lower_scene_profile(
     optical: &mut [OpticalVolume],
     cancel: &CancelToken,
     extended_opaque_narrow_triangles: bool,
+    recover: bool,
+    failed_optical: &mut Option<usize>,
 ) -> Result<Vec<Triangle>> {
     let mut triangles = Vec::new();
     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
@@ -1249,45 +1288,79 @@ fn lower_scene_profile(
         }
         let glass_slot = optical.iter().position(|entry| entry.body == index);
         let glass_here = glass_slot.map(|slot| optical[slot]);
+        *failed_optical = glass_here.map(|_| index);
+        let recover_opaque = recover && glass_here.is_none();
         let base = if glass_here.is_some() {
             Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] }
         } else {
-            appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some())?
+            recover_appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some(), recover_opaque)?
         };
         let start = triangles.len();
 
         let mut faces = BTreeMap::new();
         if !body.faces.is_empty() && body.mesh.tri_face.len() != body.mesh.triangle_count() {
-            return Err(scene_error("experimental Render v2 requires complete native face identity for overrides"));
+            if !recover_opaque {
+                return Err(scene_error("experimental Render v2 requires complete native face identity for overrides"));
+            }
+            log::warn!("Penumbra incomplete face identities on {}; using body appearance for missing faces", body.name);
         }
         for f in body.faces.iter().filter(|_| glass_here.is_none()) {
-            let item = appearance(&body.name, f.color, f.opacity, f.surface, f.transmission.is_some())?;
-            if faces.insert(f.face, item).is_some() {
-                return Err(scene_error("duplicate captured face appearance"));
+            let item = recover_appearance(&body.name, f.color, f.opacity, f.surface, f.transmission.is_some(), recover_opaque)?;
+            let sheet = if recover_opaque { recovery_sheet(f.transmission, f.surface) } else { None };
+            if faces.contains_key(&f.face) {
+                if !recover_opaque {
+                    return Err(scene_error("duplicate captured face appearance"));
+                }
+                log::warn!("Penumbra duplicate face appearance on {}; retaining first", body.name);
+                continue;
             }
+            faces.insert(f.face, (item, sheet));
         }
+        let base_sheet = if recover_opaque { recovery_sheet(body.transmission, body.surface) } else { None };
         let occurrence = u32::try_from(index + 1).map_err(|_| scene_error("invalid occurrence index"))?;
-        for (i, t) in body.mesh.triangle_indices().iter().enumerate() {
+        let mut skipped = 0usize;
+        'triangles: for (i, t) in body.mesh.triangle_indices().iter().enumerate() {
             if i % 1024 == 0 {
                 cancel.check()?;
             }
             let mut p = [[0.0; 3]; 3];
             let mut captured = [Vec3::ZERO; 3];
             for ((dst, src), id) in p.iter_mut().zip(captured.iter_mut()).zip(t) {
-                *src = *body.mesh.positions.get(*id as usize).ok_or_else(|| scene_error("invalid triangle vertex"))?;
-                *dst = bounded(*src - origin)?;
+                let Some(position) = body.mesh.positions.get(*id as usize) else {
+                    if recover_opaque {
+                        skipped += 1;
+                        continue 'triangles;
+                    }
+                    return Err(scene_error("invalid triangle vertex"));
+                };
+                *src = *position;
+                match bounded(*src - origin) {
+                    Ok(value) => *dst = value,
+                    Err(error) if recover_opaque && error.code == ErrorCode::InvalidScene => {
+                        skipped += 1;
+                        continue 'triangles;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let mut corner_indices = *t;
             let mut n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
             if dot(n, n) <= 1e-20 {
-                let restored =
-                    if extended_opaque_narrow_triangles && glass_here.is_none() { stable_narrow_triangle(p, captured, corner_indices) } else { None };
+                let restored = if (extended_opaque_narrow_triangles || recover_opaque) && glass_here.is_none() {
+                    stable_narrow_triangle(p, captured, corner_indices)
+                } else {
+                    None
+                };
                 let Some((q, ids, normal)) = restored else {
+                    if recover_opaque {
+                        skipped += 1;
+                        continue;
+                    }
                     return Err(scene_error(format!("degenerate triangle in experimental Render v2 capture: {} triangle {i}", body.name)));
                 };
                 (p, corner_indices, n) = (q, ids, normal);
             }
-            let finish = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or(base);
+            let (finish, sheet) = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or((base, base_sheet));
             let mut shading = [[0.0; 3]; 3];
             if finish.ggx_alpha > 0.0 {
                 let ng = n.map(|x| x / dot(n, n).sqrt());
@@ -1315,9 +1388,13 @@ fn lower_scene_profile(
                 normals: shading,
                 // The fourth word discriminates glasses from opaque layer
                 // records. Checked optical surfaces never share a coat.
-                optics_or_coat: glass_here.map_or([finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0], |g| g.attenuation_ior),
+                optics_or_coat: glass_here
+                    .map_or_else(|| sheet.unwrap_or([finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0]), |g| g.attenuation_ior),
                 color: [finish.color[0], finish.color[1], finish.color[2], 0.0],
             });
+        }
+        if skipped > 0 {
+            log::warn!("Penumbra omitted {skipped} unrepresentable triangles from {}", body.name);
         }
         if let Some((slot, glass)) = glass_slot.zip(glass_here) {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
@@ -1349,7 +1426,115 @@ fn lower_scene_profile(
             }
         }
     }
+    *failed_optical = None;
     Ok(triangles)
+}
+
+// One recovery policy is shared by whole-film and tiled preflight/execution.
+// Do not change the document, occurrence IDs, or certified transport. Optical
+// bodies whose proof fails are approximated as independent sheets; no unsafe medium stack
+// is uploaded. At most two full retries, regardless of scene size.
+fn prepare_scene_geometry(
+    scene: &ProductScene,
+    request: &ImageRequest,
+    options: JobOptions,
+    workload: Workload,
+    count: usize,
+    cancel: &CancelToken,
+    recover: bool,
+    check_optics: impl Fn(&[OpticalVolume]) -> Result<()>,
+) -> Result<(Vec<Triangle>, Vec<OpticalVolume>)> {
+    cancel.check()?;
+    let mut glass = if recover {
+        let capacity = if workload == Workload::TiledFinal { OPTICAL_VOLUME_CAP } else { NORMAL_OPTICAL_VOLUME_CAP };
+        let mut accepted = Vec::new();
+        for (index, body) in scene.meshes.iter().enumerate().filter(|(_, b)| b.transmission.is_some()) {
+            cancel.check()?;
+            if accepted.len() == capacity {
+                log::warn!("Penumbra optical capacity: approximating {} as a thin sheet", body.name);
+                continue;
+            }
+            match optical_volume(scene, index, request, options, workload) {
+                Ok(volume) if !(request.environment.is_some() && volume.straight_shadow) => {
+                    if !workload.disjoint_meshes() && !accepted.is_empty() && (volume.mesh || accepted.iter().any(|g: &OpticalVolume| g.mesh)) {
+                        log::warn!("Penumbra optical composition: approximating {} as a thin sheet", body.name);
+                    } else {
+                        accepted.push(volume);
+                    }
+                }
+                Ok(_) => log::warn!("Penumbra HDRI/straight-shadow composition: approximating {} as a thin sheet", body.name),
+                Err(error) if matches!(error.code, ErrorCode::InvalidScene | ErrorCode::InvalidRequest) => {
+                    log::warn!("Penumbra optical fallback for {}: {}", body.name, error.message);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        accepted
+    } else {
+        optical_volumes(scene, request, options, workload)?
+    };
+    let mut retries = 0;
+    loop {
+        let mut failed_optical = None;
+        let result = lower_scene_profile(
+            scene,
+            request.camera.target,
+            count,
+            options.metal_energy_compensation,
+            &mut glass,
+            cancel,
+            workload.recover_opaque_triangle(),
+            recover,
+            &mut failed_optical,
+        )
+        .and_then(|mut geometry| {
+            if workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
+                retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+            }
+            check_optics(&glass)?;
+            if recover && geometry.is_empty() {
+                // A zero-area, finite BVH leaf is guaranteed to miss the
+                // determinant test. Keep GPU storage nonempty without adding
+                // any visible primitive to an otherwise empty film.
+                geometry.try_reserve_exact(1).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+                geometry.push(Triangle {
+                    capture_index: 0,
+                    caustic_receiver_front: false,
+                    occurrence: 1,
+                    ggx_alpha: 0.0,
+                    dielectric_f0: 0.0,
+                    passive_stage: false,
+                    brush: [0.0; 4],
+                    multiple_scattering: false,
+                    vertices: [[0.0; 3]; 3],
+                    normals: [[0.0; 3]; 3],
+                    optics_or_coat: [0.0; 4],
+                    color: [0.0; 4],
+                });
+            }
+            Ok(geometry)
+        });
+        match result {
+            Ok(geometry) => return Ok((geometry, glass)),
+            Err(error)
+                if recover
+                    && !glass.is_empty()
+                    && (error.code == ErrorCode::InvalidScene
+                        || (error.code == ErrorCode::InvalidRequest && glass.iter().any(|g| g.straight_shadow))) =>
+            {
+                retries += 1;
+                if let Some(body) = failed_optical.filter(|_| retries == 1) {
+                    log::warn!("Penumbra optical certificate fallback for {}: {}", scene.meshes[body].name, error.message);
+                    glass.retain(|g| g.body != body);
+                } else {
+                    log::warn!("Penumbra optical composition fallback ({} remaining bodies): {}", glass.len(), error.message);
+                    glass.clear();
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        cancel.check()?;
+    }
 }
 
 fn certify_ideal_contact(
@@ -1818,7 +2003,12 @@ impl ImageExecutor for Executor {
                     },
                 })
                 .collect(),
-            scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 192, output_bytes_per_pixel: 20, encoding_bytes_per_pixel: 24 },
+            scratch: ScratchLayout {
+                sample_scale: 1,
+                sample_bytes_per_pixel: 192 + if self.gpu.recovers_scene() { 32 } else { 0 },
+                output_bytes_per_pixel: 20,
+                encoding_bytes_per_pixel: 24,
+            },
         })
     }
     fn supports_surface_emission(&self) -> bool {
@@ -1860,7 +2050,7 @@ impl ImageExecutor for Executor {
         let triangle_limit = self.workload.geometry_limit();
         let counts =
             [(triangles, triangle_limit, "triangles"), (faces, triangle_limit, "face appearances"), (vertices, 3 * triangle_limit, "vertices")];
-        if triangles == 0 {
+        if triangles == 0 && !self.gpu.recovers_scene() {
             return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
         }
         if let Some((count, limit, label)) = counts.into_iter().find(|&(count, limit, _)| count > limit) {
@@ -2092,7 +2282,7 @@ impl ImageExecutor for Executor {
             ));
         }
         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
-        let pixel_scratch_bytes = pixels * 240;
+        let pixel_scratch_bytes = pixels * (240 + if self.gpu.recovers_scene() { 32 } else { 0 });
         let adaptive_bytes = if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() { pixels * 5 } else { 0 };
         let optical_bytes = if self.caustic.is_some() {
             2 * (16 + 128 * 128 * 4)
@@ -2120,7 +2310,7 @@ impl ImageExecutor for Executor {
             0
         };
         let hdr_bytes = if let Some(environment) = request.environment.as_deref() {
-            if self.caustic.is_some() || glass_has_straight_shadow(scene) {
+            if self.caustic.is_some() || (!self.gpu.recovers_scene() && glass_has_straight_shadow(scene)) {
                 return Err(invalid("Penumbra HDRI does not admit fixture caustics or compatibility straight shadows"));
             }
             hdr_environment::admit(&self.gpu, environment, request.textures.is_some())?
@@ -2160,22 +2350,13 @@ impl ImageExecutor for Executor {
             textured::certify_dielectric_metallic(maps, scene, cancel)?;
         }
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, request), request.camera.target, &self.gpu)?;
-        let mut glass = optical_volumes(scene, request, o, self.workload)?;
         let _ = self.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
-        let mut geometry = lower_scene_profile(
-            scene,
-            request.camera.target,
-            limits.triangle_count() as usize,
-            o.metal_energy_compensation,
-            &mut glass,
-            cancel,
-            self.workload.recover_opaque_triangle(),
-        )?;
+        let (mut geometry, mut glass) =
+            prepare_scene_geometry(scene, request, o, self.workload, limits.triangle_count() as usize, cancel, self.gpu.recovers_scene(), |glass| {
+                if self.gpu.recovers_scene() { camera(request, o, &studio, d, rgb, glass).map(|_| ()) } else { Ok(()) }
+            })?;
         if self.workload.ideal_contact() {
             certify_ideal_contact(scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
-        }
-        if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-            retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
         }
         if self.workload == Workload::FiniteSlabTransmission {
             certify_finite_slab_fixture(scene, request, &glass, &studio)?;
@@ -2192,25 +2373,22 @@ impl ImageExecutor for Executor {
             textured::certify_dielectric_metallic(maps, &scene, &cancel)?;
         }
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
-        let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
         let lights = self.gpu.pack_studio(&studio, &surface_emission::resolve(&scene, &request)?).map_err(|e| invalid(e.to_string()))?;
-        let mut geometry = lower_scene_profile(
+        let (mut geometry, mut glass) = prepare_scene_geometry(
             &scene,
-            request.camera.target,
+            &request,
+            o,
+            self.workload,
             limits.triangle_count() as usize,
-            o.metal_energy_compensation,
-            &mut glass,
             &cancel,
-            self.workload.recover_opaque_triangle(),
+            self.gpu.recovers_scene(),
+            |glass| if self.gpu.recovers_scene() { camera(&request, o, &studio, d, rgb, glass).map(|_| ()) } else { Ok(()) },
         )?;
         if let Some(fixture) = &self.caustic {
             fixture.mark_front_triangles(&scene, &mut geometry)?;
         }
         if self.workload.ideal_contact() {
             certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
-        }
-        if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-            retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;
         }
         for brush in &self.brush {
             brush.lower(&mut geometry, request.camera.target)?;
@@ -2365,6 +2543,71 @@ mod tests {
         };
         ProductScene { meshes: vec![part], bounds: Aabb3::EMPTY }
     }
+    fn recovery_request() -> ImageRequest {
+        serde_json::from_value(serde_json::json!({
+            "width": 64, "height": 48, "background": [0,0,0], "transparent_background": false,
+            "camera": {"target": [0,0,0], "yaw": 0.0, "pitch": 1.0, "distance": 30.0, "fov": 0.52}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn desktop_recovery_keeps_good_triangles_and_face_identity() -> Result<()> {
+        let mut scene = single([128, 30, 0], Vec3::ZERO);
+        let mesh = Arc::make_mut(&mut scene.meshes[0].mesh);
+        mesh.triangles.extend([[0, 0, 1], [0, 1, 999]]);
+        mesh.tri_face.extend([42, 42]);
+        let cancel = CancelToken::default();
+        assert!(lower_scene(&scene, Vec3::ZERO, 3, false, &mut [], &cancel).is_err());
+        let (geometry, glass) =
+            prepare_scene_geometry(&scene, &recovery_request(), JobOptions::default(), Workload::Standard, 3, &cancel, true, |_| Ok(()))?;
+        assert_eq!(geometry.len(), 1);
+        assert!(glass.is_empty());
+        assert_eq!(geometry[0].occurrence, 1);
+        assert_eq!(geometry[0].color, [srgb8_to_linear(128) as f32, srgb8_to_linear(30) as f32, 0.0, 0.0]);
+        assert_eq!(scene.meshes[0].mesh.triangles.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_recovery_uses_independent_sheet_for_unclosed_optical_face() -> Result<()> {
+        let mut scene = single([128, 30, 0], Vec3::ZERO);
+        let body = &mut scene.meshes[0];
+        let transmission = solidcraft_render::transmission::Transmission::new(Vec3::new(0.1, 0.2, 0.3), Some(2.0)).unwrap();
+        let surface = OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 1.5).unwrap();
+        body.transmission = Some(transmission);
+        body.surface = Some(surface);
+        body.faces[0].transmission = Some(transmission);
+        body.faces[0].surface = Some(surface);
+        let cancel = CancelToken::default();
+        let (geometry, glass) =
+            prepare_scene_geometry(&scene, &recovery_request(), JobOptions::default(), Workload::Standard, 1, &cancel, true, |_| Ok(()))?;
+        assert_eq!(geometry.len(), 1);
+        assert!(glass.is_empty());
+        assert_eq!(geometry[0].optics_or_coat, [0.2, 0.4, 0.6, -1.5]);
+        cancel.cancel();
+        let error = prepare_scene_geometry(&scene, &recovery_request(), JobOptions::default(), Workload::Standard, 1, &cancel, true, |_| Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_recovery_all_degenerate_scene_has_only_invisible_leaf() -> Result<()> {
+        let mut scene = single([128, 30, 0], Vec3::ZERO);
+        Arc::make_mut(&mut scene.meshes[0].mesh).triangles[0] = [0, 0, 0];
+        let (geometry, glass) =
+            prepare_scene_geometry(&scene, &recovery_request(), JobOptions::default(), Workload::Standard, 1, &CancelToken::default(), true, |_| {
+                Ok(())
+            })?;
+        assert!(glass.is_empty());
+        assert_eq!(geometry.len(), 1);
+        assert_eq!(geometry[0].vertices, [[0.0; 3]; 3]);
+        assert_eq!(geometry[0].optics_or_coat, [0.0; 4]);
+        Ok(())
+    }
+
     #[test]
     fn captured_gpu_allocation_failure_is_job_local() {
         let oom = wgpu::Error::OutOfMemory { source: std::io::Error::other("allocation refused").into() };
