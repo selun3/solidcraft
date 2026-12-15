@@ -715,7 +715,7 @@ pub(crate) fn mode_control(app: &mut SolveApp, ui: &mut egui::Ui) {
             (PreviewMode::Live, "live", live_available),
             (PreviewMode::Final, "final", final_available),
         ] {
-            let item = ui.add_enabled(available, |ui| ui_kit::list_picker(ui, key, app.tr_by_id(mode.label()), current == mode));
+            let item = ui.add_enabled_ui(available, |ui| ui_kit::list_picker(ui, key, app.tr_by_id(mode.label()), current == mode)).inner;
             crate::scenario::publish_target(&format!("render:preview:mode:{key}"), item.rect);
             if item.clicked() {
                 chosen = Some(mode);
