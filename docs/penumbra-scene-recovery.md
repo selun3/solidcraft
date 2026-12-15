@@ -58,12 +58,21 @@ host: its rejection assertions must not be weakened to pass a production fallbac
 This is a deliberate change to automatic-host recovery defaults, not a
 claim that arbitrary broken geometry has physically exact optical transport.
 
-## Remaining robustness work
+## Six-line follow-up
 
-- Unsupported texture binding/role combinations, invalid lighting and stale
-  emission/aging identities are still rejected at request admission.
-- A truly unresolved optical proof budget still stops explicitly; a future
-  policy should distinguish bounded proof exhaustion from device/resource
-  exhaustion without weakening strict qualification.
-- Coincident differently colored opaque surfaces require a stable tie policy
-  independent of BVH reordering; this needs coordination with performance #15.
+| Issue | Candidate policy | Acceptance / limits |
+| --- | --- | --- |
+| Coincident surfaces | Equal represented hit distances use occurrence then lexicographic material/geometry payload; no arbitrary depth offset or wider hit tolerance. | Exact PNG/EXR under triangle reorder. Nearly coincident but unequal hits, changing occurrence IDs and topology are not solved. Coordinate traversal semantics and timings with #15. |
+| Nested glass | Fully contained, separated, polished analytic 12-triangle boxes may retain a certified immediate-parent graph. The ray can enter a child or exit its current medium, using the incident and transmitted IORs and restoring parent extinction on exit. Camera outside all volumes; no roughness, SSS, straight-shadow or thin-film combinations in the nested group. | Unit clearance and nearest-parent tests; index-matched nested Beer chord witness; add unequal-IOR/TIR, dispersion, deeper graph and independent holdouts. The explicit general legacy nested_media option and arbitrary nested meshes remain unsupported. |
+| Glass/metal/opaque contact | Local sheet fallback at unqualified contact; compatible PBR closures retained, unsupported mixtures approximated by a conductor or dielectric. Finite emitter or shadow-mode refusal degrades only the implicated volume; an uncertified nested child/parent degrades its connected nested group. | Moving contact through separated, touching and penetrating poses, repeated PNG/EXR. Not a general bonded interface or true overlapping-medium solver. |
+| Textures | Keep valid bindings and drop unsupported roughness/metallic roles when possible, preserving base and normal maps. Never reassign ordinal/name or alter the document; reserve conservatively for uncertain decoded metallic maps. | Healthy base-color plus incompatible metalness must match base-color-only output. Corrupt codec data, unsupported explicit request features, stale emission/aging and invalid lighting may still fail. |
+| Precision | Propagate fatal traversal diagnostics from the precise crossing retry; stop invalid queue/stack paths; distinguish known bounded proof exhaustion from actual job/device/memory limits. No duplicate precision or BVH implementation from #15. | Isolated error disposition and clearance tests; check high-coordinate, shared-edge, extremely thin and contact-heavy scenes in the combined lane. Message-based proof classification is deliberately narrow; migrate to typed internal diagnostics. |
+| Temporal stability | Stable exact ties and a history-free per-pose recovery policy. | Repeated poses must be byte-exact. No claim that crossing a certification threshold is visually continuous. Temporal history across recovery-mode changes needs explicit sequence provenance and a frozen/invalidated recovery signature; coordinate with #19 before enabling production temporal history. |
+
+The new native witness extends the prior ten renders to 38 planned renders
+(19 per sample scale), including colored sheet shadows, nested absorption,
+five moving glass/metal poses, coincident geometry reorder and material-map
+fallback. These are acceptance assertions, not a report of execution.
+Static WGSL and isolated helper validation do not qualify the native
+renderer. Keep the candidate in draft until a fresh exact-head build, all
+CPU/native cases, healthy-scene parity, combined animation, and CI pass.

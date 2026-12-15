@@ -122,9 +122,7 @@ fn prepare_run(
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
     let limits = executor.admit(scene, tile_request, options)?;
-    if let Some(maps) = request.textures.as_deref() {
-        textured::certify_dielectric_metallic(maps, scene, cancel)?;
-    }
+
     let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &executor.gpu)?;
     let [fw, fh] = plan.sampled_size();
     let (geometry, glass) = prepare_scene_geometry(
@@ -141,8 +139,22 @@ fn prepare_run(
     let textures = request
         .textures
         .as_deref()
-        .map(|maps| textured::pack(&executor.gpu, maps, scene.meshes.len(), request.camera.target, cancel, executor.workload.atlas_for(maps)))
-        .transpose()?;
+        .map(|maps| {
+            let policy = executor.workload.atlas_for(maps);
+            let selected = textured::select_maps(
+                &executor.gpu,
+                maps,
+                scene,
+                request.camera.target,
+                options,
+                policy,
+                executor.gpu.recovers_scene(),
+                Some(cancel),
+            )?;
+            selected.as_ref().map(|m| textured::pack(&executor.gpu, m, scene.meshes.len(), request.camera.target, cancel, policy)).transpose()
+        })
+        .transpose()?
+        .flatten();
     let camera = camera_window(tile_request, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
     cancel.check()?;
     let run = Run::new(
@@ -247,7 +259,16 @@ impl ImageExecutor for TiledExecutor {
         // sensor coverage for camera validation, not the tile aspect.
         let limits = self.base.admit(scene, &tile, options)?;
         if let Some(maps) = request.textures.as_deref() {
-            textured::certify_dielectric_metallic(maps, scene, cancel)?;
+            let _ = textured::select_maps(
+                &self.base.gpu,
+                maps,
+                scene,
+                request.camera.target,
+                options,
+                self.base.workload.atlas_for(maps),
+                self.base.gpu.recovers_scene(),
+                Some(cancel),
+            )?;
         }
         let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &self.base.gpu)?;
         let [fw, fh] = plan.sampled_size();

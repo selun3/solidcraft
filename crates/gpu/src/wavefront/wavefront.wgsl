@@ -430,6 +430,19 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
 fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>) -> Hit {
     return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);
 }
+fn tie_precedes(a:Triangle,b:Triangle)->bool {
+    if a.a.w!=b.a.w {return a.a.w<b.a.w;}
+    // Within one body, use the actual material and geometric payload,
+    // never the mutable position in the packed BVH.
+    let x=array<vec4<f32>,9>(a.color,a.glass,a.brush,a.na,a.nb,a.nc,a.a,a.b,a.c);
+    let y=array<vec4<f32>,9>(b.color,b.glass,b.brush,b.na,b.nb,b.nc,b.a,b.b,b.c);
+    for(var i=0u;i<9u;i++) {
+        for(var k=0u;k<4u;k++) {
+            if x[i][k]!=y[i][k] {return x[i][k]<y[i][k];}
+        }
+    }
+    return false;
+}
 fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>, only:f32) -> Hit {
     var result=Hit(end,MISS,0u);
     let volume_origin=excluded==SUBSURFACE_ORIGIN;
@@ -441,11 +454,14 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
     }
     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
         if camera.optical[slot].hi.w<0.0 || (only!=0.0 && camera.optical[slot].lo.w!=only) {continue;}
-        // With disjoint supports, an interior ray must first exit its own volume.
-        if medium>0.0 && camera.optical[slot].lo.w!=medium {continue;}
-        let hit=glass_boundary(o,d,result.distance,medium>0.0,slot);
+        // A certified nested box can enter its immediate child or exit
+        // itself. Other analytic volumes still require disjoint supports.
+        let occupied=camera.optical[slot].lo.w==medium;
+        let parent=select(0.0,camera.optical[slot].planes[3].w,camera.optical_upper.z!=0u && camera.optical[slot].hi.w==0.0);
+        if !occupied && parent!=medium {continue;}
+        let hit=glass_boundary(o,d,result.distance,occupied,slot);
         if hit.index!=MISS {result=hit;}
-        if (medium>0.0 && hit.index!=MISS) || (camera.optical[slot].planes[4].w>0.0 && camera.optical[slot].hi.w==0.0) {
+        if (occupied && hit.index!=MISS) || (camera.optical[slot].planes[4].w>0.0 && camera.optical[slot].hi.w==0.0) {
             let contact=inside_ideal_contact_entry(slot,o,d,result);
             if contact.error!=0u {return Hit(result.distance,result.index,contact.error);}
             if contact.index!=MISS {result=contact;}
@@ -506,8 +522,14 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                     // Exclude only the previous triangle, never its body
                     // or adjacent surfaces; primary visibility passes MISS.
                     if index==excluded || (t.color.w<0.0 && (medium>0.0 || camera.optical[0].planes[4].w>0.0)) {continue;}
-                    dist=triangle_hit(t,o,d,result.distance);
+                    // One representable step permits exactly equal distances
+                    // to compete without giving farther surfaces precedence.
+                    let tie=RECOVER_OPTICAL_PATHS && !any && best_shell==0.0 && result.index<arrayLength(&triangles);
+                    var limit=result.distance;
+                    if tie && limit>0.0 {limit=min(end,bitcast<f32>(bitcast<u32>(limit)+1u));}
+                    dist=triangle_hit(t,o,d,limit);
                     take=dist<result.distance;
+                    if tie && dist==result.distance && tie_precedes(t,triangles[result.index]) {take=true;}
                 }
                 if take {
                     result=Hit(dist,index,0u);
@@ -926,7 +948,8 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
             for(var k=0u;k<camera.optical_meta.x;k++){
                 if camera.optical[k].lo.w==retry_shell && camera.optical[k].hi.w<0.0 {
                     let recovered=recover_retained_crossing(ray.o.xyz,ray.d.xyz,h.distance,retry_shell,ray.state.y,low,ray.medium.w>0.0);
-                    if recovered.error==0u && recovered.index!=MISS {h=recovered;}
+                    if recovered.error!=0u {h.error|=recovered.error;}
+                    else if recovered.index!=MISS {h=recovered;}
                     break;
                 }
             }
@@ -1230,6 +1253,7 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
     let i=incoming.ids[id.x];var ray=rays[i];ray.state.z=0u;
+    if RECOVER_OPTICAL_PATHS && (ray.state.w&3u)!=0u {rays[i]=ray;return;}
     let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
     ray.shadow_segment=vec4(0.0);
     if ray.state.y==SUBSURFACE_SCATTER {
@@ -1394,14 +1418,29 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         rays[i]=ray;return;
     }
     if glass.w>0.0 {
-        let entering=select(dot(ray.d.xyz,n0)<0.0,ray.medium.w==0.0,analytic_hit);
-        if (entering && ray.medium.w!=0.0) || (!entering && ray.medium.w!=occurrence) {
+        let entering=select(dot(ray.d.xyz,n0)<0.0,ray.medium.w!=occurrence,analytic_hit);
+        var parent=0.0;
+        var parent_ior=1.0;
+        var parent_medium=vec4(0.0);
+        if analytic_hit && camera.optical_upper.z!=0u && camera.optical[slot].hi.w==0.0 {
+            parent=camera.optical[slot].planes[3].w;
+            if parent>0.0 {
+                for(var k=0u;k<camera.optical_meta.x;k++) {
+                    if camera.optical[k].lo.w==parent {
+                        let p=camera.optical[k];
+                        parent_ior=select(p.attenuation_ior.w,p.optics[camera_band(i)],p.optics.x!=p.optics.z);
+                        parent_medium=vec4(p.attenuation_ior.xyz,parent);
+                    }
+                }
+            }
+        }
+        if (entering && ray.medium.w!=parent) || (!entering && ray.medium.w!=occurrence) {
             ray.state.w|=8u;rays[i]=ray;return;
         }
         let n=select(-n0,n0,entering);
         let n_glass=select(glass.w,optics[camera_band(i)],optics.x!=optics.z);
-        let ni=select(n_glass,1.0,entering);
-        let nt=select(1.0,n_glass,entering);
+        let ni=select(n_glass,parent_ior,entering);
+        let nt=select(parent_ior,n_glass,entering);
         let w=ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w);
         var rng=ray.state.x;
         var direction=vec3(0.0);
@@ -1456,7 +1495,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
         }
         if crosses {
-            ray.medium=select(vec4(0.0),vec4(glass.xyz,occurrence),entering);
+            ray.medium=select(parent_medium,vec4(glass.xyz,occurrence),entering);
         }
         if any(ray.weight.xyz>vec3<f32>(0.0)) {
             let q=atomicAdd(&outgoing.size,1u);

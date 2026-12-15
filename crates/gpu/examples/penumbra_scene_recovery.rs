@@ -106,6 +106,133 @@ fn shadow_witness(host: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
     println!("scale {scale}: colored sheet shadow matches analytic Fresnel/Beer factor");
     Ok(())
 }
+fn nested_witness(host: &ImageHost, strict: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":32,"height":32,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[0,0,0],"yaw":0.0,"pitch":1.5707963267948966,"distance":40.0,"fov":0.05}
+    }))?;
+    let opt: JobOptions = serde_json::from_value(json!({
+        "samples":8,"seed":37,"max_depth":8,"linear_exr":true,
+        "lighting":{"environment":[1,1,1]}
+    }))?;
+    let opt = JobOptions { supersampling: scale, ..opt };
+    let mut outer = cube("Outer medium", 0.0);
+    for p in &mut Arc::make_mut(&mut outer.mesh).positions {
+        *p = *p * 2.0;
+    }
+    let mut inner = cube("Inner medium", 0.0);
+    let tau_outer = [0.03_f64, 0.02, 0.01];
+    let tau_inner = [0.08_f64, 0.04, 0.02];
+    outer.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 1.0)?);
+    inner.surface = outer.surface;
+    outer.transmission = Some(Transmission::new(Vec3::new(tau_outer[0], tau_outer[1], tau_outer[2]), None)?);
+    inner.transmission = Some(Transmission::new(Vec3::new(tau_inner[0], tau_inner[1], tau_inner[2]), None)?);
+    let nested = scene(vec![outer.clone(), inner.clone()]);
+    assert!(strict.prepare_submission(nested.clone(), req.clone(), opt, None, CancelToken::default()).is_err());
+    *serial += 1;
+    let (_, only_outer) = render(host, *serial, scene(vec![outer]), &req, opt)?;
+    *serial += 1;
+    let (_, both) = render(host, *serial, nested, &req, opt)?;
+    let (a, b) = (center(&only_outer, 32, 32), center(&both, 32, 32));
+    for k in 0..3 {
+        let expected_outer = (-8.0 * tau_outer[k]).exp() as f32;
+        let expected_nested = (-4.0 * (tau_outer[k] + tau_inner[k])).exp() as f32;
+        assert!((a[k] - expected_outer).abs() < 2e-4, "outer channel {}: {} != {}", k, a[k], expected_outer);
+        assert!((b[k] - expected_nested).abs() < 2e-4, "nested channel {}: {} != {}", k, b[k], expected_nested);
+    }
+    println!("scale {scale}: nested medium Beer chord matches analytic reference");
+    Ok(())
+}
+
+fn contact_sequence(host: &ImageHost, serial: &mut u64, req: &ImageRequest, opt: JobOptions) -> R<()> {
+    let mut metal = receiver();
+    metal.name = "Metal contact surface".into();
+    metal.surface = Some(OpaqueSurface::new(Vec3::new(0.7, 0.5, 0.2), 1.0, 0.35, 1.5)?);
+    let offsets = [-1.9, -2.0, -2.1, -2.0, -1.9];
+    let mut frames = Vec::new();
+    for z in offsets {
+        let mut glass = cube("Moving glass", 0.0);
+        for p in &mut Arc::make_mut(&mut glass.mesh).positions {
+            *p = *p + Vec3::new(0.0, 0.0, z);
+        }
+        *serial += 1;
+        frames.push(render(host, *serial, scene(vec![metal.clone(), glass]), req, opt)?);
+    }
+    assert!(frames[0] == frames[4], "repeat pose changed at separated contact");
+    assert!(frames[1] == frames[3], "repeat pose changed at exact contact");
+    assert!(frames[0] != frames[2], "moving contact did not change image");
+    println!("scale {}: five moving metal/glass contact poses completed; repeated poses exact", opt.supersampling);
+    Ok(())
+}
+
+fn coincident_witness(host: &ImageHost, serial: &mut u64, req: &ImageRequest, opt: JobOptions) -> R<()> {
+    let mut a = receiver();
+    a.color = [255, 30, 30];
+    let mut b = a.clone();
+    b.name = "Coincident blue".into();
+    b.color = [30, 30, 255];
+    let mut mesh = (*b.mesh).clone();
+    // Different tessellation and traversal order, same geometric support.
+    mesh.triangles.reverse();
+    b.mesh = Arc::new(mesh);
+    let original = scene(vec![a.clone(), b.clone()]);
+    *serial += 1;
+    let baseline = render(host, *serial, original, req, opt)?;
+    Arc::make_mut(&mut a.mesh).triangles.reverse();
+    Arc::make_mut(&mut b.mesh).triangles.reverse();
+    *serial += 1;
+    let reordered = render(host, *serial, scene(vec![a, b]), req, opt)?;
+    assert!(baseline == reordered, "coincident surface changed after triangle reorder");
+    println!("scale {}: coincident surfaces stable under triangle reorder", opt.supersampling);
+    Ok(())
+}
+
+fn texture_witness(host: &ImageHost, strict: &ImageHost, serial: &mut u64, req: &ImageRequest, opt: JobOptions) -> R<()> {
+    use solidcraft_render::{
+        job::textures::{BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap},
+        texture_input::MapRole,
+    };
+    // Original synthetic 2x2 constant-color PNG, not a document asset.
+    let bytes = vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 17, 73, 68,
+        65, 84, 120, 156, 99, 144, 216, 23, 240, 31, 132, 25, 96, 12, 0, 72, 184, 8, 149, 245, 7, 30, 157, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+    let map = TextureMap::new(bytes.clone(), MapRole::BaseColor)?;
+    let good = TextureBinding {
+        body_index: 0,
+        body_name: "Receiver".into(),
+        frame: PlanarFrame { origin: [0.0, 0.0, -4.0], u: [32.0, 0.0, 0.0], v: [0.0, 32.0, 0.0] },
+        normal_strength: 1.0,
+        base_color: Some(map),
+        normal: None,
+        roughness: None,
+        metallic: None,
+        base_color_mode: BaseColorMode::Replace,
+        flip_v: false,
+    };
+    let mut broken = good.clone();
+    broken.metallic = Some(TextureMap::new(bytes, MapRole::Metallic)?);
+    let sc = scene(vec![receiver()]);
+    let mut plain = req.clone();
+    plain.textures = None;
+    let mut mapped = req.clone();
+    mapped.textures = Some(Arc::new(RuntimeTextures::new(vec![good])?));
+    let mut invalid = req.clone();
+    invalid.textures = Some(Arc::new(RuntimeTextures::new(vec![broken])?));
+    assert!(strict.prepare_submission(sc.clone(), invalid.clone(), opt, None, CancelToken::default()).is_err());
+    *serial += 1;
+    let a = render(host, *serial, sc.clone(), &plain, opt)?;
+    *serial += 1;
+    let b = render(host, *serial, sc.clone(), &mapped, opt)?;
+    *serial += 1;
+    let c = render(host, *serial, sc, &invalid, opt)?;
+    assert!(a != b, "valid base-color map had no effect");
+    assert!(b == c, "unsupported metallic map changed retained base-color map");
+    println!("scale {}: incompatible metallic map removed, healthy base color byte-exact", opt.supersampling);
+    Ok(())
+}
+
 fn main() -> R<()> {
     let host = wavefront::automatic_host()?;
     let strict = wavefront::strict_automatic_host()?;
@@ -152,6 +279,10 @@ fn main() -> R<()> {
         assert!(background != good, "empty geometry did not yield a separate film");
         println!("scale {scale}: strict refusal, exact clean/dirty PNG+EXR, crossed glass, empty film passed");
         shadow_witness(&host, &mut serial, scale)?;
+        nested_witness(&host, &strict, &mut serial, scale)?;
+        contact_sequence(&host, &mut serial, &req, options)?;
+        coincident_witness(&host, &mut serial, &req, options)?;
+        texture_witness(&host, &strict, &mut serial, &req, options)?;
     }
     Ok(())
 }

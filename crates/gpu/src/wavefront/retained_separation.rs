@@ -12,6 +12,22 @@ use solidcraft_render::{
 const MAX_QUERY_STEPS: usize = 8_000_000;
 const MIN_CLEARANCE: f64 = 0.001;
 
+pub(super) fn recoverable_optical_proof(error: &JobError) -> bool {
+    error.code == ErrorCode::InvalidScene
+        || (error.code == ErrorCode::LimitExceeded
+            && matches!(
+                error.message.as_str(),
+                "Penumbra closed mesh: contact index budget exhausted"
+                    | "Penumbra large glass requires the bounded exact interface-plane lattice"
+                    | "Penumbra authored-scale mesh requires bounded exact interface-plane keys"
+                    | "Penumbra placed mesh requires bounded exact interface-plane keys"
+                    | "Penumbra retained optical contact query budget exceeded"
+                    | "Penumbra optical membership work budget exceeded"
+                    | "component audit triangle limit"
+                    | "component audit connected-component limit"
+            ))
+}
+
 fn v(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
@@ -131,6 +147,7 @@ pub(super) fn incompatible_shells(
         }
     }
     let mut budget = SeparationBudget::default();
+    let mut proof_exhausted = false;
     for shell in glass.iter().filter(|s| s.mesh) {
         for (i, body) in bodies.iter().enumerate() {
             cancel.check()?;
@@ -144,20 +161,25 @@ pub(super) fn incompatible_shells(
             let Some(clearance) = clearance_if_close(bounds[shell.body], bounds[i]) else {
                 continue;
             };
-            let checked = if other.is_some_and(|g| !g.mesh) {
+            let checked = if proof_exhausted {
+                Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra retained optical contact query budget exceeded"))
+            } else if other.is_some_and(|g| !g.mesh) {
                 Err(scene_error("Penumbra retains the bounds guard for analytic optical volumes"))
             } else {
                 certify_pair(&bodies[shell.body], body, other.is_some(), clearance, &mut budget, cancel)
             };
             if let Err(error) = checked {
                 let error = pair_context(error, shell.body, i);
-                if !recover || error.code != ErrorCode::InvalidScene {
+                if !recover || !recoverable_optical_proof(&error) {
                     return Err(error);
                 }
-                log::warn!("Penumbra local optical separation fallback: {}", error.message);
-                incompatible.insert(shell.body);
-                if other.is_some() {
-                    incompatible.insert(i);
+                if error.code == ErrorCode::LimitExceeded {
+                    proof_exhausted = true;
+                }
+                let first = incompatible.insert(shell.body);
+                let second = other.is_some() && incompatible.insert(i);
+                if first || second {
+                    log::warn!("Penumbra local optical separation fallback: {}", error.message);
                 }
             }
         }
@@ -168,6 +190,21 @@ pub(super) fn incompatible_shells(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proof_exhaustion_is_not_device_or_memory_exhaustion() {
+        assert!(recoverable_optical_proof(&JobError::new(ErrorCode::InvalidScene, "contact")));
+        for reason in [
+            "Penumbra retained optical contact query budget exceeded",
+            "Penumbra optical membership work budget exceeded",
+            "Penumbra placed mesh requires bounded exact interface-plane keys",
+        ] {
+            assert!(recoverable_optical_proof(&JobError::new(ErrorCode::LimitExceeded, reason)));
+        }
+        for code in [ErrorCode::Cancelled, ErrorCode::AllocationFailed, ErrorCode::HostUnavailable, ErrorCode::LimitExceeded] {
+            assert!(!recoverable_optical_proof(&JobError::new(code, "memory or device envelope")));
+        }
+    }
+
     #[test]
     fn pair_context_preserves_resource_and_cancellation_errors() {
         let rejected = pair_context(JobError::new(ErrorCode::InvalidScene, "contact"), 1, 7);

@@ -964,6 +964,20 @@ fn recover_appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<
             if let Ok(finish) = appearance(name, color, 1.0, surface, false) {
                 return Ok(finish);
             }
+            // Keep a supported glossy closure instead of making every
+            // unsupported finish matte. This is a material approximation,
+            // not a claim that arbitrary mixtures are physically identical.
+            if let Some(surface) = surface
+                && let Ok(simplified) = OpaqueSurface::new(
+                    surface.base_color(),
+                    if surface.metallic() >= 0.5 { 1.0 } else { 0.0 },
+                    surface.roughness().clamp(0.045, 1.0),
+                    surface.dielectric_ior().clamp(1.0, 2.0),
+                )
+                && let Ok(finish) = appearance(name, color, 1.0, Some(simplified), false)
+            {
+                return Ok(finish);
+            }
             let mut finish = appearance(name, color, 1.0, None, false)?;
             if let Some(surface) = surface {
                 let rgb = vec(surface.base_color());
@@ -1118,6 +1132,46 @@ fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, 
     }
     Ok(volumes)
 }
+// Strict containment of analytic boxes; a clearance larger than the
+// uploaded coordinate error keeps touching and crossing boxes out.
+fn nested_contains(outer_lo: V3, outer_hi: V3, inner_lo: V3, inner_hi: V3) -> bool {
+    let magnitude = outer_lo.into_iter().chain(outer_hi).map(f32::abs).fold(1.0, f32::max);
+    let margin = 0.001_f32.max(32.0 * f32::EPSILON * magnitude);
+    (0..3).all(|k| inner_lo[k] - outer_lo[k] > margin && outer_hi[k] - inner_hi[k] > margin)
+}
+
+fn nested_box_material(body: &solidcraft_render::ProductMesh) -> bool {
+    body.mesh.triangle_count() == 12
+        && body.transmission.is_some_and(|t| {
+            t.thin_wall_thickness_mm().is_none()
+                && !t.shadow_transmission()
+                && t.subsurface().is_none_or(|s| !s.active())
+                && t.model().is_none_or(|m| m.roughness == 0.0 && m.thin_film.is_none())
+        })
+}
+
+// A parent is the smallest fully containing certified box. Prism and mesh
+// records never share this descriptor. Parent occurrence 0 denotes air.
+fn nested_parent(glass: &[OpticalVolume], child: &OpticalVolume) -> Option<usize> {
+    if child.mesh || child.prism_planes.is_some() || child.ideal_opaque_box.is_some() {
+        return None;
+    }
+    glass
+        .iter()
+        .filter(|g| {
+            g.body != child.body
+                && !g.mesh
+                && g.prism_planes.is_none()
+                && g.ideal_opaque_box.is_none()
+                && nested_contains(g.lo, g.hi, child.lo, child.hi)
+        })
+        .min_by(|a, b| {
+            let volume = |g: &OpticalVolume| (0..3).map(|k| f64::from(g.hi[k] - g.lo[k])).product::<f64>();
+            volume(a).total_cmp(&volume(b)).then(a.body.cmp(&b.body))
+        })
+        .map(|g| g.body)
+}
+
 fn optical_volume(
     scene: &ProductScene,
     index: usize,
@@ -1232,7 +1286,11 @@ fn optical_volume(
         let other_hi = bounded(other_bounds.max - target)?;
         let exact_mesh_gate = workload.exact_mesh_separation() && mesh && (other.transmission.is_none() || other.mesh.triangle_count() >= 13);
         let absorber_gate = workload.ideal_contact() && other.transmission.is_none();
-        if !exact_mesh_gate && !absorber_gate && !(0..3).any(|k| other_lo[k] - hi[k] > 0.001 || lo[k] - other_hi[k] > 0.001) {
+        let nested = recover
+            && nested_box_material(b)
+            && nested_box_material(other)
+            && (nested_contains(lo, hi, other_lo, other_hi) || nested_contains(other_lo, other_hi, lo, hi));
+        if !exact_mesh_gate && !absorber_gate && !nested && !(0..3).any(|k| other_lo[k] - hi[k] > 0.001 || lo[k] - other_hi[k] > 0.001) {
             return Err(scene_error("experimental smooth glass rejects touching or overlapping body bounds"));
         }
     }
@@ -1514,6 +1572,69 @@ fn prepare_scene_geometry(
                     retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
                 }
             }
+            if recover {
+                // A light inside one volume or an unsupported shadow mode
+                // must not degrade distant compatible volumes.
+                let mut rejected = Vec::new();
+                for g in &glass {
+                    cancel.check()?;
+                    if let Err(error) = check_optics(std::slice::from_ref(g)) {
+                        if retained_separation::recoverable_optical_proof(&error) || (g.straight_shadow && error.code == ErrorCode::InvalidRequest) {
+                            log::warn!("Penumbra local optical camera/light fallback for {}: {}", scene.meshes[g.body].name, error.message);
+                            rejected.push(g.body);
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
+                if !rejected.is_empty() {
+                    for t in &mut geometry {
+                        let i = t.occurrence as usize - 1;
+                        if rejected.contains(&i) {
+                            let body = &scene.meshes[i];
+                            t.brush = [0.0; 4];
+                            t.optics_or_coat = recovery_sheet(body.transmission, body.surface)
+                                .ok_or_else(|| scene_error("missing camera/light recovery material"))?;
+                        }
+                    }
+                    glass.retain(|g| !rejected.contains(&g.body));
+                }
+                // A failed child/parent must not leave a sheet inside a
+                // certified volume. Propagate only along the nested group.
+                loop {
+                    let rejected: Vec<_> = glass
+                        .iter()
+                        .filter(|g| !g.mesh && g.prism_planes.is_none())
+                        .filter(|g| {
+                            scene.meshes.iter().enumerate().any(|(i, other)| {
+                                if i == g.body || !nested_box_material(other) || glass.iter().any(|v| v.body == i) {
+                                    return false;
+                                }
+                                let bounds = other.mesh.bounds();
+                                let (Ok(lo), Ok(hi)) = (bounded(bounds.min - request.camera.target), bounded(bounds.max - request.camera.target))
+                                else {
+                                    return false;
+                                };
+                                nested_contains(g.lo, g.hi, lo, hi) || nested_contains(lo, hi, g.lo, g.hi)
+                            })
+                        })
+                        .map(|g| g.body)
+                        .collect();
+                    if rejected.is_empty() {
+                        break;
+                    }
+                    for t in &mut geometry {
+                        let i = t.occurrence as usize - 1;
+                        if rejected.contains(&i) {
+                            let body = &scene.meshes[i];
+                            t.brush = [0.0; 4];
+                            t.optics_or_coat =
+                                recovery_sheet(body.transmission, body.surface).ok_or_else(|| scene_error("missing nested recovery material"))?;
+                        }
+                    }
+                    glass.retain(|g| !rejected.contains(&g.body));
+                }
+            }
             check_optics(&glass)?;
             if recover && geometry.is_empty() {
                 // A zero-area, finite BVH leaf is guaranteed to miss the
@@ -1542,7 +1663,7 @@ fn prepare_scene_geometry(
             Err(error)
                 if recover
                     && !glass.is_empty()
-                    && (error.code == ErrorCode::InvalidScene
+                    && (retained_separation::recoverable_optical_proof(&error)
                         || (error.code == ErrorCode::InvalidRequest && glass.iter().any(|g| g.straight_shadow))) =>
             {
                 retries += 1;
@@ -1934,6 +2055,11 @@ fn camera_window_aspect(
                 _ => {}
             }
         }
+        if let Some(g) = g
+            && let Some(parent) = nested_parent(glass, g)
+        {
+            planes[3][3] = (parent + 1) as f32;
+        }
         if let Some(g) = g.filter(|g| g.subsurface[0] > 0.0) {
             planes[4][1] = g.subsurface[0];
             planes[4][2] = g.subsurface[1];
@@ -1953,7 +2079,12 @@ fn camera_window_aspect(
     for value in aging.into_iter().flatten() {
         b.extend_from_slice(&value.to_le_bytes());
     }
-    for value in [shadow_slots[1], u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)), 0, 0] {
+    for value in [
+        shadow_slots[1],
+        u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),
+        u32::from(glass.iter().any(|g| nested_parent(glass, g).is_some())),
+        0,
+    ] {
         b.extend_from_slice(&value.to_le_bytes());
     }
     Ok(b)
@@ -2328,7 +2459,23 @@ impl ImageExecutor for Executor {
             if self.caustic.is_some() || !self.workload.maps_allowed() {
                 return Err(invalid("Penumbra planar maps are only admitted on experimental hosts with planar-map storage"));
             }
-            textured::validate(&self.gpu, maps, scene, request.camera.target, o, self.workload.atlas_for(maps))?
+            let policy = self.workload.atlas_for(maps);
+            let selected = textured::select_maps(&self.gpu, maps, scene, request.camera.target, o, policy, self.gpu.recovers_scene(), None)?;
+            let bytes =
+                selected.as_ref().map(|m| textured::validate(&self.gpu, m, scene, request.camera.target, o, policy)).transpose()?.unwrap_or(0);
+            let uncertain = selected.is_some()
+                && maps
+                    .bindings()
+                    .iter()
+                    .any(|b| b.metallic.is_some() && scene.meshes.get(b.body_index).and_then(|b| b.surface).is_some_and(is_opaque_dielectric));
+            if self.gpu.recovers_scene() && uncertain {
+                // A later decode-time refusal may change the selected
+                // atlas. Preserve the prior healthy-map budget when there
+                // is no such uncertainty; otherwise reserve the source bound.
+                bytes.max(maps.working_bytes()).max(crate::path::textures::atlas_plan(maps, scene.meshes.len(), true).compact_working_bytes(maps)?)
+            } else {
+                bytes
+            }
         } else {
             0
         };
@@ -2370,7 +2517,16 @@ impl ImageExecutor for Executor {
         cancel.check()?;
         let limits = self.admit(scene, request, o)?;
         if let Some(maps) = request.textures.as_deref() {
-            textured::certify_dielectric_metallic(maps, scene, cancel)?;
+            let _ = textured::select_maps(
+                &self.gpu,
+                maps,
+                scene,
+                request.camera.target,
+                o,
+                self.workload.atlas_for(maps),
+                self.gpu.recovers_scene(),
+                Some(cancel),
+            )?;
         }
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, request), request.camera.target, &self.gpu)?;
         let _ = self.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
@@ -2392,9 +2548,7 @@ impl ImageExecutor for Executor {
     }
     fn begin(&self, scene: ProductScene, request: ImageRequest, o: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         let limits = self.admit(&scene, &request, o)?;
-        if let Some(maps) = request.textures.as_deref() {
-            textured::certify_dielectric_metallic(maps, &scene, &cancel)?;
-        }
+
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let lights = self.gpu.pack_studio(&studio, &surface_emission::resolve(&scene, &request)?).map_err(|e| invalid(e.to_string()))?;
         let (mut geometry, mut glass) = prepare_scene_geometry(
@@ -2423,8 +2577,14 @@ impl ImageExecutor for Executor {
         let texture_data = request
             .textures
             .as_deref()
-            .map(|maps| textured::pack(&self.gpu, maps, scene.meshes.len(), request.camera.target, &cancel, self.workload.atlas_for(maps)))
-            .transpose()?;
+            .map(|maps| {
+                let policy = self.workload.atlas_for(maps);
+                let selected =
+                    textured::select_maps(&self.gpu, maps, &scene, request.camera.target, o, policy, self.gpu.recovers_scene(), Some(&cancel))?;
+                selected.as_ref().map(|m| textured::pack(&self.gpu, m, scene.meshes.len(), request.camera.target, &cancel, policy)).transpose()
+            })
+            .transpose()?
+            .flatten();
         let hdr = request.environment.as_deref().map(|source| hdr_environment::pack(source, &cancel)).transpose()?;
         drop(scene);
         cancel.check()?;
@@ -2572,6 +2732,58 @@ mod tests {
             "camera": {"target": [0,0,0], "yaw": 0.0, "pitch": 1.0, "distance": 30.0, "fov": 0.52}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn nested_box_clearance_rejects_touching_and_crossing() {
+        let lo = [-4.0; 3];
+        let hi = [4.0; 3];
+        assert!(nested_contains(lo, hi, [-2.0; 3], [2.0; 3]));
+        assert!(!nested_contains(lo, hi, [-4.0, -2.0, -2.0], [2.0; 3]));
+        assert!(!nested_contains(lo, hi, [-4.1, -2.0, -2.0], [2.0; 3]));
+        assert!(!nested_contains(lo, hi, [-3.9999, -2.0, -2.0], [2.0; 3]));
+        assert!(!nested_contains([-2.0; 3], [2.0; 3], lo, hi));
+        // At large coordinates the representational margin is larger.
+        assert!(!nested_contains([7990.0; 3], [8000.0; 3], [7990.005; 3], [7999.0; 3]));
+        assert!(nested_contains([7990.0; 3], [8000.0; 3], [7991.0; 3], [7999.0; 3]));
+    }
+
+    #[test]
+    fn nested_nearest_parent_is_independent_of_slot_order() {
+        fn box_at(body: usize, r: f32) -> OpticalVolume {
+            OpticalVolume {
+                body,
+                attenuation_ior: [0.0, 0.0, 0.0, 1.5],
+                eye: [0.0, 0.0, 40.0],
+                indices: [1.5; 3],
+                alpha: 0.0,
+                lo: [-r; 3],
+                hi: [r; 3],
+                prism_planes: None,
+                ideal_opaque_box: None,
+                ideal_contact_mode: 0,
+                rough_bond_material: None,
+                crossing_opaque_occurrence: None,
+                mesh: false,
+                straight_shadow: false,
+                finite_slab: false,
+                subsurface: [0.0; 2],
+                authored_large: false,
+                extended_placement: false,
+                tiled_placement: false,
+            }
+        }
+        let outer = box_at(4, 8.0);
+        let middle = box_at(2, 4.0);
+        let inner = box_at(9, 1.0);
+        for volumes in [[outer, middle, inner], [inner, outer, middle], [middle, inner, outer]] {
+            assert_eq!(nested_parent(&volumes, &inner), Some(2));
+            assert_eq!(nested_parent(&volumes, &middle), Some(4));
+            assert_eq!(nested_parent(&volumes, &outer), None);
+        }
+        let mesh = OpticalVolume { mesh: true, ..middle };
+        assert_eq!(nested_parent(&[outer, mesh, inner], &inner), Some(4));
+        assert_eq!(nested_parent(&[outer, mesh, inner], &mesh), None);
     }
 
     #[test]

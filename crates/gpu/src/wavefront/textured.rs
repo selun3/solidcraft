@@ -99,6 +99,80 @@ pub(super) fn validate(
     if compact { plan.compact_working_bytes(maps) } else { Ok(maps.working_bytes()) }
 }
 
+// Filter only the immutable render copy. Preserve the document's bindings,
+// and never turn cancellation or allocation failures into a material fallback.
+// Admission reserves the complete source working-set bound, since decode-time
+// rejection can admit a later compatible atlas entry.
+pub(super) fn select_maps(
+    gpu: &Device,
+    maps: &RuntimeTextures,
+    scene: &ProductScene,
+    origin: Vec3,
+    options: JobOptions,
+    policy: AtlasPolicy,
+    recover: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<RuntimeTextures>> {
+    let certify = |m: &RuntimeTextures| -> Result<()> {
+        if let Some(cancel) = cancel {
+            certify_dielectric_metallic(m, scene, cancel)?;
+        }
+        Ok(())
+    };
+    let acceptable = |e: &solidcraft_render::job::JobError| {
+        matches!(e.code, solidcraft_render::job::ErrorCode::InvalidRequest | solidcraft_render::job::ErrorCode::InvalidScene)
+    };
+    match validate(gpu, maps, scene, origin, options, policy).and_then(|_| certify(maps)) {
+        Ok(()) => return Ok(Some(maps.clone())),
+        Err(e) if recover && acceptable(&e) => log::warn!("Penumbra texture recovery: {}", e.message),
+        Err(e) => return Err(e),
+    }
+    let mut retained = Vec::new();
+    for binding in maps.bindings() {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        // Preserve healthy base/normal maps when only the PBR role fails.
+        let mut candidate = binding.clone();
+        let mut accepted = None;
+        for simplify in [false, true] {
+            if simplify {
+                candidate.metallic = None;
+                candidate.roughness = None;
+            }
+            if candidate.base_color.is_none() && candidate.normal.is_none() && candidate.metallic.is_none() && candidate.roughness.is_none() {
+                break;
+            }
+            let one = RuntimeTextures::new(vec![candidate.clone()])?.with_filtering(maps.filtering());
+            match validate(gpu, &one, scene, origin, options, policy).and_then(|_| certify(&one)) {
+                Ok(()) => {
+                    accepted = Some(candidate.clone());
+                    break;
+                }
+                Err(e) if acceptable(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(binding) = accepted else {
+            log::warn!("Penumbra omitted incompatible map binding for {}", binding.body_name);
+            continue;
+        };
+        // Keep a stable prefix of compatible bindings inside the original
+        // atlas budget. Never reorder or accidentally bind a map to a new body.
+        retained.push(binding);
+        let trial = RuntimeTextures::new(retained.clone())?.with_filtering(maps.filtering());
+        match validate(gpu, &trial, scene, origin, options, policy) {
+            Ok(_) => {}
+            Err(e) if acceptable(&e) => {
+                let dropped = retained.pop().unwrap();
+                log::warn!("Penumbra omitted map atlas entry for {}", dropped.body_name);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if retained.is_empty() { Ok(None) } else { Ok(Some(RuntimeTextures::new(retained)?.with_filtering(maps.filtering()))) }
+}
+
 /// Check/Start both validate the one immutable content/role/policy identity
 /// before doing transport. Use actual decoded values, not a catalog whitelist.
 pub(super) fn certify_dielectric_metallic(maps: &RuntimeTextures, scene: &ProductScene, cancel: &CancelToken) -> Result<()> {
