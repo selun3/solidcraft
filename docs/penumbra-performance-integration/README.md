@@ -98,6 +98,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Follow-up and qualification](../penumbra-scanline-layout/README.md): exact layout hits/refits now share the bounded parallel serializer. Isolated CPU suite 12 passed; four timing benchmarks remain unexecuted in this round. No new switch or native claim.
 
+## Native four-arm sequence qualification
+
+[Report and raw aggregate receipts](../penumbra-four-arm/README.md): compare exact base/cache/parallel/both, separate startup, preparation, trace waits and complete frame/encode. 28 native measured arms, 496 exact file comparisons and four matching synthetic MP4s. Parallel-only advanced; combined regressed versus it. Recent-pose correction remains separate. Adaptive subset of the full planned matrix, not a production 4K or application export qualification.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.

@@ -1,0 +1,28 @@
+{
+  "source": "7cb27c321310fce2d6564e86e2b85ead87e51e8c",
+  "implementation": "57432613fc9a44e2155faffc6e78af4c53ba4c76",
+  "binary_sha256": "68b8e803382b0b529f18d5d30b4723b5f3af1e9bcf01f6213b9454163a5f93c9",
+  "frames": 8,
+  "width": 128,
+  "samples": 8,
+  "cycles": 2,
+  "orders": [
+    [
+      "base",
+      "cache",
+      "both",
+      "parallel"
+    ],
+    [
+      "parallel",
+      "both",
+      "cache",
+      "base"
+    ]
+  ],
+  "fixtures": [
+    "motion",
+    "repeat"
+  ],
+  "encode": false
+}

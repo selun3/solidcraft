@@ -149,6 +149,10 @@ byte-identical and is not promoted.
 
 [Scanline layout follow-up](../penumbra-scanline-layout/README.md): reuse the same bounded parallel pool for exact cache hits and certified refits, encoding the current capture directly in the retained order. Actual-source isolated suite 12 passed, 4 timing benchmarks ignored. New indexed benchmark plans 96 samples; no speed claim while shared build lane occupied and memory pressure elevated. Native matrix remains 1,152 planned processes.
 
+## Four-arm native sequence study (2026-12-15)
+
+[Exact pinned results](../penumbra-four-arm/README.md): 28 measured native arms, 496 exact PNG/EXR file comparisons, actual route and cache counters, 4 exact H.264 outputs. Published implementation 5743261, instrumented source 7cb27c3. At 128x96, warm parallel-only -35.38% motion / -33.94% repeated poses, both -31.21% / -31.66%; cache alone -17.03% / -18.70%, with one build and seven refits but zero hits, including repeated moved poses. Parallel-only expanded at 320x240 -16.93% / -16.28%; optical 256x192 -10.33%. Retain separate local recent-pose correction as unqualified on this head. Full application exporter, representative 4K, full matrix, pinned full workspace and CI pending. No defaults or installed release changed.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,
