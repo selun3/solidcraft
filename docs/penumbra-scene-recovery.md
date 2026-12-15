@@ -76,3 +76,37 @@ fallback. These are acceptance assertions, not a report of execution.
 Static WGSL and isolated helper validation do not qualify the native
 renderer. Keep the candidate in draft until a fresh exact-head build, all
 CPU/native cases, healthy-scene parity, combined animation, and CI pass.
+
+## Native six-line qualification and arbitrary-shell research (2026-12-15)
+
+Andromeda RX 9070 XT, Vulkan/RADV, offline Rust 1.99.1 CI-profile library
+build and direct linkage of the committed public witness against Cargo's
+reported rlibs. Both scales completed all 38 renders (19 per scale).
+Eight strict preflight negative controls, 24 exact PNG/EXR byte comparisons,
+and 18 analytic RGB channel assertions passed. The index-matched nested
+box absorption check is not an unequal-IOR/TIR proof. The five glass/metal
+poses per scale include separated, touching and penetrating states; only
+repeated-pose equality is asserted, not perceptual continuity between
+different poses.
+
+- Executable SHA-256:
+  `00d60735410184bec2026c48101ed9e96792234c91ea8774ead0d5868e40e5d8`.
+- Tested source: parent 39d07e2f9b0899204e278b2f91d3b233aea5f64e
+  plus retained-separation diff SHA-256
+  `bfe8615c2dd53030d2e492cd7a41660f64a7e6ccad8782c5c6673472b147ed19`.
+- All 11 real optical-components/retained-separation CPU module tests
+  passed, zero skipped. Standalone harness imports the actual modules and
+  existing Cargo-built geometry/render/robust dependencies; only unused
+  packed-renderer record types are minimal scaffolding.
+- New qualification functions certify both shells' clearance and exact
+  connected-component membership, and determine the immediate parent from
+  a complete laminar relation graph. Tests cover containment in both
+  directions, separate shells with overlapping AABBs, near contact,
+  penetration, disconnected subjects, cancellation, reversed pair order,
+  missing/duplicate relations, inconsistent transitivity and cycles.
+  These helpers are **not wired into runtime mesh admission**. The production
+  nested path remains limited to certified analytic boxes.
+- Shader source unchanged from the 12 validated compositions at 39d07e2.
+  Full repository CI, full Rust suite, native unequal-IOR and arbitrary
+  nested mesh transport, large unfiltered holdout, perceptual continuity,
+  and combined-lane installation remain pending.

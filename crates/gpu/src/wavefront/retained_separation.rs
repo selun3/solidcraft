@@ -66,6 +66,15 @@ pub(super) fn certify_pair(
     budget: &mut SeparationBudget,
     cancel: &CancelToken,
 ) -> Result<()> {
+    certify_clearance(a, b, clearance, budget, cancel)?;
+    outside(a, b, &mut budget.membership, cancel)?;
+    if both_shells {
+        outside(b, a, &mut budget.membership, cancel)?;
+    }
+    Ok(())
+}
+
+fn certify_clearance(a: &[Triangle], b: &[Triangle], clearance: f64, budget: &mut SeparationBudget, cancel: &CancelToken) -> Result<()> {
     let load = |i: usize| b.get(i).map(|t| t.map(v));
     let mut index = ContactIndex::new(b.len())?;
     while !index.step(load, cancel)? {}
@@ -95,11 +104,93 @@ pub(super) fn certify_pair(
             }
         }
     }
-    outside(a, b, &mut budget.membership, cancel)?;
-    if both_shells {
-        outside(b, a, &mut budget.membership, cancel)?;
-    }
     Ok(())
+}
+
+/// Qualification only: both inputs must already be individually certified,
+/// connected, outward closed shells in their exact uploaded coordinates.
+/// An AABB overlap is never a containment proof. Clearance and exact parity
+/// membership are jointly required; mixed/disconnected witnesses abstain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "nested mesh qualification; not yet admitted by the production tracer")]
+pub(super) enum ShellRelation {
+    Separate,
+    AContainsB,
+    BContainsA,
+}
+
+#[allow(dead_code, reason = "nested mesh qualification; not yet admitted by the production tracer")]
+pub(super) fn certify_relation(
+    a: &[Triangle],
+    b: &[Triangle],
+    clearance: f64,
+    budget: &mut SeparationBudget,
+    cancel: &CancelToken,
+) -> Result<ShellRelation> {
+    if !clearance.is_finite() || clearance < MIN_CLEARANCE {
+        return Err(scene_error("invalid retained shell clearance"));
+    }
+    cancel.check()?;
+    certify_clearance(a, b, clearance, budget, cancel)?;
+    let ab = component_membership(a, b, &mut budget.membership, cancel)?;
+    let ba = component_membership(b, a, &mut budget.membership, cancel)?;
+    let inside = |r: super::optical_components::ComponentMembership| match (r.inside, r.outside, r.unresolved) {
+        (1, 0, 0) => Ok(true),
+        (0, 1, 0) => Ok(false),
+        _ => Err(scene_error("nested optical proof requires one resolved connected component per shell")),
+    };
+    match (inside(ab)?, inside(ba)?) {
+        (false, false) => Ok(ShellRelation::Separate),
+        (true, false) => Ok(ShellRelation::AContainsB),
+        (false, true) => Ok(ShellRelation::BContainsA),
+        (true, true) => Err(scene_error("contradictory optical containment")),
+    }
+}
+
+/// Parent selection uses the proven relation graph, not AABB size or
+/// traversal order. The caller must supply all unordered pair relations.
+/// Return a parent index for each shell (None is air).
+#[allow(dead_code, reason = "nested mesh qualification; not yet admitted by the production tracer")]
+pub(super) fn containment_parents(count: usize, relations: &[(usize, usize, ShellRelation)]) -> Result<Vec<Option<usize>>> {
+    if count > 64 || relations.len() != count.saturating_mul(count.saturating_sub(1)) / 2 {
+        return Err(scene_error("incomplete or oversized nested optical relation graph"));
+    }
+    let mut contains = [0u64; 64];
+    let mut seen = [0u64; 64];
+    for &(a, b, relation) in relations {
+        if a >= count || b >= count || a == b || seen[a] & (1u64 << b) != 0 {
+            return Err(scene_error("duplicate or invalid nested optical relation"));
+        }
+        seen[a] |= 1u64 << b;
+        seen[b] |= 1u64 << a;
+        match relation {
+            ShellRelation::Separate => (),
+            ShellRelation::AContainsB => contains[a] |= 1u64 << b,
+            ShellRelation::BContainsA => contains[b] |= 1u64 << a,
+        }
+    }
+    // A valid strict containment order is transitive, irreflexive, and
+    // all containers of any child form a chain (laminar family).
+    for a in 0..count {
+        for b in 0..count {
+            if contains[a] & (1u64 << b) != 0 && (contains[b] & (1u64 << a) != 0 || contains[b] & !contains[a] != 0) {
+                return Err(scene_error("inconsistent nested optical transitivity"));
+            }
+        }
+    }
+    let mut parents = vec![None; count];
+    for child in 0..count {
+        let containers: Vec<_> = (0..count).filter(|&p| contains[p] & (1u64 << child) != 0).collect();
+        for &a in &containers {
+            for &b in &containers {
+                if a != b && (contains[a] & (1u64 << b)) == 0 && (contains[b] & (1u64 << a)) == 0 {
+                    return Err(scene_error("incomparable nested optical parents"));
+                }
+            }
+        }
+        parents[child] = containers.into_iter().min_by_key(|&p| contains[p].count_ones());
+    }
+    Ok(parents)
 }
 
 pub(super) fn clearance_if_close((alo, ahi): ([f64; 3], [f64; 3]), (blo, bhi): ([f64; 3], [f64; 3])) -> Option<f64> {
@@ -234,6 +325,53 @@ mod tests {
         // surface ever entering the glass. It is not treated as a medium.
         certify_pair(&tetra(1.0, 0.01), &a, false, MIN_CLEARANCE, &mut SeparationBudget::default(), &c).unwrap();
     }
+    #[test]
+    fn nested_relation_requires_clearance_and_bidirectional_membership() {
+        let c = CancelToken::default();
+        let a = tetra(0.0, 1.0);
+        let b = tetra(1.0, 0.1);
+        let far = tetra(3.0, 0.1); // overlapping AABBs but disjoint shells
+        let relation = |a: &[Triangle], b: &[Triangle]| certify_relation(a, b, MIN_CLEARANCE, &mut SeparationBudget::default(), &c);
+        assert_eq!(relation(&a, &b).unwrap(), ShellRelation::AContainsB);
+        assert_eq!(relation(&b, &a).unwrap(), ShellRelation::BContainsA);
+        assert_eq!(relation(&a, &far).unwrap(), ShellRelation::Separate);
+        assert!(relation(&a, &tetra(2.4, 0.1)).is_err());
+        assert!(relation(&a, &tetra(8.0 / 3.0 + 0.0001, 0.1)).is_err());
+        let mut disconnected = b.to_vec();
+        disconnected.extend(far);
+        assert!(relation(&a, &disconnected).is_err());
+        c.cancel();
+        assert_eq!(relation(&a, &b).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn nested_graph_uses_proven_immediate_parent_not_input_order() {
+        use ShellRelation::*;
+        let relations = [(0, 1, AContainsB), (0, 2, AContainsB), (0, 3, Separate), (1, 2, AContainsB), (1, 3, Separate), (2, 3, Separate)];
+        assert_eq!(containment_parents(4, &relations).unwrap(), vec![None, Some(0), Some(1), None]);
+        let reversed = relations
+            .into_iter()
+            .rev()
+            .map(|(a, b, r)| {
+                (
+                    b,
+                    a,
+                    match r {
+                        AContainsB => BContainsA,
+                        BContainsA => AContainsB,
+                        Separate => Separate,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(containment_parents(4, &reversed).unwrap(), vec![None, Some(0), Some(1), None]);
+        assert!(containment_parents(3, &[(0, 1, AContainsB), (1, 2, AContainsB), (0, 2, Separate)]).is_err());
+        assert!(containment_parents(3, &[(0, 1, AContainsB), (0, 2, Separate), (1, 2, BContainsA)]).is_err());
+        assert!(containment_parents(3, &[(0, 1, AContainsB), (1, 2, AContainsB), (0, 2, BContainsA)]).is_err());
+        assert!(containment_parents(3, &[(0, 1, AContainsB), (0, 1, AContainsB), (1, 2, AContainsB)]).is_err());
+        assert!(containment_parents(2, &[]).is_err());
+    }
+
     #[test]
     fn membership_budget_is_shared_across_disjoint_pairs_and_shell_directions() {
         let a = tetra(0.0, 1.0);
