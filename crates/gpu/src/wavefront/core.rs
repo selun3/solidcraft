@@ -536,6 +536,8 @@ mod gpu_timestamps;
 mod sparse_tail;
 #[path = "threaded_bvh.rs"]
 mod threaded_bvh;
+#[path = "traversal_specialization.rs"]
+mod traversal_specialization;
 
 pub(super) struct Device {
     importance_lights: bool,
@@ -912,6 +914,7 @@ pub(super) struct Run {
     batch_limit: u32,
     timestamp_profile: Option<gpu_timestamps::Profile>,
     sparse_tail: Option<sparse_tail::SparseTail>,
+    opaque_trace: bool,
     pub(super) sample: u32,
 }
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
@@ -945,6 +948,10 @@ impl Run {
         gpu.ensure_available()?;
         let device = &gpu.device;
         let triangle_count = geometry.len();
+        let opaque_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OPAQUE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && caustic_data.is_none()
+            && traversal_specialization::opaque_camera(&camera)
+            && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0);
         let (geo, mut node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
@@ -1046,14 +1053,39 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
+        let mut threaded_active = false;
         let source = if gpu.threaded_bvh
             && let Some(rewritten) = threaded_bvh::shader(&source)
             && let Some(converted) = threaded_bvh::convert(&node, triangle_count)
         {
             node = converted;
+            threaded_active = true;
             gpu.threaded_conversions.fetch_add(1, Ordering::Relaxed);
             log::debug!("Penumbra canonical threaded BVH active");
             std::borrow::Cow::Owned(rewritten)
+        } else {
+            source
+        };
+        let mut opaque_trace = false;
+        let source = if threaded_active
+            && opaque_requested
+            && let Some(specialized) = traversal_specialization::opaque_shader(&source)
+        {
+            opaque_trace = true;
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,opaque_trace");
+            }
+            std::borrow::Cow::Owned(specialized)
+        } else {
+            source
+        };
+        let source = if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_UNROLLED_SLABS").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && let Some(specialized) = traversal_specialization::unrolled_slabs(&source)
+        {
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,unrolled_slabs");
+            }
+            std::borrow::Cow::Owned(specialized)
         } else {
             source
         };
@@ -1149,6 +1181,7 @@ impl Run {
             batch_limit,
             timestamp_profile,
             sparse_tail,
+            opaque_trace,
             sample: 0,
         })
     }
@@ -1181,6 +1214,9 @@ impl Run {
         self.gpu.ensure_available()?;
         if self.adaptive.is_some() || pixels == 0 || u64::from(pixels) * 16 > self.film_bytes || camera.len() as u64 != self.params.size() {
             return Err("invalid wavefront tile reset".into());
+        }
+        if self.opaque_trace && !traversal_specialization::opaque_camera(camera) {
+            return Err("optical camera cannot reuse an opaque-specialized pipeline".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.film, 0, None);
