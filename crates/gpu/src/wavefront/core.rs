@@ -847,7 +847,7 @@ impl Run {
         } else {
             source
         };
-        let source = if aging {
+        let source: std::borrow::Cow<'_, str> = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
             if !source.contains(switch) {
                 return Err("missing aging support switch".into());
