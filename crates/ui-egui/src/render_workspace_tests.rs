@@ -7307,6 +7307,29 @@ fn output_viewer_copy_uses_retained_final_pixels_and_refuses_missing_or_oversize
     assert_eq!(undo, h.app.session.undo.len());
 }
 
+#[test]
+fn render_progress_distinguishes_pause_acknowledgement_and_terminal_phases() {
+    use solidcraft_engine::render::job::Phase;
+    for (phase, key) in [
+        (Phase::Queued, "render.image_queued"),
+        (Phase::Preparing, "render.image_preparing"),
+        (Phase::Running, "render.image_running"),
+        (Phase::Encoding, "render.image_encoding"),
+    ] {
+        assert_eq!(progress_phase_key(phase, false, false), Some(key));
+        assert_eq!(progress_phase_key(phase, true, false), Some("render.image_pausing"));
+        assert_eq!(progress_phase_key(phase, true, true), Some("render.image_paused"));
+    }
+    for requested in [false, true] {
+        for parked in [false, true] {
+            assert_eq!(progress_phase_key(Phase::Cancelling, requested, parked), Some("render.image_cancelling"));
+            for phase in [Phase::Cancelled, Phase::Completed, Phase::Failed] {
+                assert_eq!(progress_phase_key(phase, requested, parked), None);
+            }
+        }
+    }
+}
+
 /// #11222: during a render, Cancel keeps its whole label below and from 10 %. A name that fits
 /// is shown whole as the percentage grows; a long one is cut instead, and the row stays in the canvas.
 /// In a window too narrow for the row, Cancel still shows whole.

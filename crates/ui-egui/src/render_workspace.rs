@@ -4290,7 +4290,7 @@ pub(crate) fn show_shader_preparation(app: &mut SolveApp, ctx: &egui::Context) -
         return false;
     };
     let Ok(status) = handle.status() else { return false };
-    if status.progress.phase != Phase::Preparing || status.resolved.executor.as_str() != "gpu-path" {
+    if status.progress.phase != Phase::Preparing || status.pause_requested || status.resolved.executor.as_str() != "gpu-path" {
         return false;
     }
     let mut cancel = false;
@@ -4313,6 +4313,22 @@ pub(crate) fn show_shader_preparation(app: &mut SolveApp, ctx: &egui::Context) -
     true
 }
 
+/// A phase describes work, while pause acknowledgement describes whether it is
+/// actually parked. Never infer a pause from an unchanged sample count.
+fn progress_phase_key(phase: solidcraft_engine::render::job::Phase, pause_requested: bool, paused: bool) -> Option<&'static str> {
+    use solidcraft_engine::render::job::Phase;
+    match phase {
+        Phase::Cancelled | Phase::Completed | Phase::Failed => None,
+        Phase::Cancelling => Some("render.image_cancelling"),
+        _ if paused => Some("render.image_paused"),
+        _ if pause_requested => Some("render.image_pausing"),
+        Phase::Queued => Some("render.image_queued"),
+        Phase::Preparing => Some("render.image_preparing"),
+        Phase::Running => Some("render.image_running"),
+        Phase::Encoding => Some("render.image_encoding"),
+    }
+}
+
 /// `key` names the row's scenario handles (`ui_kit::progress_action`).
 pub(crate) fn progress_pill(app: &mut SolveApp, ui: &mut egui::Ui, key: &str) -> bool {
     if prepare::progress(app, ui) {
@@ -4333,19 +4349,24 @@ pub(crate) fn progress_pill(app: &mut SolveApp, ui: &mut egui::Ui, key: &str) ->
     let Some(job) = app.render_workspace.view.job else {
         return false;
     };
-    let Ok(status) = app.session.execute("render.status", &json!({"job":job})) else {
+    let Ok(handle) = app.session.render_job_handle(job) else {
         return false;
     };
-    let phase = status["progress"]["phase"].as_str().unwrap_or("unknown");
-    if !matches!(phase, "queued" | "preparing" | "running" | "encoding" | "cancelling") {
+    let Ok(status) = handle.status() else {
         return false;
-    }
-    let done = status["progress"]["done"].as_u64().unwrap_or(0);
-    let total = status["progress"]["total"].as_u64().unwrap_or(1).max(1);
-    let fraction = (done as f64 / total as f64).clamp(0.0, 1.0) as f32;
-    let phase_key = format!("render.image_{phase}");
+    };
+    let Some(phase_key) = progress_phase_key(status.progress.phase, status.pause_requested, status.paused) else {
+        return false;
+    };
+    let fraction = (status.progress.done as f64 / status.progress.total.max(1) as f64).clamp(0.0, 1.0) as f32;
     let name = app.render_workspace.view.job_shot.as_ref().unwrap_or(&app.render_workspace.view.name).clone();
-    let message = format!("· {} · {:.0}%", app.tr_by_id(&phase_key), fraction * 100.0);
+    let label = app.tr_by_id(phase_key);
+    // Preparation and queueing do not have a meaningful image completion ratio.
+    let message = if status.progress.phase == solidcraft_engine::render::job::Phase::Running && status.progress.total != 0 {
+        format!("· {label} · {:.0}%", fraction * 100.0)
+    } else {
+        format!("· {label}")
+    };
     let cancel = crate::ui_kit::progress_action(ui, key, &name, &message, fraction, app.tr_label("Cancel"));
     crate::scenario::publish_target("render:progress-cancel", cancel.rect);
     if cancel.clicked() {
