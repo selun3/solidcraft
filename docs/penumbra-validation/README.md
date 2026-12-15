@@ -26,7 +26,7 @@ For actual execution, independently verify the expected full SHA from
 Dot rather than treating an arbitrary current checkout as qualified.
 The runner refuses dirty or mismatched HEAD, missing existing target,
 existing receipt directory, unavailable shared locks, insufficient RAM
-or disk and a busy/mismatched Radeon. It acquires build, software-render,
+or disk, elevated full memory PSI (avg10 > 0.25%) and a busy/mismatched Radeon. It acquires build, software-render,
 Radeon validation, GPU-exclusive and independent compile locks without
 waiting, holds them while running, and stops on first failure or parity
 mismatch. It uses hardware/forced RADV or software/forced lavapipe;
@@ -38,7 +38,7 @@ The runner uses a fresh Python resource wrapper (no GNU time dependency); succes
 tests (record filtered/ignored/skipped explicitly), builds selected
 examples on the existing target, and runs each candidate in A/B/B/A
 order with fresh processes. It clears experimental settings and sets
-only the intended six options. Default driver cache is shared per
+only the intended seven options. Default driver cache is shared per
 comparison; use --cache-mode fresh for independent disk-cache arms.
 Driver in-process cache, first device startup and warmed frame costs
 are different things; report separately. Save process wall time,
@@ -58,15 +58,16 @@ filesystem paths or sensitive document information.
 | Stress | 16 | — | UHD host, 4K/8K 2x raw scanlines, dense 4K admission/render |
 | Threaded | 104 | 88 | Canonical stackless alone and with the original four options |
 | Resident | 16 | 16 | Geometry residency alone and all six on both scanline fixtures |
-| Total | 604 | 516 | 1,120 native example processes per selected cache mode |
+| Layout | 16 | 16 | CPU layout residency alone and all seven on both scanline fixtures |
+| Total | 620 | 532 | 1,152 native example processes per selected cache mode |
 
-The total includes repeated reference arms, not 1,120 distinct scenes
+The total includes repeated reference arms, not 1,152 distinct scenes
 or passed checks. Start with smoke; stop if it fails. Run matrix next,
-then targeted factorial, threaded, resident and stress. Do not launch all stages in parallel.
+then targeted factorial, threaded, resident, layout and stress. Do not launch all stages in parallel.
 Use fresh-cache repeats for representative pairs, not as evidence of
 warm speedup. The factorial varies parallel CPU off/on, pipeline cache
-off/on, samples per wait 1/2/4, atlas off/on, with threaded and geometry residency off. It uses the 66,048-triangle
-mapped sequence so all four switches have an opportunity to engage. The threaded stage covers the matrix fixtures with the threaded route alone and combined. The resident stage exercises the two sequential scanline fixtures only; application-host jobs cannot activate that cache.
+off/on, samples per wait 1/2/4, atlas off/on, with threaded, geometry and CPU layout residency off. It uses the 66,048-triangle
+mapped sequence so all four switches have an opportunity to engage. The threaded stage covers the matrix fixtures with the threaded route alone and combined. The resident and layout stages exercise the two sequential scanline fixtures only; application-host jobs cannot activate those expanded caches.
 Record actual route activation/counters; if an option bypasses, mark
 that cell as fallback rather than qualifying its fast path.
 
@@ -92,7 +93,7 @@ Cases use existing public synthetic fixtures:
 | --- | --- |
 | Build and static | repository CI command, full GPU/render/engine tests, rustfmt, clippy, pinned Cargo.lock; optional shader variants including HDRI + atlas, aging, caustic fixture/adaptive, mixed optical; fail on unsupported capability unless expected refusal |
 | Precision | relative subnormal arithmetic, signed zero, edge/vertex hits, coincident surfaces, microgaps, dielectric contacts, reflected and transmitted shadows, nested/absorbing media and dispersion; exact primitive/occurrence/material and hit distance, no missing pixels or diagnostics |
-| Geometry admission | empty/degenerate input, 8,192 cache boundary, 65,535/65,536/65,537 parallel boundary, 150k, 0.73M, 1.25M, 2.26M synthetic triangles, device storage/address limits, high supersampling, host pool under concurrent jobs, allocated bytes and expected rejection |
+| Geometry admission | empty/degenerate input, 8,192 ordinary cache boundary, 131,072 expanded scanline boundary, 65,535/65,536/65,537 parallel boundary, 150k, 0.73M, 1.25M, 2.26M synthetic triangles, device storage/address limits, high supersampling, host pool under concurrent jobs, allocated bytes and expected rejection |
 | Cache invalidation | identical capture, changed appearance/normals, tie changes, signed-zero/nonfinite geometry, topology/add/remove/reorder, camera-relative origin, changed atlas length/alignment/capacity, texture/HDR switch, shader source/binding change, device retirement and reopen |
 | Pipeline & memory | cold/warm device creation, variant churn, two simultaneous hosts/jobs with independent buffers, one-entry eviction, process peak RSS and device-wide VRAM, repeated 100+ frame sequence; retained allocation plateau, no extra unaccounted pool credits |
 | Batches | 1/2/4 at spp 1,2,3,4,11,12,13,16,32,64,128; depth 1,2,4,8,16; progressive checkpoints, adaptive fallback, exact ordinal/film/alpha, no stale samples after tile reset; time to first preview and pause/cancel acknowledgement, 30 s batch timeout and failure recovery |

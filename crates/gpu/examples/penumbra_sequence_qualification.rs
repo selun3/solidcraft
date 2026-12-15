@@ -207,6 +207,7 @@ fn main() -> R<()> {
     let first = render(Some(&mut session), &s0, &mapped, mapped_options, mapped_plan, &out.join("atlas-first.exr"))?;
     let stats_first = session.atlas_stats();
     let geometry_first = session.geometry_stats();
+    let layout_first = session.layout_stats();
     assert_eq!(render(Some(&mut session), &s0, &mapped, mapped_options, mapped_plan, &out.join("atlas-repeat.exr"))?, first);
     if let Some(first) = stats_first {
         let repeated = session.atlas_stats().ok_or("atlas stats absent")?;
@@ -223,6 +224,13 @@ fn main() -> R<()> {
             assert_eq!(after.reused_buffers, before.reused_buffers + 1);
         }
         println!("geometry exact repeat: zero additional logical upload bytes");
+    }
+    if let Some(first) = layout_first {
+        let repeated = session.layout_stats().ok_or("layout stats absent")?;
+        assert_eq!(first.bvh_builds, repeated.bvh_builds);
+        assert_eq!(first.layout_hits + 1, repeated.layout_hits);
+        assert!(repeated.retained_bytes > 0 && repeated.retained_bytes <= 12 << 20);
+        println!("layout exact repeat: zero additional BVH builds; retained bytes={}", repeated.retained_bytes);
     }
     mapped.camera.target = Vec3::new(1., 0., 0.);
     mapped.textures = Some(mapped_texture(40)?);
@@ -245,6 +253,9 @@ fn main() -> R<()> {
         let delta = changed.triangles.uploaded_bytes + changed.bvh.uploaded_bytes - first.triangles.uploaded_bytes - first.bvh.uploaded_bytes;
         assert!(delta > 0);
         println!("geometry logical changed bytes={delta}");
+    }
+    if let Some(layout) = session.layout_stats() {
+        println!("layout final builds={} hits={} refits={} bypasses={}", layout.bvh_builds, layout.layout_hits, layout.refits, layout.bypasses);
     }
     let conversions = session.threaded_conversions();
     let enabled = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").as_deref() == Some(std::ffi::OsStr::new("1"));

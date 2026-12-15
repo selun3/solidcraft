@@ -27,28 +27,33 @@ FLAGS = (
     "SOLIDCRAFT_EXPERIMENTAL_SCANLINE_ATLAS",
     "SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH",
     "SOLIDCRAFT_EXPERIMENTAL_SCANLINE_GEOMETRY",
+    "SOLIDCRAFT_EXPERIMENTAL_SCANLINE_LAYOUT",
 )
-BASE = (0, 0, 1, 0, 0, 0)
-ALL4 = (1, 1, 4, 1, 0, 0)
-THREADED = (0, 0, 1, 0, 1, 0)
-ALL5 = (1, 1, 4, 1, 1, 0)
-GEOMETRY = (0, 0, 1, 0, 0, 1)
-ALL6 = (1, 1, 4, 1, 1, 1)
+BASE = (0, 0, 1, 0, 0, 0, 0)
+ALL4 = (1, 1, 4, 1, 0, 0, 0)
+THREADED = (0, 0, 1, 0, 1, 0, 0)
+ALL5 = (1, 1, 4, 1, 1, 0, 0)
+GEOMETRY = (0, 0, 1, 0, 0, 1, 0)
+ALL6 = (1, 1, 4, 1, 1, 1, 0)
+LAYOUT = (0, 0, 1, 0, 0, 0, 1)
+ALL7 = (1, 1, 4, 1, 1, 1, 1)
 IMAGE_EXTS = {".png", ".exr", ".rgba"}
 
 def profile_name(p):
-    return "p%d-c%d-b%d-a%d-t%d-g%d" % p
+    return "p%d-c%d-b%d-a%d-t%d-g%d-l%d" % p
 
 def configurations(stage):
     if stage in ("smoke", "stress"):
         return [ALL4]
     if stage == "matrix":
-        return [(1,0,1,0,0,0),(0,1,1,0,0,0),(0,0,2,0,0,0),(0,0,4,0,0,0),(0,0,1,1,0,0),(1,1,2,1,0,0),ALL4]
+        return [(1,0,1,0,0,0,0),(0,1,1,0,0,0,0),(0,0,2,0,0,0,0),(0,0,4,0,0,0,0),(0,0,1,1,0,0,0),(1,1,2,1,0,0,0),ALL4]
     if stage == "threaded":
         return [THREADED,ALL5]
     if stage == "resident":
         return [GEOMETRY,ALL6]
-    return [p for p in itertools.product((0,1),(0,1),(1,2,4),(0,1),(0,),(0,)) if p != BASE]
+    if stage == "layout":
+        return [LAYOUT,ALL7]
+    return [p for p in itertools.product((0,1),(0,1),(1,2,4),(0,1),(0,),(0,),(0,)) if p != BASE]
 
 def cases(stage, backend):
     # (name, example, args after output dir, output expectation, env overrides)
@@ -61,7 +66,7 @@ def cases(stage, backend):
         return base
     if stage == "factorial":
         return [("sequence-dense","penumbra_sequence_qualification",["dense"],True,{})]
-    if stage == "resident":
+    if stage in ("resident","layout"):
         return [base[0],("sequence-dense","penumbra_sequence_qualification",["dense"],True,{})]
     if stage in ("matrix","threaded"):
         base += [
@@ -140,6 +145,13 @@ def admit(backend, out):
     available=int(next(line.split()[1] for line in memory.splitlines() if line.startswith("MemAvailable:")))
     if available < 40*1024*1024:
         raise RuntimeError("less than 40 GiB available RAM; defer")
+    pressure = Path("/proc/pressure/memory")
+    if pressure.is_file():
+        full = next((line for line in pressure.read_text().splitlines() if line.startswith("full ")), None)
+        if full is not None:
+            avg10 = float(next(part.split("=")[1] for part in full.split() if part.startswith("avg10=")))
+            if avg10 > 0.25:
+                raise RuntimeError(f"memory full PSI avg10={avg10:.2f}%; defer")
     if shutil.disk_usage(out.parent).free < 30*(1<<30):
         raise RuntimeError("less than 30 GiB free disk; defer")
     if backend=="hardware":
@@ -200,7 +212,7 @@ def build_args(examples):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage",choices=("smoke","matrix","factorial","stress","threaded","resident"),default="smoke")
+    parser.add_argument("--stage",choices=("smoke","matrix","factorial","stress","threaded","resident","layout"),default="smoke")
     parser.add_argument("--backend",choices=("hardware","software"),default="hardware")
     parser.add_argument("--execute",action="store_true",help="explicit admission; default is dry run")
     parser.add_argument("--expected-head")

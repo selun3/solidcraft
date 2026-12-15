@@ -212,9 +212,15 @@ pub struct LayoutStats {
     pub tree_buffers_prepared: u64,
     pub retained_bytes: usize,
 }
-#[derive(Default)]
 pub struct LayoutCache {
     state: Mutex<LayoutState>,
+    max_triangles: usize,
+    max_bytes: usize,
+}
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self { state: Mutex::default(), max_triangles: LAYOUT_TRIANGLES, max_bytes: LAYOUT_BYTES }
+    }
 }
 #[derive(Default)]
 struct LayoutState {
@@ -338,12 +344,22 @@ fn refit_same_splits(entry: &LayoutEntry, tri: &[Triangle], ranked: &[Vec<u32>; 
 }
 
 impl LayoutCache {
+    /// Expanded cache only for an explicitly sequential scanline session.
+    /// The ordinary application-host cache keeps its original limits.
+    pub(super) fn scanline() -> Self {
+        Self { state: Mutex::default(), max_triangles: 131_072, max_bytes: 12 << 20 }
+    }
+    pub(super) fn reserve_bytes(&self) -> u64 {
+        // Old resident entry plus a bounded replacement, excluding current
+        // job data already charged by the ordinary admission estimate.
+        if self.max_bytes == LAYOUT_BYTES { LAYOUT_RESERVE_BYTES } else { 2 * self.max_bytes as u64 }
+    }
     pub fn snapshot(&self) -> std::result::Result<LayoutStats, &'static str> {
         self.state.lock().map(|s| s.stats).map_err(|_| "Penumbra layout cache poisoned")
     }
     fn pack(&self, mut triangles: Vec<Triangle>, eligible: bool) -> Result<(Vec<u8>, Vec<u8>)> {
         let n = triangles.len();
-        if !eligible || n > LAYOUT_TRIANGLES {
+        if !eligible || n > self.max_triangles {
             let data = pack(triangles)?;
             let mut s = self.state.lock().map_err(|_| "Penumbra layout cache poisoned")?;
             s.stats.bypasses += 1;
@@ -376,7 +392,7 @@ impl LayoutCache {
             // certificate on the first frame that actually changes vertices.
             let new_ranks = if e.ranked.is_none() { Some(rank_centroids(&e.key)?) } else { None };
             let extra_bytes = new_ranks.as_ref().map_or(0, |ranked| ranked.iter().map(|r| r.capacity() * std::mem::size_of::<u32>()).sum::<usize>());
-            if retained_bytes + extra_bytes <= LAYOUT_BYTES
+            if retained_bytes + extra_bytes <= self.max_bytes
                 && let Some(ranked) = e.ranked.as_ref().or(new_ranks.as_ref())
                 && let Some(tree) = refit_same_splits(e, &triangles, ranked)?
             {
@@ -397,18 +413,29 @@ impl LayoutCache {
         for (i, t) in triangles.iter_mut().enumerate() {
             t.capture_index = i as u32;
         }
-        let tree = build_layout(&mut triangles)?;
+        // The parallel route leaves the canonical permutation in the input
+        // slice. Reuse its packed bytes and tree rather than packing twice.
+        let parallel = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PARALLEL_PREPARATION").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let (parallel_geom, tree) = if parallel && let Some(result) = parallel_layout::try_pack(&mut triangles) {
+            let (geom, tree) = result?;
+            (Some(geom), tree)
+        } else {
+            (None, build_layout(&mut triangles)?)
+        };
         let mut order = Vec::new();
         order.try_reserve_exact(n)?;
         order.extend(triangles.iter().map(|t| t.capture_index));
-        let geom = pack_triangles(n, triangles)?;
+        let geom = match parallel_geom {
+            Some(geom) => geom,
+            None => pack_triangles(n, triangles)?,
+        };
         let bytes = key.capacity() * std::mem::size_of::<[u32; 10]>() + order.capacity() * 4 + tree.capacity();
-        if bytes <= LAYOUT_BYTES {
+        if bytes <= self.max_bytes {
             let mut retained_tree = Vec::new();
             retained_tree.try_reserve_exact(tree.len())?;
             retained_tree.extend_from_slice(&tree);
             let actual = key.capacity() * std::mem::size_of::<[u32; 10]>() + order.capacity() * 4 + retained_tree.capacity();
-            if actual <= LAYOUT_BYTES {
+            if actual <= self.max_bytes {
                 s.entry = Some(LayoutEntry { key, order, tree: retained_tree, ranked: None });
                 s.stats.retained_bytes = actual;
             }
@@ -1219,6 +1246,10 @@ impl Run {
 
 #[path = "parallel_layout.rs"]
 mod parallel_layout;
+
+#[cfg(test)]
+#[path = "scanline_layout_tests.rs"]
+mod scanline_layout_tests;
 
 #[cfg(test)]
 mod layout_tests {

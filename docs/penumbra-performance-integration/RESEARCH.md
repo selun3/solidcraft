@@ -141,6 +141,10 @@ byte-identical and is not promoted.
 
 [Implementation and exact-source checks](../penumbra-validation/SEQUENCE.md) · [Staged validation protocol and runner](../penumbra-validation/README.md). Replay/RT prerequisites, negative indirect evidence and #19 ownership remain explicit. No hosted CI or installed-build claim.
 
+## Expanded sequential CPU layout residency (2026-12-15)
+
+[Implementation and exact-source checks](../penumbra-scanline-layout/README.md): reuse the canonical layout cache in the explicit scanline session, capped at 131,072 triangles / 12 MiB and 24 MiB reserved. Three tests pass with each of serial and parallel preparation requested; native build deferred under occupied shared locks and memory pressure. Matrix expanded to 1,152 planned processes per cache mode. No new GPU timing or default change.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

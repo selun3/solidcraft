@@ -69,6 +69,7 @@ pub fn render_linear_scanlines(
 #[derive(Default)]
 pub struct LinearScanlineSession {
     gpu: Option<Arc<Device>>,
+    layout: Option<Arc<LayoutCache>>,
     device_opens: u64,
 }
 
@@ -83,6 +84,12 @@ impl LinearScanlineSession {
     #[doc(hidden)]
     pub fn atlas_stats(&self) -> Option<ScanlineAtlasStats> {
         self.gpu.as_ref().and_then(|gpu| gpu.atlas_stats())
+    }
+
+    /// CPU layout statistics on the current session, if explicitly enabled.
+    #[doc(hidden)]
+    pub fn layout_stats(&self) -> Option<LayoutStats> {
+        self.layout.as_ref().and_then(|cache| cache.snapshot().ok())
     }
 
     /// Logical geometry upload counters on the current session device.
@@ -108,6 +115,7 @@ impl LinearScanlineSession {
         let result = self.render_inner(scene, request, options, plan, cancel, row);
         if result.is_err() {
             self.gpu = None;
+            self.layout = None;
         }
         result
     }
@@ -142,13 +150,21 @@ impl LinearScanlineSession {
                 if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_SCANLINE_GEOMETRY").as_deref() == Some(std::ffi::OsStr::new("1")) {
                     device.enable_scanline_geometry();
                 }
+                self.layout = (std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_SCANLINE_LAYOUT").as_deref() == Some(std::ffi::OsStr::new("1")))
+                    .then(|| Arc::new(LayoutCache::scanline()));
                 let gpu = Arc::new(device);
                 self.gpu = Some(gpu.clone());
                 self.device_opens = self.device_opens.saturating_add(1);
                 gpu
             }
         };
-        let executor = Executor { gpu, caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: None };
+        let executor = Executor {
+            gpu,
+            caustic: None,
+            workload: Workload::Standard,
+            brush: Vec::new(),
+            layout: self.layout.as_ref().map(|cache| (cache.clone(), true)),
+        };
         let (mut run, studio, sun, rgb, glass) = prepare_run(&executor, scene, request, &tile_request, options, plan, cancel)?;
         let [fw, fh] = plan.sampled_size();
         let [width, height] = plan.output;

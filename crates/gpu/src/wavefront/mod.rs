@@ -1723,18 +1723,17 @@ impl ImageExecutor for Executor {
         (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
     }
     fn memory_limit_bytes(&self) -> u64 {
+        let layout_reserve = self.layout.as_ref().filter(|(_, enabled)| *enabled).map_or(0, |(cache, _)| cache.reserve_bytes());
         let limit = if self.workload == Workload::TiledFinal {
             // The outer image host leases the full checked estimate,
             // including the tiled encoder and retained request.
-            film::TILED_HOST_POOL_CEILING - if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) { core::LAYOUT_RESERVE_BYTES } else { 0 }
+            film::TILED_HOST_POOL_CEILING
         } else if self.workload.larger_budget() {
             LARGE_GEOMETRY_BENCHMARK_BYTES
-        } else if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) {
-            LIMITS.max_scratch_bytes - core::LAYOUT_RESERVE_BYTES
         } else {
             LIMITS.max_scratch_bytes
         };
-        limit.saturating_sub(self.gpu.scanline_reserve_bytes())
+        limit.saturating_sub(layout_reserve).saturating_sub(self.gpu.scanline_reserve_bytes())
     }
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         Ok(ExecutorDescriptor {
