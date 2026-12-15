@@ -62,14 +62,18 @@ fn pausable_handle(app: &SolveApp) -> Option<solidcraft_engine::render::job::Job
     app.session.render_job_handle(job).ok().filter(|h| h.can_pause())
 }
 
-pub(super) fn pause_control(app: &SolveApp, ui: &mut egui::Ui) -> Option<bool> {
+pub(super) fn pause_control(app: &SolveApp, ui: &mut egui::Ui, compact: bool) -> Option<bool> {
     let status = pausable_handle(app).and_then(|h| h.status().ok())?;
     if !matches!(status.progress.phase, Phase::Queued | Phase::Preparing | Phase::Running | Phase::Encoding) {
         return None;
     }
     let pause = !status.pause_requested;
     let label = if pause { tr!(app, "render.workflow_pause") } else { tr!(app, "render.workflow_resume") };
-    let response = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+    let response = if compact {
+        crate::ui_kit::icon_action(ui, label, if pause { "pause" } else { "play" }, true, false)
+    } else {
+        crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal)
+    };
     crate::scenario::publish_handle("render:shots:pause", response.rect.center());
     response.clicked().then_some(pause)
 }

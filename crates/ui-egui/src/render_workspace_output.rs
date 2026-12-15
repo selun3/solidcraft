@@ -845,9 +845,10 @@ fn request_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             tr!("render.children.scene_summary", bodies = &bodies.map_or(0, Vec::len).to_string(), triangles = &triangles.to_string())
         },
     );
+    let preview_budget = super::preferred_geometry_budget(app.render_workspace.geometry_budget, app.preferences.render_previous_geometry_budget);
     let preview = app.render_workspace.preview_upload_bytes.map_or_else(
         || tr!(app, "render.children.not_checked").to_string(),
-        |b| format!("{:.2} / {} MiB", b as f64 / 1048576.0, super::MAX_GEOMETRY_BYTES / 1048576),
+        |b| format!("{:.2} / {:.2} MiB", b as f64 / 1048576.0, preview_budget as f64 / 1048576.0),
     );
     for (key, value) in [
         ("render.children.method", app.tr_by_id(view.method.label()).to_string()),
@@ -892,6 +893,9 @@ fn renderer_status(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(error) = &app.render_workspace.scene_error {
         ui_kit::text(ui, error, ui_kit::Text::Error("render.preview_cached_error"));
+    }
+    if let Some(error) = &app.render_workspace.preview_stage_error {
+        ui_kit::text(ui, error, ui_kit::Text::Error("render.preview_stage_error"));
     }
 }
 /// Fit an oversized same-aspect candidate, since fit deliberately never upscales.

@@ -1744,6 +1744,48 @@ fn render_preview_background_frame(h: &mut Harness, time: f64) -> [Color32; 4] {
 }
 
 #[test]
+fn new_render_shots_use_soft_backplate_without_rewriting_saved_or_legacy_colour() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    let rgb = setups::NEW_SHOT_BACKGROUND;
+    assert_eq!(h.app.render_workspace.view.draft.background, rgb);
+    assert_eq!(image_request(&h.app).unwrap()["settings"]["background"], json!(rgb));
+    let bg = preview_background(&h.app);
+    assert_eq!(bg.viewport_top, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    assert_eq!(bg.viewport_bottom, bg.viewport_top);
+    assert!(h.app.session.doc.render.setups.is_empty());
+    assert_eq!(RenderSetup::default().background, [236, 240, 245]);
+    h.app.run("render.settings.set", json!({"name":"Studio","set":{"background":[255,255,255]}})).unwrap();
+    setups::load(&mut h.app);
+    assert_eq!(image_request(&h.app).unwrap()["settings"]["background"], json!([255, 255, 255]));
+    assert_eq!(preview_background(&h.app).viewport_top, Color32::WHITE);
+    h.app.preferences.render_legacy_image_defaults = true;
+    h.app.render_workspace.view.name = "Legacy new shot".into();
+    setups::load(&mut h.app);
+    assert_eq!(h.app.render_workspace.view.draft.background, RenderSetup::default().background);
+}
+
+#[test]
+fn camera_backdrop_preview_samples_final_presentation_in_all_modes() {
+    use solidcraft_engine::render::job::finishing::{Backdrop, BackdropMode};
+    let rect = egui::Rect::from_min_size(egui::pos2(17.0, 29.0), egui::vec2(640.0, 360.0));
+    for mode in [BackdropMode::Vertical, BackdropMode::Horizontal, BackdropMode::Radial] {
+        let backdrop = Backdrop { mode, first_srgb: [90, 110, 130], second_srgb: [190, 205, 220], center: [0.5, 0.5], radius: 0.6 };
+        let mesh = camera_backdrop_mesh(rect, backdrop);
+        assert!(mesh.is_valid());
+        assert!(mesh.vertices.len() <= 33 * 33);
+        for vertex in &mesh.vertices {
+            assert!(rect.contains(vertex.pos));
+            let u = f64::from((vertex.pos.x - rect.left()) / rect.width());
+            let v = f64::from((vertex.pos.y - rect.top()) / rect.height());
+            let [r, g, b] = backdrop.color([u, v]).map(solidcraft_color::srgb::encode8);
+            assert_eq!(vertex.color, Color32::from_rgb(r, g, b));
+        }
+    }
+}
+
+#[test]
 fn render_preview_tab_surfaces_use_published_gradient_through_fade() {
     for base in ["dark", "light"] {
         let mut h = Harness::new();
@@ -1839,7 +1881,7 @@ fn render_preview_tab_surfaces_preserve_scene_backplates_and_viewport_overrides(
             assert_eq!(render_preview_background_frame(&mut h, 5.0 + f64::from(case)), expected);
         }
         h.app.render_workspace.view = original;
-        h.app.run("render.settings.set", json!({"name":"Studio","set":{"camera":h.app.cam}})).unwrap();
+        h.app.run("render.settings.set", json!({"name":"Studio","set":{"camera":h.app.cam,"background":scene_rgb}})).unwrap();
         setups::load(&mut h.app);
         let authored = h.app.session.doc.clone();
         assert_eq!(render_preview_background_frame(&mut h, 11.0), scene, "even a saved default-colour backplate is scene-owned");
@@ -5149,6 +5191,44 @@ fn product_preview_signature_follows_what_the_preview_shows() {
     h.app.run("browser.visibility", json!({"items": [&body], "visible": true})).unwrap();
     h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "operation": "new"})).unwrap();
     assert_ne!(preview_signature(&mut h.app), painted, "a geometry edit");
+}
+
+#[test]
+fn product_preview_stage_uses_real_passive_geometry_and_invalidates_only_on_stage_edit() {
+    use solidcraft_engine::render::stage::{Stage, StagePanel};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let before = preview_signature(&mut h.app);
+    let mut scene = solidcraft_engine::product_scene::extract(&h.app.session).unwrap();
+    let bounds = scene.bounds;
+    let count = scene.meshes.len();
+    let panel = StagePanel {
+        id: "test_floor".into(),
+        center_mm: [bounds.center().x, bounds.center().y, bounds.min.z - 1.0],
+        half_u_mm: [20.0, 0.0, 0.0],
+        half_v_mm: [0.0, 20.0, 0.0],
+        reflectance_linear: [0.3, 0.4, 0.5],
+    };
+    let stage = Stage::new(vec![panel.clone()]).unwrap();
+    let doc = h.app.session.doc.clone();
+    h.app.render_workspace.view.draft.stage = stage.clone();
+    let staged = preview_signature(&mut h.app);
+    assert_ne!(before, staged);
+    assert_eq!(staged, preview_signature(&mut h.app));
+    assert!(preview_stage(&mut scene, &stage).is_none());
+    assert_eq!(scene.meshes.len(), count + 1);
+    assert_eq!(scene.meshes.last().unwrap().name, "__render_stage__/test_floor");
+    assert!(scene.bounds.min.z < bounds.min.z);
+    let placements = solidcraft_engine::product_scene::placements(&h.app.session, &scene);
+    assert!(placements.last().unwrap().is_none());
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    let mut refused = solidcraft_engine::product_scene::extract(&h.app.session).unwrap();
+    let invalid = Stage::new(vec![StagePanel { center_mm: [bounds.center().x, bounds.center().y, bounds.center().z], ..panel }]).unwrap();
+    assert!(preview_stage(&mut refused, &invalid).is_some());
+    assert_eq!(refused.meshes.len(), count);
+    assert_eq!(refused.bounds, bounds);
+    h.app.render_workspace.view.draft.stage = Stage::default();
+    assert_eq!(before, preview_signature(&mut h.app));
 }
 
 #[test]

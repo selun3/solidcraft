@@ -196,6 +196,7 @@ pub struct State {
     product_cache: ProductCache,
     scene: Option<ProductScene>,
     scene_error: Option<String>,
+    preview_stage_error: Option<String>,
     preview_upload_bytes: Option<usize>,
     image: Option<(solidcraft_engine::render::job::JobId, Result<egui::TextureHandle, String>)>,
     image_info: Option<solidcraft_engine::render::job::FrameInfo>,
@@ -676,6 +677,7 @@ impl Default for State {
             product_cache: ProductCache::default(),
             scene: None,
             scene_error: None,
+            preview_stage_error: None,
             preview_upload_bytes: None,
             image: None,
             image_info: None,
@@ -1219,6 +1221,7 @@ pub fn invalidate_scene(app: &mut SolveApp) {
     app.render_workspace.scene_sources = None;
     app.render_workspace.scene = None;
     app.render_workspace.scene_error = None;
+    app.render_workspace.preview_stage_error = None;
     app.render_workspace.preview_upload_bytes = None;
     app.render_workspace.key = None;
     if let Ok(mut slot) = app.render_workspace.slot.lock() {
@@ -3103,6 +3106,14 @@ fn preview_signature(app: &mut SolveApp) -> (u64, usize, u64) {
     let v = &app.session.visibility;
     (&v.hidden_bodies, &v.hidden_occurrences, &v.hidden_folders, app.session.sketching_view, crate::sketch_view::active_sketch(app))
         .hash(&mut visibility);
+    let stage = &app.render_workspace.view.draft.stage;
+    stage.len().hash(&mut visibility);
+    for panel in stage.iter() {
+        panel.id.hash(&mut visibility);
+        for value in panel.center_mm.into_iter().chain(panel.half_u_mm).chain(panel.half_v_mm).chain(panel.reflectance_linear) {
+            value.to_bits().hash(&mut visibility);
+        }
+    }
     let (doc, world) = (app.session.doc.clone(), crate::open_meshing::session_world(&app.session));
     let signature = (Arc::as_ptr(&doc) as usize as u64, Arc::as_ptr(&world) as usize, visibility.finish());
     app.render_workspace.scene_sources = Some((doc, world));
@@ -3118,6 +3129,16 @@ pub(super) fn adaptive_preview_label(_app: &SolveApp, progress: solidcraft_engin
         },
         &[("current", &progress.completed.to_string()), ("target", &progress.target.to_string())],
     )
+}
+
+/// Reuse the final renderer's passive stage capture. These are render-only
+/// meshes, never modelling bodies or selectable CAD geometry. On clearance
+/// refusal keep the subject visible so the user can repair the stage.
+fn preview_stage(scene: &mut ProductScene, stage: &solidcraft_engine::render::stage::Stage) -> Option<String> {
+    if scene.bounds.is_empty() || stage.is_empty() {
+        return None;
+    }
+    stage.append_to(scene, &solidcraft_engine::render::job::CancelToken::default()).err().map(|error| error.to_string())
 }
 
 impl State {
@@ -3989,6 +4010,35 @@ fn product_projection(camera: Camera, radius: f64, canvas: egui::Rect, image: Op
     solidcraft_viewport::Mat4([[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [tx, ty, 0.0, 1.0]]).mul(&projection)
 }
 
+/// A bounded screen-space mesh samples the same linear-display backdrop as
+/// final presentation. It is not geometry, illumination or an HDR environment.
+fn camera_backdrop_mesh(rect: egui::Rect, backdrop: solidcraft_engine::render::job::finishing::Backdrop) -> egui::Mesh {
+    use solidcraft_engine::render::job::finishing::BackdropMode;
+    const STEPS: u32 = 32;
+    let (nx, ny) = match backdrop.mode {
+        BackdropMode::Vertical => (1, STEPS),
+        BackdropMode::Horizontal => (STEPS, 1),
+        BackdropMode::Radial => (STEPS, STEPS),
+    };
+    let mut mesh = egui::Mesh::default();
+    for y in 0..=ny {
+        for x in 0..=nx {
+            let (u, v) = (f64::from(x) / f64::from(nx), f64::from(y) / f64::from(ny));
+            let [r, g, b] = backdrop.color([u, v]).map(solidcraft_color::srgb::encode8);
+            mesh.colored_vertex(
+                egui::pos2(rect.left() + rect.width() * u as f32, rect.top() + rect.height() * v as f32),
+                egui::Color32::from_rgb(r, g, b),
+            );
+            if x < nx && y < ny {
+                let i = y * (nx + 1) + x;
+                mesh.add_triangle(i, i + 1, i + nx + 2);
+                mesh.add_triangle(i, i + nx + 2, i + nx + 1);
+            }
+        }
+    }
+    mesh
+}
+
 fn paint_product(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, camera: Camera, image: Option<egui::Rect>) {
     paint_product_kind(app, ui, rect, camera, image, false);
 }
@@ -4005,6 +4055,13 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             background.viewport_middle,
             background.viewport_bottom,
         );
+        let view = &app.render_workspace.view;
+        if view.studio.backdrop_enabled && !view.transparent && view.method != ImageMethod::Raster && view.studio.backdrop.validate().is_ok() {
+            let image = image.unwrap_or(rect);
+            if image.is_positive() && image.is_finite() {
+                ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(camera_backdrop_mesh(image, view.studio.backdrop)));
+            }
+        }
     }
     let result = (|| -> Result<(), String> {
         if app.viewport.gpu.is_none() {
@@ -4044,12 +4101,22 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let signature = (doc, world, visibility ^ assign::preview_key(app), budget);
         let preview = assign::preview(app);
         let previous_key = app.render_workspace.key;
-        app.render_workspace.prepare_preview(signature, || {
+        let mut stage_error = None;
+        let stage = app.render_workspace.view.draft.stage.clone();
+        let prepared = app.render_workspace.prepare_preview(signature, || {
             let mut scene = solidcraft_engine::product_scene::extract(&app.session).map_err(|error| error.to_string())?;
             assign::preview_scene(&mut scene, preview.as_ref())?;
+            stage_error = Some(preview_stage(&mut scene, &stage));
             let placements = solidcraft_engine::product_scene::placements(&app.session, &scene);
             Ok((scene, placements))
-        })?;
+        });
+        if let Some(error) = stage_error {
+            if let Some(message) = &error {
+                app.set_status(message.clone(), true);
+            }
+            app.render_workspace.preview_stage_error = error;
+        }
+        prepared?;
         if app.render_workspace.key != previous_key {
             ui.ctx().request_repaint();
         }

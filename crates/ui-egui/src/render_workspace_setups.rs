@@ -285,11 +285,18 @@ pub(super) fn persist_editor(app: &mut SolveApp, before: &RenderSetup) -> Result
     Ok(())
 }
 
+/// The workspace's initial sRGB image backplate, not a UI theme token or
+/// a change to the serialized/API default of RenderSetup.
+pub(super) const NEW_SHOT_BACKGROUND: [u8; 3] = [140, 151, 164];
+
 /// A missing setup uses the same transient baseline for initial loading and later model edits.
 /// Existing entries, including a legacy job-less setup, retain their saved interpretation.
 fn saved_or_initial(app: &SolveApp) -> RenderSetup {
     app.session.doc.render.setups.get(&app.render_workspace.view.name).cloned().unwrap_or_else(|| {
         let mut setup = RenderSetup::default();
+        if !app.preferences.render_legacy_image_defaults {
+            setup.background = NEW_SHOT_BACKGROUND;
+        }
         // Only a new, unsaved setup adopts the useful native image route. Discovery is read-only;
         // saved Raster, fixed CPU and legacy job-less setups keep their exact interpretation.
         if !app.preferences.render_legacy_image_defaults && super::image_host(app, ImageMethod::CpuRaytrace).is_ok() {
