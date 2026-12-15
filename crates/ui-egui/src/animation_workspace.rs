@@ -15,6 +15,8 @@ use std::sync::{
     mpsc,
 };
 
+#[path = "animation_camera_editor.rs"]
+mod camera_editor;
 #[path = "animation_selection.rs"]
 mod key_selection;
 #[path = "animation_monitor_layout.rs"]
@@ -111,6 +113,8 @@ pub(crate) struct State {
     monitor_maximized: bool,
     monitor_fraction: Option<f32>,
     properties_tab: bool,
+    camera_editor: camera_editor::State,
+    camera_request: Option<(u64, u64, Vec<solidcraft_engine::doc::study_camera::StudyCameraKey>)>,
     selected_keys: Selection,
     selection_revision: Option<u64>,
     active_track: Option<(u64, usize)>,
@@ -164,6 +168,8 @@ impl State {
         self.retime_scale = None;
         self.retime_request = None;
         self.easing_request = None;
+        self.camera_request = None;
+        self.camera_editor.reset_selection();
         self.ribbon_track = None;
     }
 }
@@ -441,6 +447,7 @@ fn key_lane_left_inset(width: f32, t: &Tokens) -> f32 {
 #[derive(Clone, Copy)]
 enum Lane<'a> {
     Ruler(Option<&'a std::ops::Range<usize>>),
+    Camera(Option<f64>),
     Joint { joint: u64, dof: usize, active: bool, selected: &'a [MovementKey], locked: bool, snap: bool },
 }
 
@@ -487,7 +494,7 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
     let last = axis.last;
     let first = axis.first();
     let end = axis.end();
-    let track = matches!(lane, Lane::Joint { .. });
+    let track = !matches!(lane, Lane::Ruler(_));
     let (r, hit) = ui.allocate_exact_size(egui::vec2(width, key_lane_height(&t, track)), egui::Sense::click_and_drag());
     if !ui.is_rect_visible(r) {
         return None;
@@ -497,6 +504,8 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
     let y = if track { r.center().y } else { r.bottom() - t.space_10 };
     if let Lane::Joint { joint, dof, .. } = lane {
         crate::scenario::publish_target(&format!("animation:tracks:joint:{joint}:{dof}"), r);
+    } else if matches!(lane, Lane::Camera(_)) {
+        crate::scenario::publish_target("animation:tracks:camera", r);
     } else {
         crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, y));
         crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, y));
@@ -516,13 +525,18 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
             representatives[bin] = Some(key.step);
         }
     }
+    if let Lane::Camera(Some(step)) = lane
+        && (first..=end).contains(&step)
+    {
+        representatives[bin_for(step, first, end, count)] = Some(step);
+    }
     let pick = |step: f64| pick_representative(&representatives, step, hover_radius);
     let hovered_key = hit.hover_pos().filter(|p| (p.y - y).abs() <= t.space_8 && p.x >= left && p.x <= right).and_then(|p| pick(step_at(p.x)));
     let painter = ui.painter_at(r);
     let accent = if ui.is_enabled() { t.accent } else { t.text_dim };
     let ruler_y = r.top() + t.space_8;
     let font = egui::FontId::monospace(t.font_small);
-    let selected_track = matches!(lane, Lane::Joint { active: true, .. });
+    let selected_track = matches!(lane, Lane::Joint { active: true, .. } | Lane::Camera(Some(_)));
     painter.rect_filled(r, t.radius_sm, if selected_track { t.selected_bg } else { t.panel });
     painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], egui::Stroke::new(1.0, t.text_dim));
     if track {
@@ -583,7 +597,11 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
     }
     for step in representatives.iter().flatten().copied() {
         let x = x_at(step);
-        let selected = if let Lane::Joint { joint, dof, selected, .. } = lane { selected.contains(&MovementKey { joint, dof, step }) } else { false };
+        let selected = match lane {
+            Lane::Joint { joint, dof, selected, .. } => selected.contains(&MovementKey { joint, dof, step }),
+            Lane::Camera(at) => at == Some(step),
+            _ => false,
+        };
         let highlighted = selected || hovered_key == Some(step) || (step - cursor).abs() < 1e-6;
         let population = bin_population(tracks, step, first, end, count);
         if population > 1 {
@@ -670,6 +688,14 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
             if let Some(step) = hovered_key {
                 return Some(LaneEvent::Key(step));
             }
+        }
+    }
+    if matches!(lane, Lane::Camera(_)) && hit.clicked() {
+        if let Some(step) = hovered_key {
+            return Some(LaneEvent::Key(step));
+        }
+        if hit.interact_pointer_pos().is_some_and(|p| p.x < left) {
+            return Some(LaneEvent::Track);
         }
     }
     if (hit.clicked() || hit.dragged() || hit.drag_started())
@@ -882,6 +908,17 @@ pub(crate) fn edit_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rec
         ui.new_child(egui::UiBuilder::new().id_salt(("animation:edit:ribbon", owner)).max_rect(rect.shrink2(egui::vec2(t.space_8, t.space_2))));
     body.set_clip_rect(body.clip_rect().intersect(rect));
     if actions_enabled(app) {
+        body.horizontal_wrapped(|ui| {
+            let open = ui_kit::text_button(ui, tr!(app, "animation.camera.edit"), matches!(state.selected, Some(Clip::Study(_))) && !state.playing);
+            crate::scenario::publish_target("animation:camera:open", open.rect);
+            if open.clicked() {
+                state.camera_editor.open = true;
+                state.properties_tab = true;
+                state.monitor_maximized = false;
+                state.selected_keys.clear();
+                state.active_track = None;
+            }
+        });
         if let Some(Clip::Study(id)) = state.selected
             && let Some(study) = app.session.doc.assembly.studies.iter().find(|s| s.id == id)
             && !state.playing
@@ -1072,6 +1109,13 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
         if let Some(Clip::Study(study)) = state.selected {
             if let Some(study) = app.session.doc.assembly.studies.iter().find(|s| s.id == study) {
                 ui.separator();
+                if state.camera_editor.open {
+                    if let Some(keys)=state.camera_editor.show(app,ui,study,state.cursor,!state.playing && state.video.is_none()){
+                        state.camera_request=Some((app.session.revision,study.id,keys));
+                    }
+                    if ui_kit::text_button(ui,tr!(app,"Motion"),true).clicked(){state.camera_editor.reset_selection();}
+                    return;
+                }
                 ui.label(format!("{} · {}", tr!(app, "Motion"), study.keys.len()));
                 for track in &study.keys {
                     let name = app.session.doc.joint(track.joint).map_or_else(|| format!("#{}", track.joint), |j| j.name.clone());
@@ -1281,6 +1325,36 @@ fn draw_monitor(
         }
         crate::scenario::publish_target("animation:monitor:export_job", button.rect);
     }
+    let authored = match state.selected {
+        Some(Clip::Study(id)) => app.session.doc.assembly.studies.iter().find(|s| s.id == id && !s.camera_keys.is_empty()),
+        _ => None,
+    };
+    if authored.is_some() {
+        let label =
+            if state.camera_editor.review || state.playing { tr!(app, "animation.camera.output") } else { tr!(app, "animation.camera.inspection") };
+        let toggle = ui_kit::text_button(&mut head, label, !state.playing);
+        crate::scenario::publish_target("animation:camera:review", toggle.rect);
+        if toggle.clicked() {
+            state.camera_editor.review = !state.camera_editor.review;
+            ui.ctx().request_repaint();
+        }
+    }
+    let review_camera = (state.camera_editor.review || state.playing)
+        .then(|| {
+            let study = authored?;
+            let key = state.shown.as_ref()?.0;
+            let target = target?;
+            if key.owner != target.owner
+                || key.revision != target.revision
+                || key.clip != target.clip
+                || key.last != target.last
+                || key.back != target.back
+            {
+                return None;
+            }
+            study.camera_at(key.index as f64 / key.last.max(1) as f64)
+        })
+        .flatten();
     head.add(egui::Label::new(tr!(app, "Preview")).truncate());
     crate::shell::register_panel(app, "animation:monitor:header", Some(header));
     let footer_h = t.control_height.min((inner.bottom() - header.bottom()).max(0.0));
@@ -1304,7 +1378,15 @@ fn draw_monitor(
                     && key.last == target.last)
                     .then(|| Pose { doc: pose.doc.clone(), world: pose.world.clone() })
             });
+            app.animation_output_camera = review_camera;
+            let stored_camera = app.cam;
+            if let Some(camera) = review_camera {
+                app.cam = camera;
+            }
             crate::viewport::show(app, &mut viewport);
+            if review_camera.is_some() {
+                app.cam = stored_camera;
+            }
             app.animation_preview = None;
         } else {
             app.viewport.rect = None;
@@ -1363,6 +1445,7 @@ pub(crate) const TIMELINE_PANEL: &str = "animation:timeline";
 const FLOATING_TIMELINE: &str = "animation:timeline:floating";
 
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    app.animation_output_camera = None;
     let domain = ui.available_rect_before_wrap();
     let top = timeline_ribbon_bottom(domain, &app.shell.cards);
     if top > domain.top() {
@@ -1574,6 +1657,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         return steps;
                     }
                     let mut model_keys = Vec::new();
+                    let mut camera_keys = Vec::new();
                     let tracks: Vec<KeyTrack<'_>> = match state.selected {
                         Some(Clip::Study(id)) => {
                             let study = sources.studies.iter().find(|study| study.id == id);
@@ -1584,6 +1668,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 model_keys.dedup_by_key(|key| key.0 as u32);
                                 let mut tracks: Vec<KeyTrack<'_>> = study.keys.iter().map(|track| track.points.as_slice()).collect();
                                 tracks.push(&model_keys);
+                                camera_keys.extend(study.camera_keys.iter().map(|k| (k.at * last, 0.0)));
+                                tracks.push(&camera_keys);
                                 tracks
                             } else {
                                 Vec::new()
@@ -1703,6 +1789,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     state.playing = false;
                                                 }
                                                 LaneEvent::Track => {
+                                                    state.camera_editor.reset_selection();
                                                     state.active_track = Some(track);
                                                     state.selected_keys.clear();
                                                 }
@@ -1710,6 +1797,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     let address = MovementKey { joint: key.joint, dof: key.index, step };
                                                     let dragging = matches!(event, LaneEvent::DragStart(_));
                                                     let mods = ui.input(|i| i.modifiers);
+                                                    state.camera_editor.reset_selection();
                                                     state.active_track = Some(track);
                                                     if dragging {
                                                         if !state.selected_keys.keys().contains(&address) {
@@ -1734,6 +1822,45 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                     }
+                                }
+                                let selected = state.camera_editor.selected_step(last);
+                                let event = ui
+                                    .add_enabled_ui(idle, |ui| {
+                                        ui.push_id("camera_lane", |ui| {
+                                            key_lane(
+                                                ui,
+                                                lane_width,
+                                                axis,
+                                                state.cursor,
+                                                &[&camera_keys],
+                                                tr!(app, "render.fixed_camera"),
+                                                Lane::Camera(selected),
+                                            )
+                                        })
+                                        .inner
+                                    })
+                                    .inner;
+                                match event {
+                                    Some(LaneEvent::Key(step)) => {
+                                        if let Some(key) = study.camera_keys.iter().find(|k| k.at * last == step) {
+                                            state.camera_editor.select(key);
+                                            state.cursor = step;
+                                            state.playing = false;
+                                            state.active_track = None;
+                                            state.selected_keys.clear();
+                                            state.properties_tab = true;
+                                        }
+                                    }
+                                    Some(LaneEvent::Track) => {
+                                        state.camera_editor.reset_selection();
+                                        state.camera_editor.open = true;
+                                        state.properties_tab = true;
+                                    }
+                                    Some(LaneEvent::Seek(step)) => {
+                                        state.cursor = step;
+                                        state.playing = false;
+                                    }
+                                    _ => {}
                                 }
                             }
                         });
@@ -1839,7 +1966,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let output_frames = state.export_marks.clone();
     let retime = state.retime_request.take();
     let easing = state.easing_request.take();
-    let export = if retime.is_some() || easing.is_some() || !Arc::ptr_eq(&source_doc, &app.session.doc) { None } else { export };
+    let camera = state.camera_request.take();
+    let export = if retime.is_some() || easing.is_some() || camera.is_some() || !Arc::ptr_eq(&source_doc, &app.session.doc) { None } else { export };
     app.animation_workspace_state = state;
     if let Some(edit) = retime
         && edit.revision == app.session.revision
@@ -1876,6 +2004,25 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.animation_workspace_state.selected == Some(Clip::Study(study))
     {
         match app.run("motion.study", json!({"study":study,"segment_easing":segment})) {
+            Ok(_) => {
+                let state = &mut app.animation_workspace_state;
+                state.selection_revision = Some(app.session.revision);
+                state.cancel_preview();
+                state.shown = None;
+                state.failed = None;
+                ui.ctx().request_repaint();
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    }
+    if let Some((revision, study, keys)) = camera
+        && revision == app.session.revision
+        && Arc::ptr_eq(&source_doc, &app.session.doc)
+        && idle
+        && !app.animation_workspace_state.playing
+        && app.animation_workspace_state.selected == Some(Clip::Study(study))
+    {
+        match app.run("motion.study", json!({"study":study,"camera_keys":keys})) {
             Ok(_) => {
                 let state = &mut app.animation_workspace_state;
                 state.selection_revision = Some(app.session.revision);

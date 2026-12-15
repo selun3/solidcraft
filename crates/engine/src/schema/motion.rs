@@ -497,6 +497,24 @@ const MAX_STUDY_PARAMS: usize = 1024;
 /// A point's step, and a value given as a number, are read only while smaller than this in size.
 const MAX_POINT_MAGNITUDE: f64 = 1e9;
 
+/// Schema adapter for the document's strongly typed camera track.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[allow(dead_code)]
+pub struct StudyCameraKeySchema {
+    #[schemars(range(min = 0, max = 1))]
+    at: f64,
+    #[schemars(with = "super::types::CameraParam")]
+    camera: solidcraft_viewport::Camera,
+    #[schemars(schema_with = "study_camera_easing_schema")]
+    easing: Option<StudyEasing>,
+    name: Option<String>,
+}
+
+fn study_camera_easing_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"], "default": "linear"})
+}
+
 /// Make a motion study, which drives joints along a timeline of steps: each key gives one value of
 /// one joint at some steps, linear in between and held before the first and after the last, with
 /// optional step-keyed configuration switches (`configs`) and parameter overrides (`params`). With
@@ -531,6 +549,11 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_segment_easing", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudySegmentEasing")]
     pub segment_easing: Option<MotionStudySegmentEasing>,
+    /// Replace the saved camera track. Omission preserves it; an empty array clears it.
+    #[serde(default, deserialize_with = "present_camera_keys", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<StudyCameraKeySchema>")]
+    pub camera_keys: Option<Vec<solidcraft_doc::study_camera::StudyCameraKey>>,
+
     /// Step-keyed configuration row switches `[{step, config}]`, replacing any the study has.
     #[serde(default, deserialize_with = "study_configs", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_configs_schema")]
@@ -591,6 +614,12 @@ fn segment_easing_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn present_segment_easing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudySegmentEasing>, D::Error> {
     MotionStudySegmentEasing::deserialize(d).map(Some)
+}
+
+fn present_camera_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::study_camera::StudyCameraKey>>, D::Error> {
+    let keys = Vec::deserialize(d)?;
+    solidcraft_doc::study_camera::validate(&keys).map_err(serde::de::Error::custom)?;
+    Ok(Some(keys))
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its
@@ -959,6 +988,9 @@ pub struct MotionStudyInfo {
     /// expression evaluates cleanly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<StudyCameraKeySchema>")]
+    pub camera_keys: Vec<solidcraft_doc::study_camera::StudyCameraKey>,
 }
 
 /// One step-keyed configuration switch of a motion study.

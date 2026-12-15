@@ -130,6 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
+         camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
          configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
@@ -1426,6 +1427,12 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
+    let camera_keys: Option<Vec<solidcraft_doc::study_camera::StudyCameraKey>> =
+        p.get("camera_keys").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
+    if let Some(keys) = &camera_keys {
+        solidcraft_doc::study_camera::validate(keys).map_err(|e| bad(cmd, e))?;
+    }
+
     let remove_joint_track = p
         .get("remove_joint_track")
         .map(|raw| serde_json::from_value::<crate::schema::motion::MotionStudyJointTrack>(raw.clone()).map_err(|e| bad(cmd, e.to_string())))
@@ -1453,6 +1460,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         keys: eff_keys,
         configs: eff_configs,
         params: eff_params,
+        camera_keys: camera_keys.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.camera_keys.clone())),
     };
     if configs.is_some() || param_keys.is_some() {
         let check_steps: BTreeSet<u32> = preview_study.configs.iter().map(|c| c.step).chain(preview_study.params.iter().map(|p| p.step)).collect();
@@ -1488,6 +1496,9 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(cs) = configs {
                 m.configs = cs;
             }
+            if let Some(keys) = camera_keys {
+                m.camera_keys = keys;
+            }
             if let Some(ps) = param_keys {
                 m.params = ps;
             }
@@ -1507,6 +1518,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 keys,
                 configs: configs.unwrap_or_default(),
                 params: param_keys.unwrap_or_default(),
+                camera_keys: camera_keys.unwrap_or_default(),
             };
             a.studies.push(m.clone());
             m
@@ -2366,7 +2378,7 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
     }
     let configs = m.configs.iter().map(|c| StudyConfigKeyInfo { step: c.step, config: c.config.clone() }).collect();
     let params = m.params.iter().map(|p| StudyParamKeyInfo { step: p.step, name: p.name.clone(), value: p.value.clone() }).collect();
-    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, configs, params, errors }
+    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, configs, params, errors, camera_keys: m.camera_keys.clone() }
 }
 
 fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {

@@ -530,6 +530,11 @@ fn encode(
     let frames = span.output_frames();
     validate(path, options.size, frames)?;
     let mut request = plan(source, options, camera)?;
+    let camera_keys = motion
+        .get("study")
+        .and_then(|id| source.doc.assembly.studies.iter().find(|study| id.as_u64() == Some(study.id)))
+        .map_or_else(Vec::new, |study| study.camera_keys.clone());
+
     if options.environment.is_some() {
         fit_studio_ground(source, motion, span, &mut request, control)?;
     }
@@ -576,6 +581,9 @@ fn encode(
         span.output(),
         || control.cancelled(),
         |i, pose| {
+            if let Some(camera) = solidcraft_engine::doc::study_camera::sample(&camera_keys, i as f64 / (span.solver_pose_count() - 1) as f64) {
+                request["settings"]["camera"] = serde_json::to_value(camera).map_err(|e| solidcraft_engine::EngineError::Other(e.to_string()))?;
+            }
             let (frame, elapsed) =
                 png(pose, &request, control).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1)))?;
             input.write_all(frame.png()).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: FFmpeg input: {e}", i + 1)))?;

@@ -3051,6 +3051,7 @@ pub(crate) mod param_rows_tests {
         doc.set_text_param("caption", "width", None).unwrap();
         doc.set_param("height", "20 mm", None, None).unwrap();
         doc.assembly.studies.push(crate::motion::MotionStudy {
+            camera_keys: Vec::new(),
             id: 1,
             name: "S".into(),
             steps: 10,

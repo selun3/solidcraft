@@ -437,9 +437,15 @@ pub struct MotionStudy {
     pub configs: Vec<StudyConfigKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<StudyParamKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::study_camera::deserialize")]
+    pub camera_keys: Vec<crate::study_camera::StudyCameraKey>,
 }
 
 impl MotionStudy {
+    pub fn camera_at(&self, fraction: f64) -> Option<solidcraft_viewport::Camera> {
+        crate::study_camera::sample(&self.camera_keys, fraction)
+    }
+
     /// Whether this study keys configuration switches or parameter overrides alongside/instead of joints.
     pub fn has_model_keys(&self) -> bool {
         !self.configs.is_empty() || !self.params.is_empty()
@@ -576,7 +582,15 @@ mod tests {
 
         // Adding the study referencing `stroke` and local `t`: `used_params` includes `stroke` (via curve_exprs)
         // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
-        doc.assembly.studies.push(MotionStudy { id: 1, name: "S".into(), steps: 10, keys: vec![curve_key], configs: Vec::new(), params: Vec::new() });
+        doc.assembly.studies.push(MotionStudy {
+            camera_keys: Vec::new(),
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: vec![curve_key],
+            configs: Vec::new(),
+            params: Vec::new(),
+        });
         assert!(doc.rename_param("t", "thick").is_ok());
         assert_eq!(doc.assembly.studies[0].keys[0].curve(0), Some("stroke * t^2 + step"));
         assert!(doc.rename_param("stroke", "travel").is_ok());
@@ -600,6 +614,7 @@ mod tests {
         assert!(saved.get("params").is_none());
 
         let study = MotionStudy {
+            camera_keys: Vec::new(),
             id: 2,
             name: "Modes".into(),
             steps: 20,

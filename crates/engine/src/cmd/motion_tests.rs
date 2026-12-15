@@ -6289,3 +6289,27 @@ fn segment_easing_preserves_payload_and_rejects_stale_endpoints() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.assembly.studies[0], before);
 }
+
+#[test]
+fn saved_camera_track_survives_movement_edits_undo_and_reopen() {
+    let mut s = rail();
+    let study = run(&mut s, "motion.study", json!({"steps":24,"keys":[{"joint":"Rail","points":[[0,0],[24,12]]}]}))["study"].as_u64().unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    let a = solidcraft_viewport::Camera::default();
+    let b = solidcraft_viewport::Camera { yaw: a.yaw + std::f64::consts::TAU, ..a };
+    let keys = json!([{"at":0.0,"camera":a,"name":"A"},{"at":1.0,"camera":b,"name":"B"}]);
+    let invalid = json!({"study":study,"camera_keys":[{"at":0.5,"camera":a},{"at":0.5,"camera":b}]});
+    assert!(s.execute("motion.study", &invalid).is_err());
+    assert_eq!(s.doc.assembly.studies[0], before);
+    run(&mut s, "motion.study", json!({"study":study,"camera_keys":keys}));
+    let saved = s.doc.assembly.studies[0].clone();
+    assert_eq!(saved.keys, before.keys);
+    assert_eq!(saved.camera_at(0.5).unwrap().yaw, (a.yaw + b.yaw) * 0.5);
+    run(&mut s, "motion.study", json!({"study":study,"name":"Renamed"}));
+    assert_eq!(s.doc.assembly.studies[0].camera_keys, saved.camera_keys);
+    let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(loaded.assembly.studies[0].camera_keys, saved.camera_keys);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
+}

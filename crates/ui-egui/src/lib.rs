@@ -1067,6 +1067,7 @@ pub struct SolveApp {
     pub dialog: Option<dialogs::Dialog>,
     animation_workspace_state: animation_workspace::State,
     animation_preview: Option<animation_workspace::Pose>,
+    animation_output_camera: Option<solidcraft_viewport::Camera>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
@@ -1623,6 +1624,7 @@ impl SolveApp {
             dialog: None,
             animation_workspace_state: Default::default(),
             animation_preview: None,
+            animation_output_camera: None,
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
