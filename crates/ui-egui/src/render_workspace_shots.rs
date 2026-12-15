@@ -43,9 +43,10 @@ pub(super) fn selected_shot_job(app: &SolveApp) -> Option<JobId> {
 }
 
 fn image_source(app: &SolveApp, shot: &str) -> Option<ImageSource> {
-    completed_shot_job(app, shot)
-        .map(ImageSource::Completed)
-        .or_else(|| app.render_workspace.thumbnails.has_provisional(app.session.uid, shot).then_some(ImageSource::Provisional))
+    completed_shot_job(app, shot).map(ImageSource::Completed).or_else(|| {
+        let camera = app.session.doc.render.setups.get(shot)?.camera;
+        app.render_workspace.thumbnails.has_provisional(app.session.uid, shot, camera).then_some(ImageSource::Provisional)
+    })
 }
 
 pub(super) fn shot_menu(app: &SolveApp, shot: &str, source: Option<ImageSource>) -> [ui_kit::Item; 2] {

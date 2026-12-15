@@ -599,6 +599,14 @@ fn output_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 fn destination_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // These controls export the selected retained result, not the current shot's
+    // draft, nor the live preview. Identify it before the user opens a picker.
+    if let Some(result) = app.render_workspace.view.retained.iter().find(|r| Some(r.frame.job) == app.render_workspace.view.completed) {
+        let label = super::result_label(result);
+        let source = format!("{label} · {} × {}", result.frame.width, result.frame.height);
+        let response = ui_kit::text(ui, &source, ui_kit::Text::Note("render:output:export-source"));
+        crate::scenario::publish_rect("render:output:export-source", response.rect);
+    }
     let label = tr!(app, "render.image_overwrite").to_string();
     ui_kit::checkbox(ui, &label, &mut app.render_workspace.view.overwrite);
     ui.horizontal_wrapped(|ui| {

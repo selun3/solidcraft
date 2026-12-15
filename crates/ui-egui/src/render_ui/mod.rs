@@ -98,7 +98,10 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
                 let _ = app.run("view.render_select", serde_json::json!({"kind":"output"}));
             }
         }
-        if crate::render_workspace::live::has_picture(app) {
+        // Mode control is available before the first live image, after a refusal,
+        // and in the result viewer. Do not make a picture a prerequisite to request one.
+        crate::render_workspace::live::mode_control(app, ui);
+        if !crate::render_workspace::result_active(app) && !crate::render_workspace::comparison_active(app) {
             crate::render_workspace::live::controls(app, ui);
         }
         stage_tools(app, ui);

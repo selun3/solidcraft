@@ -9195,6 +9195,34 @@ fn wait_live_complete(h: &mut Harness, now: f64) -> serde_json::Value {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn live_mode_switch_is_available_before_first_frame_without_mutating_the_shot() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::set_paused(&mut h.app, true);
+    let doc = h.app.session.doc.clone();
+    let draft = setups::draft(&h.app).unwrap();
+    let history = (h.app.session.revision, h.app.session.undo.len());
+    let camera = h.app.cam;
+    h.frames(2);
+    assert!(!live::has_picture(&h.app));
+    assert!(crate::scenario::rect_of("render:preview:mode").is_some());
+    h.step(&json!({"click":{"handle":"render:preview:mode"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"render:preview:mode:live"}})).unwrap();
+    assert!(!h.app.render_workspace.view.live_paused);
+    assert!(crate::scenario::rect_of("render:preview:mode").is_some());
+    h.step(&json!({"click":{"handle":"render:preview:mode"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"render:preview:mode:interactive"}})).unwrap();
+    assert!(h.app.render_workspace.view.live_paused);
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!(draft, setups::draft(&h.app).unwrap());
+    assert_eq!(history, (h.app.session.revision, h.app.session.undo.len()));
+    assert_eq!(camera, h.app.cam);
+    assert!(h.app.session.render_retained_results().unwrap().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_settings() {
     use solidcraft_engine::render::job::{JobId, Phase};
     let Some(mut h) = live_cpu_fixture() else { return };

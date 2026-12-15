@@ -89,7 +89,7 @@ pub(super) fn perform_pause(app: &mut SolveApp, paused: bool) -> Result<(), Stri
             if app.session.doc.render.setups.contains_key(&name)
                 && let Ok(Some(preview)) = handle.preview()
             {
-                app.render_workspace.thumbnails.remember_provisional(app.session.uid, name, &preview);
+                app.render_workspace.thumbnails.remember_provisional(app.session.uid, name, handle.captured_camera(), &preview);
             }
             app.render_workspace.view.paused_render_source = Some(captured);
         }
