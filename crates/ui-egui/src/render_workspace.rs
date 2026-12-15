@@ -983,6 +983,12 @@ pub(crate) fn comparison_active(app: &SolveApp) -> bool {
     active(app) && app.render_workspace.view.compare.is_some()
 }
 
+/// Escape belongs to the transient Render canvas operation before ordinary
+/// selection clearing. Neither cancellation edits the saved document.
+pub(crate) fn cancel_canvas_tool(app: &mut SolveApp) -> bool {
+    (active(app) && light::cancel_aim(app)) || assign::cancel(app)
+}
+
 pub(crate) fn fit_result(app: &mut SolveApp) {
     app.render_workspace.view.result_scale = ResultScale::Fit;
     app.render_workspace.view.result_domain = None;
@@ -1425,6 +1431,9 @@ fn apply_stage(app: &mut SolveApp, key: &str, reveal: bool) {
         "output" => Stage::Output,
         _ => return,
     };
+    if stage != Stage::Light {
+        light::cancel_aim(app);
+    }
     app.render_workspace.view.stage = stage;
     if reveal {
         reveal_inspector(app);
@@ -3886,6 +3895,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     focus_view_framing(app, painted);
     app.render_workspace.result_navigation = None;
     if app.render_workspace.view.compare.is_some() {
+        light::cancel_aim(app);
         app.render_workspace.view.environment_ring = environment::RingView::default();
         assign::stop(app);
         compare::show(app, ui);
@@ -3895,6 +3905,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         return;
     }
     if app.render_workspace.view.result {
+        light::cancel_aim(app);
         app.render_workspace.view.environment_ring = environment::RingView::default();
         assign::stop(app);
         show_result(app, ui);
@@ -3957,7 +3968,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         if !(hover_frozen && image_inside) {
             app.viewport.hover = candidate.as_ref().map(|(hit, _)| hit.clone());
         }
-        let assigning = assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
+        let aiming = light::aim_input(app, ui, &response, &hits, image_inside && !navigating && geometry_current);
+        let assigning = aiming || assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
         if !assigning && image_inside && !navigating {
             assign::hover_tooltip(app, &response, candidate.as_ref());
         }
@@ -3968,7 +3980,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             );
             crate::viewport::select(app, candidate.as_ref().map(|(_, sel)| sel.clone()), add, toggle);
         }
-        if response.secondary_clicked()
+        if !aiming
+            && response.secondary_clicked()
             && let Some((crate::viewport::Hit::Face { body, .. }, _)) = &candidate
         {
             if let Some(candidate) = &candidate {
