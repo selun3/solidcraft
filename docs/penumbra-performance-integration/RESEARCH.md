@@ -173,6 +173,8 @@ byte-identical and is not promoted.
 
 [First native GPU timestamps and queue study](../penumbra-gpu-timestamps/NATIVE-RESULTS.md): exact 0aba9b6 Cargo GPU build; 18 processes/36 exact comparisons. 640x360/8 spp counterbalanced: unprofiled stack 7.005 s/threaded 5.503 s; matching profiling differences -0.04% to +0.60%. Timestamp-only intersect 4.357→3.331 s, shadow 1.761→1.308 s; late five bounces ~63% of interval sum at 5–24% live lanes. Selective expensive-pass indirect prototype 983fc2c implemented, full build and native parity blocked by occupied compile lane; no candidate speedup yet. Preserve previous negative indirect outcomes.
 
+[Selective sparse tail native result](../penumbra-sparse-tail/README.md): 14 processes/28 exact files; actual candidate 983fc2c compiled with private PR15 target. 640x360/8 spp threaded 5.462 s vs sparse 5.506 s (+0.805%), profiled GPU sample span 4.650→4.649 s. No throughput gain; keep off. Witness compile+link 0.763 s, rust-lld sampled ~0.121 s. No alternate-linker or production GPU claim.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

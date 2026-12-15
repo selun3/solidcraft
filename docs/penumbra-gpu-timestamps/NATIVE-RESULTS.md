@@ -101,7 +101,9 @@ node/triangle visit counts remain unmeasured.
 
 [Complete study, manifest, receipts and analysis](receipts/640-8/).
 
-## Next candidate: selective traversal-only indirect dispatch
+## Historical candidate: selective traversal-only indirect dispatch
+
+**Follow-up:** [native Sparse Tail qualification](../penumbra-sparse-tail/README.md) completed at the same GPU source; 28 exact file comparisons, 640x360/8 spp +0.805% wall, no material kernel benefit. Leave off. The remaining section describes the pre-build implementation checkpoint.
 
 Source commit **983fc2c24cd511e608a2093d0cd385482a0b68a6** adds
 `SOLIDCRAFT_EXPERIMENTAL_SPARSE_TAIL=1` for tiled-final

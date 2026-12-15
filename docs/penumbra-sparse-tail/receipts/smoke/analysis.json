@@ -1,0 +1,211 @@
+{
+  "settings": {
+    "width": 320,
+    "height": 180,
+    "samples": 4,
+    "frames": 1
+  },
+  "arms": 5,
+  "exact_files": 10,
+  "modes": {
+    "base": {
+      "processes": 1,
+      "wall_ms": 2640.691104,
+      "wall_range_ms": [
+        2640.691104,
+        2640.691104
+      ],
+      "peak_child_rss_kib": 602004,
+      "peak_device_vram_bytes": 1926393856
+    },
+    "threaded": {
+      "processes": 1,
+      "wall_ms": 2461.184533,
+      "wall_range_ms": [
+        2461.184533,
+        2461.184533
+      ],
+      "peak_child_rss_kib": 599392,
+      "peak_device_vram_bytes": 1919578112
+    },
+    "threaded-sparse": {
+      "processes": 1,
+      "wall_ms": 1832.853155,
+      "wall_range_ms": [
+        1832.853155,
+        1832.853155
+      ],
+      "peak_child_rss_kib": 599128,
+      "peak_device_vram_bytes": 1928265728
+    },
+    "threaded-profile": {
+      "processes": 1,
+      "wall_ms": 1794.030155,
+      "wall_range_ms": [
+        1794.030155,
+        1794.030155
+      ],
+      "peak_child_rss_kib": 598736,
+      "peak_device_vram_bytes": 1919639552,
+      "stage_interval_ms": {
+        "primary": 0.12176,
+        "intersect": 784.96712,
+        "shade": 0.97436,
+        "shadow": 307.08772,
+        "sum": 0.03972
+      },
+      "stage_share_of_interval_sum": {
+        "primary": 0.00011138038608232554,
+        "intersect": 0.7180514199041653,
+        "shade": 0.0008912992196384258,
+        "shadow": 0.2809095664811193,
+        "sum": 3.633400899466139e-05
+      },
+      "gpu_sample_span_ms": 1098.97092,
+      "host_submit_map_ms": 6.992154,
+      "host_wait_ms": 1108.276835,
+      "host_collect_ms": 0.094968,
+      "host_trace_wall_ms": 1115.388811,
+      "dominant_stage": "intersect",
+      "bounces": [
+        {
+          "bounce": 0,
+          "intersect_ms": 74.43236,
+          "shade_ms": 0.1888,
+          "shadow_ms": 48.80584
+        },
+        {
+          "bounce": 1,
+          "intersect_ms": 117.73096,
+          "shade_ms": 0.12576,
+          "shadow_ms": 40.26596
+        },
+        {
+          "bounce": 2,
+          "intersect_ms": 104.7974,
+          "shade_ms": 0.11692,
+          "shadow_ms": 43.02276
+        },
+        {
+          "bounce": 3,
+          "intersect_ms": 102.73956,
+          "shade_ms": 0.11124,
+          "shadow_ms": 33.64612
+        },
+        {
+          "bounce": 4,
+          "intersect_ms": 100.15412,
+          "shade_ms": 0.11096,
+          "shadow_ms": 37.80264
+        },
+        {
+          "bounce": 5,
+          "intersect_ms": 95.83444,
+          "shade_ms": 0.10612,
+          "shadow_ms": 36.49516
+        },
+        {
+          "bounce": 6,
+          "intersect_ms": 97.91504,
+          "shade_ms": 0.1086,
+          "shadow_ms": 37.6292
+        },
+        {
+          "bounce": 7,
+          "intersect_ms": 91.36324,
+          "shade_ms": 0.10596,
+          "shadow_ms": 29.42004
+        }
+      ],
+      "wall_overhead_vs_uninstrumented_pct": -27.107044151085613
+    },
+    "threaded-sparse-profile": {
+      "processes": 1,
+      "wall_ms": 1790.861256,
+      "wall_range_ms": [
+        1790.861256,
+        1790.861256
+      ],
+      "peak_child_rss_kib": 598048,
+      "peak_device_vram_bytes": 1915355136,
+      "stage_interval_ms": {
+        "primary": 0.11912,
+        "intersect": 788.14992,
+        "shade": 0.94896,
+        "shadow": 302.56792,
+        "sum": 0.03996
+      },
+      "stage_share_of_interval_sum": {
+        "primary": 0.00010910164540155434,
+        "intersect": 0.7218641126183967,
+        "shade": 0.0008691495753883396,
+        "shadow": 0.2771210369184508,
+        "sum": 3.6599242362710806e-05
+      },
+      "gpu_sample_span_ms": 1097.4652,
+      "host_submit_map_ms": 8.129188,
+      "host_wait_ms": 1103.161683,
+      "host_collect_ms": 0.101604,
+      "host_trace_wall_ms": 1111.423701,
+      "dominant_stage": "intersect",
+      "bounces": [
+        {
+          "bounce": 0,
+          "intersect_ms": 74.25268,
+          "shade_ms": 0.17612,
+          "shadow_ms": 48.46208
+        },
+        {
+          "bounce": 1,
+          "intersect_ms": 114.68588,
+          "shade_ms": 0.12644,
+          "shadow_ms": 38.77876
+        },
+        {
+          "bounce": 2,
+          "intersect_ms": 106.96288,
+          "shade_ms": 0.11672,
+          "shadow_ms": 43.57084
+        },
+        {
+          "bounce": 3,
+          "intersect_ms": 105.14524,
+          "shade_ms": 0.1096,
+          "shadow_ms": 33.87248
+        },
+        {
+          "bounce": 4,
+          "intersect_ms": 99.0172,
+          "shade_ms": 0.109,
+          "shadow_ms": 37.36044
+        },
+        {
+          "bounce": 5,
+          "intersect_ms": 97.24776,
+          "shade_ms": 0.10312,
+          "shadow_ms": 34.92588
+        },
+        {
+          "bounce": 6,
+          "intersect_ms": 99.00804,
+          "shade_ms": 0.10472,
+          "shadow_ms": 37.21652
+        },
+        {
+          "bounce": 7,
+          "intersect_ms": 91.83024,
+          "shade_ms": 0.10324,
+          "shadow_ms": 28.38092
+        }
+      ],
+      "wall_overhead_vs_uninstrumented_pct": -2.291067284110937
+    }
+  },
+  "interpretation": [
+    "GPU stage shares use sum of intervals; overlap is possible. They are not exclusive wall shares.",
+    "Live queue / launched lanes is logical useful-work density, not wave occupancy or GPU utilization.",
+    "The sparse-expensive rule (<=25% live, >=5% of summed pass intervals) screens targeted experiments, not predicted acceleration.",
+    "Compare matching route and instrumentation state; report range and process count. Do not combine independent savings.",
+    "Require exact parity and real activation; keep instrumentation off for production throughput tests."
+  ]
+}
