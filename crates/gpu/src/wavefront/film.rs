@@ -460,6 +460,8 @@ impl TiledExecutor {
         cancel: CancelToken,
         progressive: bool,
     ) -> Result<Box<dyn ImageWork>> {
+        let diagnostic = !progressive && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
+        let start = diagnostic.then(std::time::Instant::now);
         let (plan, tile, local_options) = Self::layout(&request, options)?;
         self.admit(&scene, &request, options)?;
         let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, local_options, plan, &cancel)?;
@@ -508,6 +510,7 @@ impl TiledExecutor {
             band_row: None,
             provisional: (progressive && local_options.samples > 3).then_some(Provisional::default()),
             preview: None,
+            perf: start.map(|start| TiledPerf { preparation: start.elapsed(), ..Default::default() }),
         }))
     }
 }
@@ -552,6 +555,33 @@ fn provisional_size(output: [u32; 2], capacity: u32) -> [u32; 2] {
     [w, h]
 }
 
+/// Optional aggregate receipts for non-progressive tiled benchmarks.
+#[derive(Default)]
+struct TiledPerf {
+    preparation: std::time::Duration,
+    trace_wait: std::time::Duration,
+    readback_merge: std::time::Duration,
+    encoding: std::time::Duration,
+    max_wait: std::time::Duration,
+    batches: [u64; 4],
+}
+impl TiledPerf {
+    fn emit(&self) {
+        eprintln!(
+            "PERF_TILED,{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{}",
+            self.preparation.as_secs_f64() * 1000.,
+            self.trace_wait.as_secs_f64() * 1000.,
+            self.readback_merge.as_secs_f64() * 1000.,
+            self.encoding.as_secs_f64() * 1000.,
+            self.max_wait.as_secs_f64() * 1000.,
+            self.batches[0],
+            self.batches[1],
+            self.batches[2],
+            self.batches[3]
+        );
+    }
+}
+
 struct TiledWork {
     run: Option<Run>,
     studio: Studio,
@@ -575,6 +605,7 @@ struct TiledWork {
     band_row: Option<u32>,
     provisional: Option<Provisional>,
     preview: Option<ImageWorkPreview>,
+    perf: Option<TiledPerf>,
 }
 impl TiledWork {
     fn provisional_step(&mut self, units: usize) -> Result<()> {
@@ -653,27 +684,45 @@ impl ImageWork for TiledWork {
             return Ok(self.trace_progress(0));
         }
         if let Some(png) = &mut self.png {
-            return png.step(units);
+            let start = self.perf.as_ref().map(|_| std::time::Instant::now());
+            let result = png.step(units)?;
+            if let (Some(perf), Some(start)) = (&mut self.perf, start) {
+                perf.encoding += start.elapsed();
+            }
+            if matches!(&result, TaskPoll::Complete(_))
+                && let Some(perf) = self.perf.take()
+            {
+                perf.emit();
+            }
+            return Ok(result);
         }
         let [width, height] = self.plan.output;
         let [tw, th] = self.plan.tile;
         if self.y == height {
+            let start = self.perf.as_ref().map(|_| std::time::Instant::now());
             self.run.take();
             self.band = Vec::new();
             if let Some(exr) = self.exr.take() {
                 self.exr_bytes = Some(exr.finish()?);
             }
             self.png = Some(PngTask::new(&self.request, std::mem::take(&mut self.rgba), self.cancel.clone())?);
+            if let (Some(perf), Some(start)) = (&mut self.perf, start) {
+                perf.encoding += start.elapsed();
+            }
             return Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: 0, total: u64::from(height) }));
         }
         let h = th.min(height - self.y);
         if let Some(i) = self.band_row {
+            let start = self.perf.as_ref().map(|_| std::time::Instant::now());
             let row = (self.y + i) as usize;
             let w = width as usize;
             let source = &self.band[i as usize * w..(i as usize + 1) * w];
             self.display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], &self.cancel, row * w)?;
             if let Some(exr) = &mut self.exr {
                 exr.write_row(self.y + i, source)?;
+            }
+            if let (Some(perf), Some(start)) = (&mut self.perf, start) {
+                perf.encoding += start.elapsed();
             }
             if i + 1 == h {
                 self.y += h;
@@ -689,14 +738,28 @@ impl ImageWork for TiledWork {
         }
         let run = self.run.as_mut().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during tracing"))?;
         if run.sample < self.options.samples {
+            let start = self.perf.as_ref().map(|_| std::time::Instant::now());
+            let before = run.sample;
             run.pass_until(self.options.samples, false).map_err(device_error)?;
+            if let (Some(perf), Some(start)) = (&mut self.perf, start) {
+                let elapsed = start.elapsed();
+                perf.trace_wait += elapsed;
+                perf.max_wait = perf.max_wait.max(elapsed);
+                if let Some(slot) = run.sample.checked_sub(before).and_then(|n| n.checked_sub(1)).and_then(|n| perf.batches.get_mut(n as usize)) {
+                    *slot += 1;
+                }
+            }
             self.cancel.check()?;
             let s = run.sample;
             return Ok(self.trace_progress(s));
         }
         let w = tw.min(width - self.x);
+        let start = self.perf.as_ref().map(|_| std::time::Instant::now());
         let raw = run.snapshot_in_tile(self.x, self.y, w, self.plan.scale).map_err(device_error)?;
         merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);
+        if let (Some(perf), Some(start)) = (&mut self.perf, start) {
+            perf.readback_merge += start.elapsed();
+        }
         self.finished_tiles += 1;
         self.x += w;
         if self.x == width {
