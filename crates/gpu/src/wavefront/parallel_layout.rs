@@ -11,13 +11,11 @@ const MIN_TRIANGLES: usize = 65_536;
 const SPLIT_THRESHOLD: usize = 8_192;
 static PREPARATION_LEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static PREPARATION_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+#[cfg(test)]
+static RUNTIME_TEST_LEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(super) fn try_pack(triangles: &mut [Triangle]) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
-    if triangles.len() < MIN_TRIANGLES || triangles.len() > u32::MAX as usize / 2 {
-        return None;
-    }
-    let _lease = PREPARATION_LEASE.try_lock().ok()?;
-    let pool = PREPARATION_POOL
+fn preparation_pool() -> Option<&'static rayon::ThreadPool> {
+    PREPARATION_POOL
         .get_or_init(|| {
             let threads = std::thread::available_parallelism().ok()?.get().min(8);
             if threads < 2 {
@@ -25,7 +23,15 @@ pub(super) fn try_pack(triangles: &mut [Triangle]) -> Option<Result<(Vec<u8>, Ve
             }
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
         })
-        .as_ref()?;
+        .as_ref()
+}
+
+pub(super) fn try_pack(triangles: &mut [Triangle]) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+    if triangles.len() < MIN_TRIANGLES || triangles.len() > u32::MAX as usize / 2 {
+        return None;
+    }
+    let _lease = PREPARATION_LEASE.try_lock().ok()?;
+    let pool = preparation_pool()?;
     // From here the slice may be reordered. Propagate allocation or build
     // errors instead of retrying against an already partitioned capture.
     Some(pool.install(|| {
@@ -33,6 +39,17 @@ pub(super) fn try_pack(triangles: &mut [Triangle]) -> Option<Result<(Vec<u8>, Ve
         let geom = pack_parallel(triangles)?;
         Ok((geom, tree))
     }))
+}
+
+/// Serialize the current capture in a previously certified canonical order.
+/// Share the existing bounded preparation lease; never wait for the pool.
+pub(super) fn try_pack_indexed(triangles: &[Triangle], order: &[u32]) -> Option<Result<Vec<u8>>> {
+    if triangles.len() < MIN_TRIANGLES || triangles.len() > u32::MAX as usize / 2 {
+        return None;
+    }
+    let _lease = PREPARATION_LEASE.try_lock().ok()?;
+    let pool = preparation_pool()?;
+    Some(pool.install(|| pack_indexed(triangles, order)))
 }
 
 // A median split fixes the number of nodes before any geometry is inspected.
@@ -214,57 +231,74 @@ pub(super) mod tests {
 // Second isolated candidate: encode the exact 144-byte GPU ABI into disjoint
 // records. No extra per-thread geometry buffers and no unsafe initialization.
 fn pack_parallel(triangles: &[Triangle]) -> Result<Vec<u8>> {
+    pack_by_index(triangles.len(), |i| &triangles[i])
+}
+
+fn pack_indexed(triangles: &[Triangle], order: &[u32]) -> Result<Vec<u8>> {
+    // The permutation originates from the canonical builder, but validate
+    // its length and range before workers index it. No extra copy or bitmap.
+    if order.len() != triangles.len() || order.iter().any(|&i| i as usize >= triangles.len()) {
+        return Err("invalid cached triangle order".into());
+    }
+    pack_by_index(order.len(), |i| &triangles[order[i] as usize])
+}
+
+fn pack_by_index<'a>(count: usize, triangle: impl Fn(usize) -> &'a Triangle + Sync) -> Result<Vec<u8>> {
     use rayon::prelude::*;
-    let len = triangles.len().checked_mul(super::TRIANGLE_BYTES as usize).ok_or("triangle bytes overflow")?;
+    let len = count.checked_mul(super::TRIANGLE_BYTES as usize).ok_or("triangle bytes overflow")?;
     let mut packed = Vec::new();
     packed.try_reserve_exact(len)?;
     packed.resize(len, 0);
-    packed.par_chunks_exact_mut(super::TRIANGLE_BYTES as usize).zip(triangles.par_iter()).with_min_len(4096).for_each(|(record, t)| {
-        let v = t.vertices;
-        let n = t.normals;
-        let fields = [
-            v[0][0],
-            v[0][1],
-            v[0][2],
-            t.occurrence as f32,
-            v[1][0],
-            v[1][1],
-            v[1][2],
-            t.ggx_alpha,
-            v[2][0],
-            v[2][1],
-            v[2][2],
-            f32::from(u8::from(t.multiple_scattering)),
-            t.color[0],
-            t.color[1],
-            t.color[2],
-            t.color[3],
-            t.brush[0],
-            t.brush[1],
-            t.brush[2],
-            t.brush[3],
-            n[0][0],
-            n[0][1],
-            n[0][2],
-            t.dielectric_f0,
-            n[1][0],
-            n[1][1],
-            n[1][2],
-            f32::from(u8::from(t.passive_stage)),
-            n[2][0],
-            n[2][1],
-            n[2][2],
-            f32::from(u8::from(t.caustic_receiver_front)),
-            t.optics_or_coat[0],
-            t.optics_or_coat[1],
-            t.optics_or_coat[2],
-            t.optics_or_coat[3],
-        ];
-        for (out, x) in record.chunks_exact_mut(4).zip(fields) {
-            out.copy_from_slice(&x.to_le_bytes());
-        }
+    packed.par_chunks_exact_mut(super::TRIANGLE_BYTES as usize).enumerate().with_min_len(4096).for_each(|(i, record)| {
+        pack_record(record, triangle(i));
     });
     Ok(packed)
+}
+
+fn pack_record(record: &mut [u8], t: &Triangle) {
+    let v = t.vertices;
+    let n = t.normals;
+    let fields = [
+        v[0][0],
+        v[0][1],
+        v[0][2],
+        t.occurrence as f32,
+        v[1][0],
+        v[1][1],
+        v[1][2],
+        t.ggx_alpha,
+        v[2][0],
+        v[2][1],
+        v[2][2],
+        f32::from(u8::from(t.multiple_scattering)),
+        t.color[0],
+        t.color[1],
+        t.color[2],
+        t.color[3],
+        t.brush[0],
+        t.brush[1],
+        t.brush[2],
+        t.brush[3],
+        n[0][0],
+        n[0][1],
+        n[0][2],
+        t.dielectric_f0,
+        n[1][0],
+        n[1][1],
+        n[1][2],
+        f32::from(u8::from(t.passive_stage)),
+        n[2][0],
+        n[2][1],
+        n[2][2],
+        f32::from(u8::from(t.caustic_receiver_front)),
+        t.optics_or_coat[0],
+        t.optics_or_coat[1],
+        t.optics_or_coat[2],
+        t.optics_or_coat[3],
+    ];
+    for (out, x) in record.chunks_exact_mut(4).zip(fields) {
+        out.copy_from_slice(&x.to_le_bytes());
+    }
 }
 
 #[test]
@@ -308,6 +342,7 @@ fn benchmark_parallel_packing() {
 
 #[test]
 fn runtime_route_exact_and_busy_fallback() {
+    let _test_lease = RUNTIME_TEST_LEASE.lock().unwrap();
     use super::pack_with_parallel_preparation;
     let small = tests::fixture(MIN_TRIANGLES - 1, 0);
     let mut small_probe = small.clone();
@@ -357,4 +392,83 @@ fn benchmark_runtime_preparation() {
             }
         }
     }
+}
+
+#[test]
+fn indexed_packing_matches_canonical_permutation_and_current_appearance() {
+    let _test_lease = RUNTIME_TEST_LEASE.lock().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.install(|| {
+        for n in [0, 1, 4095, 4096, 4097, 65_535, 65_536, 66_048] {
+            for mode in 0..4 {
+                let mut source = tests::fixture(n, mode);
+                let mut sorted = source.clone();
+                build_layout(&mut sorted).unwrap();
+                let order: Vec<_> = sorted.iter().map(|t| t.capture_index).collect();
+                for (i, t) in source.iter_mut().enumerate() {
+                    let bits = f32::from_bits((i as u32).wrapping_mul(2654435761));
+                    t.brush = [bits, -0.0, f32::INFINITY, f32::from_bits(0x7fc0_1234)];
+                    t.color[0] = bits;
+                }
+                let reference = super::pack_triangles(n, order.iter().map(|&i| source[i as usize])).unwrap();
+                assert_eq!(pack_indexed(&source, &order).unwrap(), reference);
+                if n >= MIN_TRIANGLES {
+                    let attempt = try_pack_indexed(&source, &order);
+                    if let Some(result) = attempt {
+                        assert_eq!(result.unwrap(), reference);
+                    }
+                }
+            }
+        }
+        let source = tests::fixture(3, 0);
+        assert!(pack_indexed(&source, &[0, 1]).is_err());
+        assert!(pack_indexed(&source, &[0, 1, 3]).is_err());
+    });
+}
+
+#[test]
+fn indexed_busy_and_small_fallback() {
+    let _test_lease = RUNTIME_TEST_LEASE.lock().unwrap();
+    let small = tests::fixture(MIN_TRIANGLES - 1, 0);
+    let order: Vec<_> = (0..small.len() as u32).rev().collect();
+    assert!(try_pack_indexed(&small, &order).is_none());
+    let source = tests::fixture(MIN_TRIANGLES, 1);
+    let order: Vec<_> = (0..source.len() as u32).rev().collect();
+    let lease = PREPARATION_LEASE.lock().unwrap();
+    assert!(try_pack_indexed(&source, &order).is_none());
+    assert_eq!(
+        super::pack_cached_order(&source, &order).unwrap(),
+        super::pack_triangles(source.len(), order.iter().map(|&i| source[i as usize])).unwrap()
+    );
+    drop(lease);
+}
+
+#[test]
+#[ignore = "CPU microbenchmark; run serially with --nocapture"]
+fn benchmark_cached_order_packing() {
+    let _test_lease = RUNTIME_TEST_LEASE.lock().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+    pool.install(|| {
+        for n in [65_536, 66_048, 131_072] {
+            for mode in [0, 1, 2, 3] {
+                let source = tests::fixture(n, mode);
+                let mut ordered = source.clone();
+                build_layout(&mut ordered).unwrap();
+                let order: Vec<_> = ordered.iter().map(|t| t.capture_index).collect();
+                drop(ordered);
+                let reference = super::pack_triangles(n, order.iter().map(|&i| source[i as usize])).unwrap();
+                assert_eq!(pack_indexed(&source, &order).unwrap(), reference);
+                for (run, parallel) in [false, true, true, false, false, true, true, false].into_iter().enumerate() {
+                    let start = std::time::Instant::now();
+                    let packed =
+                        if parallel { pack_indexed(&source, &order) } else { super::pack_triangles(n, order.iter().map(|&i| source[i as usize])) }
+                            .unwrap();
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(packed, reference);
+                    println!("INDEXED_CSV,{n},{mode},{run},{parallel},{ms:.3}");
+                    std::hint::black_box(packed);
+                }
+            }
+        }
+    });
 }

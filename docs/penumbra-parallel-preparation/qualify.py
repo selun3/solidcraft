@@ -48,5 +48,5 @@ with tempfile.TemporaryDirectory(prefix="penumbra-preparation-") as directory:
     command = ["cargo", "+1.99.1", "test", "--offline", "--release", "-j", "2", "--lib"]
     subprocess.run(command + (["scanline_layout_tests::"] if args.layout_only else []) + ["--", "--test-threads=1"], cwd=work, check=True)
     if args.bench:
-        for name in ("benchmark_parallel_layout", "benchmark_parallel_packing", "benchmark_runtime_preparation"):
+        for name in ("benchmark_parallel_layout", "benchmark_parallel_packing", "benchmark_runtime_preparation", "benchmark_cached_order_packing"):
             subprocess.run(command + [name, "--", "--ignored", "--nocapture", "--test-threads=1"], cwd=work, check=True)

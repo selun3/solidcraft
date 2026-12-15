@@ -145,6 +145,10 @@ byte-identical and is not promoted.
 
 [Implementation and exact-source checks](../penumbra-scanline-layout/README.md): reuse the canonical layout cache in the explicit scanline session, capped at 131,072 triangles / 12 MiB and 24 MiB reserved. Three tests pass with each of serial and parallel preparation requested; native build deferred under occupied shared locks and memory pressure. Matrix expanded to 1,152 planned processes per cache mode. No new GPU timing or default change.
 
+## Parallel serialization of retained canonical order
+
+[Scanline layout follow-up](../penumbra-scanline-layout/README.md): reuse the same bounded parallel pool for exact cache hits and certified refits, encoding the current capture directly in the retained order. Actual-source isolated suite 12 passed, 4 timing benchmarks ignored. New indexed benchmark plans 96 samples; no speed claim while shared build lane occupied and memory pressure elevated. Native matrix remains 1,152 planned processes.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

@@ -93,3 +93,55 @@ default or bypass resource admission.
 Exact replay and hardware RT still require the retained-crossing
 comparator and precision qualification; this change does not implement
 those prerequisites.
+
+## Follow-up: parallel serialization on cache hits and refits
+
+The retained canonical permutation used to feed only the serial
+serializer, even with parallel preparation requested. Both exact hits
+and certified refits now use a shared indexed serializer when
+SOLIDCRAFT_EXPERIMENTAL_PARALLEL_PREPARATION=1 and at least 65,536
+triangles are present. The same nonblocking preparation lease and
+dedicated pool (at most eight workers) protect both fresh preparation
+and cached serialization. Small captures, busy lease and unavailable
+pool fall back to the original serial serializer. No new switch,
+worker pool, extra reordered capture, bitmap or GPU buffer.
+
+The current capture's triangle records are encoded directly into
+disjoint output slots using the cached canonical order. The common
+record encoder serves both indexed and contiguous parallel routes.
+Length and index range are checked before indexed parallel reads.
+The permutation itself is produced by the existing canonical builder;
+no externally supplied order is admitted. Errors are propagated.
+No new cache ownership, memory limit, or shader behavior.
+
+### Qualification, 2026-12-15
+
+The shared build lock remained occupied and full memory PSI avg10 was
+above the 0.25% admission threshold. Ran the actual-source isolated
+CPU suite with parallel preparation requested, restricted to two
+CPUs at low priority: **12 passed, 0 failed, 4 ignored**. The four
+ignored tests are timing benchmarks, not qualified by this run.
+New tests cover 32 size/distribution combinations with current
+appearance and arbitrary float bit patterns, including signed zeros,
+NaN payloads, infinity, threshold edges and canonical permutations.
+They compare indexed output with original serial bytes, check
+length/range rejection and verify small/busy fallback. The prior
+dense exact-hit/refit, cap and optical-bypass tests also pass.
+No native build, renderer timing, hosted CI or install was attempted.
+
+A new ignored benchmark_cached_order_packing compares serial and
+parallel indexed packing with identical retained permutations at
+65,536, 66,048 and 131,072 triangles, four distributions, two
+A/B/B/A cycles each (96 samples). Allocation and serialization are
+timed; capture construction, canonical ordering and output checks
+are outside the timer. Execute on a free host as part of
+qualify.py --bench, preserving INDEXED_CSV rows. This experiment
+isolates warm-cache serialization, not whole-job speed or the
+benefit of retaining the BVH itself. Random gathers may reduce
+locality and limit the improvement; no speedup claimed yet.
+
+The installed integrated SolidCraft Selune build recorded in issue
+#17 uses performance revision 0c1b6ed. Neither the expanded cache
+(169ff9f) nor this follow-up has been qualified in that installation.
+The native layout-only/all-seven stage remains the next acceptance
+gate. Exact replay/RT prerequisites remain open.

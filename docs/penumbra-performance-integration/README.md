@@ -94,6 +94,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Expanded exact layout cache](../penumbra-scanline-layout/README.md) is integrated as an explicit scanline opt-in, retaining the original application-host budget. Three actual-source tests passed in each of two preparation configurations; pinned native qualification remains pending. The [runner](../penumbra-validation/run.py) now plans 1,152 processes per cache mode.
 
+## Cached-order parallel packing
+
+[Follow-up and qualification](../penumbra-scanline-layout/README.md): exact layout hits/refits now share the bounded parallel serializer. Isolated CPU suite 12 passed; four timing benchmarks remain unexecuted in this round. No new switch or native claim.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.

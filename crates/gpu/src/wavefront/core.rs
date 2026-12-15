@@ -182,6 +182,14 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
     }
     Ok(geom)
 }
+fn pack_cached_order(triangles: &[Triangle], order: &[u32]) -> Result<Vec<u8>> {
+    let enabled = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PARALLEL_PREPARATION").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if enabled && let Some(result) = parallel_layout::try_pack_indexed(triangles, order) {
+        return result;
+    }
+    pack_triangles(triangles.len(), order.iter().map(|&i| triangles[i as usize]))
+}
+
 fn pack(triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
     // Diagnostic opt-in, not a document setting or a production default.
     let enabled = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PARALLEL_PREPARATION").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -375,7 +383,7 @@ impl LayoutCache {
         {
             // No old appearance travels through the cache. Use the permutation
             // against the new capture and reserve this job's private BVH bytes.
-            let geom = pack_triangles(n, e.order.iter().map(|&i| triangles[i as usize]))?;
+            let geom = pack_cached_order(&triangles, &e.order)?;
             let mut tree = Vec::new();
             tree.try_reserve_exact(e.tree.len())?;
             tree.extend_from_slice(&e.tree);
@@ -396,7 +404,7 @@ impl LayoutCache {
                 && let Some(ranked) = e.ranked.as_ref().or(new_ranks.as_ref())
                 && let Some(tree) = refit_same_splits(e, &triangles, ranked)?
             {
-                let geom = pack_triangles(n, e.order.iter().map(|&i| triangles[i as usize]))?;
+                let geom = pack_cached_order(&triangles, &e.order)?;
                 if new_ranks.is_some() {
                     e.ranked = new_ranks;
                 }
