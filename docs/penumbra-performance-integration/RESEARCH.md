@@ -169,6 +169,8 @@ byte-identical and is not promoted.
 
 [Design and qualification runner](../penumbra-gpu-timestamps/README.md): opt-in tiled-final wgpu TIMESTAMP_QUERY, actual primary/intersect/shade/shadow/sum GPU pass intervals and per-bounce totals, sample span and host submit/map/wait/collect separately. Four bounded query slots, no extra explicit queue submission or device poll per pass; instrumentation overhead must be measured. Actual-source decoder/layout tests 3 passed, module metadata check against wgpu 30.0.2 passed. Shared independent compile lock busy; full integration build and Radeon profiling not run. No native per-kernel numbers yet; prior host timings remain distinct.
 
+[Active queue profiling follow-up](../penumbra-gpu-timestamps/README.md): separate opt-in copies existing 4-byte queue headers; actual logical live/launched lanes and empty tile-sample counts per bounce, no shader change. Four isolated Rust tests and wgpu module metadata check passed; four synthetic analyzer tests passed. No native timing yet (shared independent compile lock held). New counterbalanced on/off/timestamp/occupancy study and conditional candidate selection preserve prior negative indirect results.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

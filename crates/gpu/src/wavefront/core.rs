@@ -1067,8 +1067,13 @@ impl Run {
             ((init("triangles", &geo, B::STORAGE), None), (init("nodes", &node, B::STORAGE), None))
         };
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
-        let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
-        let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
+        // A separately enabled occupancy probe copies just the existing
+        // queue header; no shader atomic or additional dispatch.
+        let occupancy = gpu.timestamp_reserve_bytes() != 0
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_GPU_OCCUPANCY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let queue_usage = B::STORAGE | B::COPY_DST | if occupancy { B::COPY_SRC } else { B::empty() };
+        let q0 = empty("even queue", 4 + u64::from(pixels) * 4, queue_usage);
+        let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, queue_usage);
         let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
@@ -1100,7 +1105,8 @@ impl Run {
         };
         let even = group(&q0, &q1);
         let odd = group(&q1, &q0);
-        let timestamp_profile = if gpu.timestamp_reserve_bytes() != 0 { gpu_timestamps::Profile::new(device, &gpu.queue, depth) } else { None };
+        let timestamp_profile =
+            if gpu.timestamp_reserve_bytes() != 0 { gpu_timestamps::Profile::new(device, &gpu.queue, depth, occupancy) } else { None };
         if gpu.timestamp_reserve_bytes() != 0 && timestamp_profile.is_none() {
             log::warn!("Penumbra GPU timestamps unavailable for this run");
         }
@@ -1203,7 +1209,7 @@ impl Run {
         let wait_start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
         self.wait(last)?;
         if let (Some(profile), Some(mapped), Some(submit), Some(wait_start)) = (&mut self.timestamp_profile, mapped, submit, wait_start) {
-            profile.collect(count, mapped, submit, wait_start.elapsed())?;
+            profile.collect(count, self.pixels, mapped, submit, wait_start.elapsed())?;
         }
         self.sample = end;
         Ok(())
@@ -1226,12 +1232,18 @@ impl Run {
             encoder.clear_buffer(&self.q0, 0, Some(4));
         }
         dispatch(&mut encoder, &self.even, &self.pipelines.primary);
+        if let Some(profile) = &self.timestamp_profile {
+            profile.record_queue(&mut encoder, slot, 0, &self.q0);
+        }
         for b in 0..self.depth {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
             encoder.clear_buffer(next, 0, Some(4));
             dispatch(&mut encoder, bind, &self.pipelines.intersect);
             dispatch(&mut encoder, bind, &self.pipelines.shade);
             dispatch(&mut encoder, bind, &self.pipelines.shadow);
+            if let Some(profile) = &self.timestamp_profile {
+                profile.record_queue(&mut encoder, slot, b + 1, next);
+            }
         }
         dispatch(&mut encoder, &self.even, &self.pipelines.sum);
         if let Some(profile) = &self.timestamp_profile {

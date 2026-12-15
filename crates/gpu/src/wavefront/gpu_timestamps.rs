@@ -12,15 +12,35 @@ pub(super) const RESERVE_BYTES: u64 = 64 * 1024;
 struct QueryLayout {
     words: u32,
     stride: u64,
+    queue_words: u32,
 }
 impl QueryLayout {
-    fn new(depth: u32) -> Option<Self> {
+    fn new(depth: u32, occupancy: bool) -> Option<Self> {
         if depth > MAX_DEPTH {
             return None;
         }
         let words = 2 * (2 + 3 * depth);
-        let stride = (u64::from(words) * 8).div_ceil(RESOLVE_ALIGNMENT) * RESOLVE_ALIGNMENT;
-        Some(Self { words, stride })
+        let queue_words = if occupancy { depth } else { 0 };
+        let stride = (u64::from(words) * 8 + u64::from(queue_words) * 4).div_ceil(RESOLVE_ALIGNMENT) * RESOLVE_ALIGNMENT;
+        Some(Self { words, stride, queue_words })
+    }
+    fn queue_offset(self, slot: u32, bounce: u32) -> Option<u64> {
+        (slot < MAX_BATCH && bounce < self.queue_words).then(|| u64::from(slot) * self.stride + u64::from(self.words) * 8 + u64::from(bounce) * 4)
+    }
+    fn decode_queues(self, bytes: &[u8], pixels: u32) -> Option<[QueueTiming; MAX_DEPTH as usize]> {
+        if bytes.len() != self.queue_words as usize * 4 {
+            return None;
+        }
+        let mut totals = [QueueTiming::default(); MAX_DEPTH as usize];
+        let launched = u64::from(pixels.div_ceil(64)) * 64;
+        for (total, word) in totals.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            let live = u32::from_le_bytes(*word);
+            if live > pixels {
+                return None;
+            }
+            *total = QueueTiming { live: u64::from(live), launched, empty: u64::from(live == 0) };
+        }
+        Some(totals)
     }
     fn stage(self, pass: u32) -> usize {
         if pass == 0 {
@@ -51,6 +71,20 @@ impl QueryLayout {
         Some(timing)
     }
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct QueueTiming {
+    live: u64,
+    launched: u64,
+    empty: u64,
+}
+impl QueueTiming {
+    fn accumulate(&mut self, other: Self) {
+        self.live += other.live;
+        self.launched += other.launched;
+        self.empty += other.empty;
+    }
+}
+
 #[derive(Default, Debug)]
 struct SampleTiming {
     stages: [f64; 5],
@@ -79,6 +113,7 @@ pub(super) struct Profile {
     layout: QueryLayout,
     period: f64,
     totals: SampleTiming,
+    queues: [QueueTiming; MAX_DEPTH as usize],
     samples: u64,
     batches: u64,
     submit: std::time::Duration,
@@ -86,8 +121,8 @@ pub(super) struct Profile {
     collect: std::time::Duration,
 }
 impl Profile {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, depth: u32) -> Option<Self> {
-        let layout = QueryLayout::new(depth)?;
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, depth: u32, occupancy: bool) -> Option<Self> {
+        let layout = QueryLayout::new(depth, occupancy)?;
         let period = f64::from(queue.get_timestamp_period());
         if !period.is_finite() || period <= 0. {
             return None;
@@ -117,6 +152,7 @@ impl Profile {
             layout,
             period,
             totals: SampleTiming::default(),
+            queues: [QueueTiming::default(); MAX_DEPTH as usize],
             samples: 0,
             batches: 0,
             submit: Default::default(),
@@ -130,6 +166,13 @@ impl Profile {
             query_set: &self.query,
             beginning_of_pass_write_index: Some(index),
             end_of_pass_write_index: Some(index + 1),
+        }
+    }
+    pub(super) fn record_queue(&self, encoder: &mut wgpu::CommandEncoder, slot: u32, bounce: u32, queue: &wgpu::Buffer) {
+        if let Some(offset) = self.layout.queue_offset(slot, bounce) {
+            // Queue ABI: first four bytes are the active count. The copy
+            // follows the producing pass, before the next consumer.
+            encoder.copy_buffer_to_buffer(queue, 0, &self.readback, offset, 4);
         }
     }
     pub(super) fn resolve(&self, encoder: &mut wgpu::CommandEncoder, slot: u32) {
@@ -148,6 +191,7 @@ impl Profile {
     pub(super) fn collect(
         &mut self,
         count: u32,
+        pixels: u32,
         recv: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
         submit: std::time::Duration,
         wait: std::time::Duration,
@@ -156,11 +200,21 @@ impl Profile {
         recv.recv_timeout(std::time::Duration::from_secs(5))??;
         let mapped = self.readback.slice(..u64::from(count) * self.layout.stride).get_mapped_range()?;
         let mut batch = SampleTiming::default();
+        let mut queues = [QueueTiming::default(); MAX_DEPTH as usize];
         let mut valid = true;
         for slot in 0..count {
             let offset = (u64::from(slot) * self.layout.stride) as usize;
             if let Some(sample) = self.layout.decode(&mapped[offset..offset + self.layout.words as usize * 8], self.period) {
                 batch.accumulate(sample);
+                let queue_start = offset + self.layout.words as usize * 8;
+                let queue_end = queue_start + self.layout.queue_words as usize * 4;
+                let Some(decoded) = self.layout.decode_queues(&mapped[queue_start..queue_end], pixels) else {
+                    valid = false;
+                    break;
+                };
+                for (total, sample) in queues.iter_mut().zip(decoded) {
+                    total.accumulate(sample);
+                }
             } else {
                 valid = false;
                 break;
@@ -169,9 +223,12 @@ impl Profile {
         drop(mapped);
         self.readback.unmap();
         if !valid {
-            return Err("invalid or nonmonotonic Penumbra GPU timestamps".into());
+            return Err("invalid Penumbra GPU timestamp or active queue receipt".into());
         }
         self.totals.accumulate(batch);
+        for (total, sample) in self.queues.iter_mut().zip(queues) {
+            total.accumulate(sample);
+        }
         self.samples += u64::from(count);
         self.batches += 1;
         self.submit += submit;
@@ -201,6 +258,9 @@ impl Profile {
         for (bounce, [intersect, shade, shadow]) in self.totals.bounces[..depth].iter().enumerate() {
             eprintln!("PERF_GPU_BOUNCE,{bounce},{:.6},{:.6},{:.6}", intersect / 1e6, shade / 1e6, shadow / 1e6);
         }
+        for (bounce, q) in self.queues[..self.layout.queue_words as usize].iter().enumerate() {
+            eprintln!("PERF_GPU_QUEUE,{bounce},{},{},{}", q.live, q.launched, q.empty);
+        }
     }
 }
 
@@ -210,7 +270,7 @@ mod tests {
     #[test]
     fn bounded_query_slots_and_alignment() {
         for depth in 0..=MAX_DEPTH {
-            let l = QueryLayout::new(depth).unwrap();
+            let l = QueryLayout::new(depth, false).unwrap();
             assert_eq!(l.words, 4 + depth * 6);
             assert_eq!(l.stride % RESOLVE_ALIGNMENT, 0);
             assert!(l.stride >= u64::from(l.words) * 8);
@@ -223,11 +283,11 @@ mod tests {
                 }
             }
         }
-        assert!(QueryLayout::new(MAX_DEPTH + 1).is_none());
+        assert!(QueryLayout::new(MAX_DEPTH + 1, false).is_none());
     }
     #[test]
     fn exact_delta_before_float_conversion_and_stage_totals() {
-        let l = QueryLayout::new(2).unwrap();
+        let l = QueryLayout::new(2, false).unwrap();
         let origin = 1u64 << 60;
         let values = (0..l.words).map(|i| origin + u64::from(i) * 3);
         let bytes: Vec<_> = values.flat_map(u64::to_le_bytes).collect();
@@ -250,8 +310,39 @@ mod tests {
         assert!(l.decode(&bad, 2.).is_none());
     }
     #[test]
+    fn queue_slots_are_disjoint_and_counts_bounded() {
+        for depth in 0..=MAX_DEPTH {
+            let l = QueryLayout::new(depth, true).unwrap();
+            assert!(l.stride * u64::from(MAX_BATCH) * 2 <= RESERVE_BYTES);
+            for slot in 0..MAX_BATCH {
+                for b in 0..depth {
+                    let offset = l.queue_offset(slot, b).unwrap();
+                    assert_eq!(offset % 4, 0);
+                    assert!(offset >= u64::from(slot) * l.stride + u64::from(l.words) * 8);
+                    assert!(offset + 4 <= u64::from(slot + 1) * l.stride);
+                }
+                assert!(l.queue_offset(slot, depth).is_none());
+            }
+            assert!(l.queue_offset(MAX_BATCH, 0).is_none());
+        }
+        let l = QueryLayout::new(3, true).unwrap();
+        let data: Vec<_> = [65u32, 3, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+        let q = l.decode_queues(&data, 65).unwrap();
+        assert_eq!(q[0], QueueTiming { live: 65, launched: 128, empty: 0 });
+        assert_eq!(q[1], QueueTiming { live: 3, launched: 128, empty: 0 });
+        assert_eq!(q[2], QueueTiming { live: 0, launched: 128, empty: 1 });
+        let mut sum = q[2];
+        sum.accumulate(q[1]);
+        assert_eq!(sum, QueueTiming { live: 3, launched: 256, empty: 1 });
+        assert!(l.decode_queues(&data[..8], 65).is_none());
+        assert!(l.decode_queues(&data, 64).is_none());
+        let off = QueryLayout::new(3, false).unwrap();
+        assert!(off.queue_offset(0, 0).is_none());
+        assert_eq!(off.decode_queues(&[], 65).unwrap(), [QueueTiming::default(); MAX_DEPTH as usize]);
+    }
+    #[test]
     fn overlapping_pass_intervals_are_not_summed_as_elapsed() {
-        let l = QueryLayout::new(0).unwrap();
+        let l = QueryLayout::new(0, false).unwrap();
         let bytes: Vec<_> = [10u64, 30, 20, 40].into_iter().flat_map(u64::to_le_bytes).collect();
         let t = l.decode(&bytes, 1.).unwrap();
         assert_eq!(t.stages, [20., 0., 0., 0., 20.]);

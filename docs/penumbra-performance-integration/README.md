@@ -118,6 +118,8 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Diagnostic and runner](../penumbra-gpu-timestamps/README.md): opt-in per-stage/per-bounce GPU intervals and separate host submission, wait and collection. Bounded query resources; exact profile on/off comparisons required. Three isolated CPU checks and wgpu module metadata check passed; full native integration/driver qualification blocked by shared compile lane.
 
+[Active queue and automated analysis follow-up](../penumbra-gpu-timestamps/README.md): independently opt-in active queue receipts and complete-study analyzer, four Rust and four synthetic Python checks passed; native overhead and counters unqualified.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.

@@ -67,6 +67,33 @@ the very workload being measured. First compare instrumented and
 uninstrumented variants of the same executable before interpreting
 any timing. No claimed zero overhead.
 
+## Active queue measurement (separate opt-in)
+
+With timestamps requested, the additional
+`SOLIDCRAFT_EXPERIMENTAL_GPU_OCCUPANCY=1` flag records the existing
+first four bytes of the incoming path queue after primary generation
+and after each completed shadow stage except the last. No shader
+changes, new atomics, extra dispatch, or additional host wait.
+Queue buffers get COPY_SRC only for this diagnostic. Header copies
+are written into disjoint regions of the same sample readback slots,
+never overlapping resolved timestamps. The maximum explicit buffer
+size and conservative admission estimate remain unchanged. The
+copies can introduce GPU barriers and perturb pass timings, so
+compare the occupancy diagnostic separately from timestamp-only.
+
+PERF_GPU_QUEUE reports zero-based bounce, summed live path count,
+summed launched lanes (rounded to 64-wide groups), and number of
+tile-sample calls with an empty incoming queue. Logical useful-work
+density is live/launched, **not** shader wave occupancy, SIMDs active,
+or measured hardware utilization. In particular the shadow kernel
+also checks ray.state.z; incoming queue length is an upper bound on
+actual shadow rays, not a count of occlusion queries. The opaque
+witness has no adaptive sampling: verify initial count equals
+width*height*spp, nonincreasing counts, identical launch denominators,
+ordered per-bounce records, and exact count equality across matched
+occupancy arms. No claim about branching optical paths from this
+control.
+
 ## Qualification plan
 
 Use the shared locks in established order and the existing target.
@@ -79,32 +106,68 @@ Build the library with pinned Cargo, then link the existing generic
 dependency fingerprints, including log. Run the new runner with
 the same arguments as the prior study (private origin only locally).
 
-    python3 run.py PRIVATE_WORK 320 4 1 OX OY OZ base base-profile threaded threaded-profile
-    python3 run.py PRIVATE_WORK 640 8 1 OX OY OZ base base-profile threaded threaded-profile threaded-profile threaded base-profile base
-    python3 run.py PRIVATE_WORK 1920 8 1 OX OY OZ base base-profile threaded threaded-profile threaded-profile threaded base-profile base
+    # Smoke all three instrumentation states, both traversal routes.
+    python3 run.py PRIVATE_WORK 320 4 1 OX OY OZ base base-profile base-occupancy threaded threaded-profile threaded-occupancy
 
-Only advance to 4K after exact parity and real timestamps, with
-instrumentation overhead quantified. Optional batch2/batch4
-comparison against threaded is separate, not assumed beneficial.
-The runner accepts only exact PNG/EXR parity, actual conversion
-markers, matching completed histogram and timestamp receipt counts,
-positive GPU span, eight ordered bounce receipts with matching stage totals,
-and finite nonnegative durations. Record RSS,
-device-wide VRAM, host phase totals, and native pass timings. Do
-not publish private hashes. Full optical, other vendors, real
-application export and full CI remain separate gates.
+    # Counterbalanced 640x360 screen; two fresh processes per profile.
+    python3 run.py PRIVATE_WORK 640 8 1 OX OY OZ base base-profile base-occupancy threaded threaded-profile threaded-occupancy threaded-occupancy threaded-profile threaded base-occupancy base-profile base
+
+    # Advance only if the previous stage has exact parity, valid receipts
+    # and acceptable overhead. Repeat at 1080p with same sample count.
+    python3 run.py PRIVATE_WORK 1920 8 1 OX OY OZ base base-profile base-occupancy threaded threaded-profile threaded-occupancy threaded-occupancy threaded-profile threaded base-occupancy base-profile base
+
+The runner requires a fresh output directory and emits a manifest
+before starting and a completion marker only after all route,
+count and parity gates pass. Summarize the resulting directory with:
+
+    python3 analyze.py PRIVATE_WORK/timestamp-640-8-1
+
+The analyzer rejects incomplete or mixed studies; reports median
+process-level mean frame wall, ranges and repeat counts, mean
+stage/bounce intervals, host and memory receipts, profile overhead
+against matching uninstrumented routes, and logical live-lane
+fractions. For the occupancy variant only, it flags sparse,
+expensive bounces with <=25% live lanes and >=5% of the sum of
+measured GPU pass intervals. These thresholds are screening
+heuristics, not estimated savings or hardware occupancy. Timing
+shares normalize by interval sum, not GPU elapsed time. Only
+advance to 4K after valid results and quantifying overhead; use
+the timestamp-only and uninstrumented modes for throughput if
+the header-copy probe materially perturbs timing. Compare warm
+driver-cache runs separately; do not use smoke as a speed claim.
+
+## Candidate selection after profiling
+
+| Observation | Next isolated experiment | Qualification |
+| --- | --- | --- |
+| Intersect dominates | Canonical traversal and opaque slab/triangle specialization; inspect generated GPU code before replacing division or changing arithmetic | Exact edge, signed-zero, contact and independent dense holdout; preserve visit/tie order. Compare against threaded, not only old stack. |
+| Shadow dominates | Specialize opaque any-hit traversal; protected hardware ray-query candidate only when conservative equivalence/fallback is justified | Separate real shadow-ray count from incoming queue upper bound; exact misses, edges, source exclusion and optical fallback. |
+| Sparse late bounces still expensive | Selective indirect dispatch for expensive passes only; do not repeat broad indirect policy | Compare dense versus selective path including producer/barrier cost; previous generic indirect experiments regressed. |
+| Shade dominates | Profile material branches and memory traffic; specialize opaque path without changing RNG, operation order or medium semantics | Coordinate optical changes with #18; preserve EXR/PNG parity for exact variants. |
+| Host submission/collection dominates | Reduce command recording or map frequency without changing sample sequence or cancellation boundaries | Timestamp overhead control; measure actual cancellation and memory. Batch4 was near-neutral on dense CAD. |
+
+Select the largest measured bottleneck, not the largest potential
+lane-count reduction. Retain the previously recovered exact replay
+research as a separate traversal candidate; do not port its
+historical approximate RT or near-first comparator blindly.
+Use matched A/B/B/A uninstrumented full-frame tests for throughput
+after each isolated experiment, report negative results, and
+require independent opaque and optical cases before any default
+change. Full unfiltered geometry admission, other vendors,
+representative 32/64 spp, application export, and CI remain
+separate gates.
 
 ## Current evidence
 
-Actual-source isolated CPU decoder/layout tests: **3 passed,
+Actual-source isolated CPU decoder/layout/queue tests: **4 passed,
 0 failed**. Depths 0..16, slot count/alignment, large integer tick
 deltas, malformed lengths/periods/reversed intervals, and overlapping
-pass intervals, including stage/bounce aggregation. Actual module metadata typecheck with wgpu 30.0.2
+pass intervals, including stage/bounce aggregation and disjoint bounded queue slots, count validation, rounded lanes and empty samples. Actual module metadata typecheck with wgpu 30.0.2
 and the existing pinned dependency artifact passed with -D warnings.
-This is not a full GPU crate build or a driver execution.
+Four synthetic analyzer checks also passed (overhead and sparse screening, incomplete study, mismatched totals/coverage, order/route). These are not measured GPU data. This is not a full GPU crate build or a driver execution.
 
 The independent compile lock was occupied and memory pressure
-exceeded the normal qualification threshold during implementation.
+exceeded the normal qualification threshold during implementation and follow-up.
 No competing build or GPU benchmark launched. Native timing,
 integration build and driver validation still required; no per-kernel
 result has been measured yet. No installed release, defaults or
