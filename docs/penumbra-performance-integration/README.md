@@ -120,6 +120,8 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Active queue and automated analysis follow-up](../penumbra-gpu-timestamps/README.md): independently opt-in active queue receipts and complete-study analyzer, four Rust and four synthetic Python checks passed; native overhead and counters unqualified.
 
+[Native GPU timing evidence and selective traversal candidate](../penumbra-gpu-timestamps/NATIVE-RESULTS.md): exact GPU crate build at 0aba9b6; 18 native processes/36 exact comparisons, ~99.9% of summed pass intervals in intersection and shadow. Targeted indirect candidate 983fc2c remains unqualified; no full-HD/4K timestamp or production-optical claim.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.

@@ -157,7 +157,14 @@ change. Full unfiltered geometry admission, other vendors,
 representative 32/64 spp, application export, and CI remain
 separate gates.
 
-## Current evidence
+## Initial native qualification
+
+See [native results and aggregate receipts](NATIVE-RESULTS.md) for
+the successful pinned GPU build, 18 native processes/36 exact file
+comparisons and actual stage/bounce/queue evidence. The following
+section records the earlier isolated checks, before native execution.
+
+## Earlier evidence (pre-native)
 
 Actual-source isolated CPU decoder/layout/queue tests: **4 passed,
 0 failed**. Depths 0..16, slot count/alignment, large integer tick

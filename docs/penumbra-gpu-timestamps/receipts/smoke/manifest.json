@@ -1,0 +1,15 @@
+{
+  "width": 320,
+  "height": 180,
+  "samples": 4,
+  "frames": 1,
+  "modes": [
+    "base",
+    "base-profile",
+    "base-occupancy",
+    "threaded",
+    "threaded-profile",
+    "threaded-occupancy"
+  ],
+  "binary_sha256": "cf31e0dfe3005b4861f386b9299db5649488a785a33897ae179923c5f0768531"
+}

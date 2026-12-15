@@ -171,6 +171,8 @@ byte-identical and is not promoted.
 
 [Active queue profiling follow-up](../penumbra-gpu-timestamps/README.md): separate opt-in copies existing 4-byte queue headers; actual logical live/launched lanes and empty tile-sample counts per bounce, no shader change. Four isolated Rust tests and wgpu module metadata check passed; four synthetic analyzer tests passed. No native timing yet (shared independent compile lock held). New counterbalanced on/off/timestamp/occupancy study and conditional candidate selection preserve prior negative indirect results.
 
+[First native GPU timestamps and queue study](../penumbra-gpu-timestamps/NATIVE-RESULTS.md): exact 0aba9b6 Cargo GPU build; 18 processes/36 exact comparisons. 640x360/8 spp counterbalanced: unprofiled stack 7.005 s/threaded 5.503 s; matching profiling differences -0.04% to +0.60%. Timestamp-only intersect 4.357→3.331 s, shadow 1.761→1.308 s; late five bounces ~63% of interval sum at 5–24% live lanes. Selective expensive-pass indirect prototype 983fc2c implemented, full build and native parity blocked by occupied compile lane; no candidate speedup yet. Preserve previous negative indirect outcomes.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,
