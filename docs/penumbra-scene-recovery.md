@@ -153,3 +153,76 @@ different poses.
   No production shader change. Full crate test suite, general nested mesh
   runtime, sequence-plan integration, combined Opus/SELENE holdout and
   hosted CI remain gates before installation.
+
+## Retained nested transport and sequence adapter candidate (2026-12-15)
+
+The previous 49ea2c59cc67 native receipt remains valid for that source only.
+This follow-up introduces a runtime candidate for fully separated, connected,
+outward, polished nondispersive retained mesh shells (13..100000 triangles
+within the existing tiled shape/placement certificate). Mixed analytic/mesh
+nesting, rough nested optics, SSS, dispersion and authored straight shadows
+remain conservatively refused or approximated when necessary.
+
+- Reuse the same bounded clearance and bidirectional membership proof
+  during pair separation. Admit a parent relation only after both
+  individual shell certificates and a resolved exact pair proof; compile
+  surviving relations into a complete laminar graph. If any proven
+  parent/child is degraded, propagate recovery to its connected group.
+  The automatic recovery host selects the existing tiled profile for
+  multiple potentially eligible retained optical meshes; this is a quality
+  routing change, not a measured performance optimization.
+- Encode the certified parent occurrence in an unused optical triangle
+  brush lane and the uniform descriptor. No new GPU storage binding.
+  Traversal admits the current shell or its immediate child; entering and
+  exiting use the corresponding incident/transmitted IOR and restore
+  parent extinction. Missing parent descriptors terminate with the
+  existing optical diagnostic rather than inventing a medium. Strict
+  qualification keeps its former separation policy. Shared precision
+  predicates remain owned by #15; only medium eligibility and crossing
+  state change here.
+- Actual closed_mesh, optical_components and retained_separation modules
+  compiled in a standalone harness with Cargo-built dependencies:
+  **27/27 CPU tests**. New case certifies two 48-triangle sheared
+  subdivided shells in uploaded precision and proves containment,
+  rejects their penetrating variant. The added full-lowering assertion
+  checks parent occurrence packing and independent shell retention, but
+  has not yet run in the full GPU crate.
+- Renderer-side opt-in `wavefront::recovery_sequence::FrozenRecovery::apply_to_capture`
+  materializes the frozen recovery policy in a clone of ProductScene.
+  Stable optical occurrence bindings must match the complete catalog;
+  forced optical body and face transmissions retain extinction and
+  authored sheet thickness (or the documented 1 mm nominal thickness),
+  other materials, mesh Arcs, occurrence order and face IDs are retained.
+  Actual source module **5/5 CPU tests**, including reordered capture,
+  unchanged original, stable face metadata and invalid bindings.
+  This is an adapter for #19, not an installed export feature. #19 must
+  supply stable capture identities and obtain the actual per-pose modes
+  under the renderer's existing admission/lease; freeze after scanning
+  the sampled poses, apply to each immutable render capture, recertify
+  its final signature and invalidate history on changes. Do not duplicate
+  proof work or change the shared animation branch from #18.
+- The independent finite-depth reference now enumerates both Fresnel
+  polarizations and Snell-correct oblique Beer chord lengths. Extracted
+  exact-source CPU oracle passed normal/oblique and trapped TIR controls
+  (1/1). At IOR 1.5/2.4 the red reference is 0.3691305815762256
+  normal and 0.3642474170713081 at 0.35 rad. The trapped TIR control is
+  an oracle result only, not GPU validation.
+- Twelve composed WGSL variants passed Naga, formatting/diff checks passed.
+  Shader SHA-256 `69cf28ece4479fd226536b2043dc689b5bc4cbe8e1f028401b146d8f7b7adedd`.
+  New public native matrix is 44 planned renders at 1x/2x, including
+  sheared retained shell near-normal and oblique witnesses. Fresh
+  Cargo build and native execution were blocked by the shared build
+  lane (coordinated GPU validation, then #19 and #16); **no new native
+  result claimed**. Keep draft and do not install.
+- Dense Opus opaque PBR control: reuse #15's existing read-only private
+  neutral capture and public runner
+  `docs/penumbra-dense-cad/render.rs` at 0aba9b67e9586e4df0591cd7bb68806efe4a6d88,
+  staged a local adapter selecting the automatic recovery host for full
+  geometry. Compare strict full admission, recovery full and the prior
+  filtered control, starting 320x180/2 spp/depth 8, identical seed and
+  camera. Original input 1,204,191 triangles; previous filtered
+  control removed 82. Report actual admitted/retained counts and
+  omitted triangle diagnostics, image completion and healthy parity;
+  private assets/logs/images stay local. Staged, not executed.
+  SELENE contact animation, actual sequence integration and full
+  repository CI remain pending.

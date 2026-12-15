@@ -112,14 +112,12 @@ fn certify_clearance(a: &[Triangle], b: &[Triangle], clearance: f64, budget: &mu
 /// An AABB overlap is never a containment proof. Clearance and exact parity
 /// membership are jointly required; mixed/disconnected witnesses abstain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "nested mesh qualification; not yet admitted by the production tracer")]
 pub(super) enum ShellRelation {
     Separate,
     AContainsB,
     BContainsA,
 }
 
-#[allow(dead_code, reason = "nested mesh qualification; not yet admitted by the production tracer")]
 pub(super) fn certify_relation(
     a: &[Triangle],
     b: &[Triangle],
@@ -150,7 +148,6 @@ pub(super) fn certify_relation(
 /// Parent selection uses the proven relation graph, not AABB size or
 /// traversal order. The caller must supply all unordered pair relations.
 /// Return a parent index for each shell (None is air).
-#[allow(dead_code, reason = "nested mesh qualification; not yet admitted by the production tracer")]
 pub(super) fn containment_parents(count: usize, relations: &[(usize, usize, ShellRelation)]) -> Result<Vec<Option<usize>>> {
     if count > 64 || relations.len() != count.saturating_mul(count.saturating_sub(1)) / 2 {
         return Err(scene_error("incomplete or oversized nested optical relation graph"));
@@ -209,7 +206,7 @@ fn pair_context(mut error: JobError, optical: usize, other: usize) -> JobError {
 }
 
 pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count: usize, cancel: &CancelToken) -> Result<()> {
-    incompatible_shells(packed, glass, count, cancel, false).map(|_| ())
+    incompatible_shells(packed, glass, count, cancel, false, |_, _| false).map(|_| ())
 }
 
 /// Collect only optical occurrences implicated by a failed pair proof.
@@ -221,7 +218,9 @@ pub(super) fn incompatible_shells(
     count: usize,
     cancel: &CancelToken,
     recover: bool,
-) -> Result<Vec<usize>> {
+    allow_nested: impl Fn(&OpticalVolume, &OpticalVolume) -> bool,
+) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
+    let mut contains = Vec::new();
     let mut incompatible = std::collections::BTreeSet::new();
     let mut bodies = vec![Vec::<Triangle>::new(); count];
     let mut bounds = vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); count];
@@ -256,6 +255,12 @@ pub(super) fn incompatible_shells(
                 Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra retained optical contact query budget exceeded"))
             } else if other.is_some_and(|g| !g.mesh) {
                 Err(scene_error("Penumbra retains the bounds guard for analytic optical volumes"))
+            } else if let Some(other) = other.filter(|g| recover && allow_nested(shell, g)) {
+                certify_relation(&bodies[shell.body], body, clearance, &mut budget, cancel).map(|relation| match relation {
+                    ShellRelation::Separate => (),
+                    ShellRelation::AContainsB => contains.push((shell.body, other.body)),
+                    ShellRelation::BContainsA => contains.push((other.body, shell.body)),
+                })
             } else {
                 certify_pair(&bodies[shell.body], body, other.is_some(), clearance, &mut budget, cancel)
             };
@@ -275,7 +280,21 @@ pub(super) fn incompatible_shells(
             }
         }
     }
-    Ok(incompatible.into_iter().collect())
+    // An approximate member cannot be left inside a certified parent,
+    // nor may a child's certified parent disappear after a separate failure.
+    loop {
+        let before = incompatible.len();
+        for &(a, b) in &contains {
+            if incompatible.contains(&a) || incompatible.contains(&b) {
+                incompatible.insert(a);
+                incompatible.insert(b);
+            }
+        }
+        if incompatible.len() == before {
+            break;
+        }
+    }
+    Ok((incompatible.into_iter().collect(), contains))
 }
 
 #[cfg(test)]
@@ -342,6 +361,39 @@ mod tests {
         assert!(relation(&a, &disconnected).is_err());
         c.cancel();
         assert_eq!(relation(&a, &b).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn sheared_subdivided_shells_pass_exact_retained_topology_and_containment() {
+        let shell = |scale: f64, offset: f64| {
+            let p = [[-4., -4., -2.], [4., -4., -2.], [4., 4., -2.], [-4., 4., -2.], [-4., -4., 2.], [4., -4., 2.], [4., 4., 2.], [-4., 4., 2.]]
+                .map(|[x, y, z]| Vec3::new(scale * (x + 0.25 * z) + offset, scale * y, scale * z));
+            let mut out = Vec::new();
+            for f in
+                [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]
+            {
+                let [a, b, c] = f.map(|i| p[i]);
+                let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+                for t in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+                    out.push(t.map(|p| [p.x, p.y, p.z]));
+                }
+            }
+            out
+        };
+        let outer = shell(2.0, 0.0);
+        let inner = shell(1.0, 0.0);
+        let c = CancelToken::default();
+        for shell in [&outer, &inner] {
+            let packed: Vec<_> = shell.iter().map(|t| t.map(|p| p.map(|v| v as f32))).collect();
+            let (lo, hi) = packed.iter().flatten().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), p| {
+                (std::array::from_fn(|i| lo[i].min(p[i])), std::array::from_fn(|i| hi[i].max(p[i])))
+            });
+            let ids = super::super::closed_mesh::certify_tiled_placement(&packed, [0.0, 0.0, 40.0], lo, hi, &c).unwrap();
+            assert_eq!(ids.len(), 48);
+            assert!(ids.iter().all(|&id| id > 0.0));
+        }
+        assert_eq!(certify_relation(&outer, &inner, MIN_CLEARANCE, &mut SeparationBudget::default(), &c).unwrap(), ShellRelation::AContainsB);
+        assert!(certify_relation(&outer, &shell(1.0, 7.0), MIN_CLEARANCE, &mut SeparationBudget::default(), &c).is_err());
     }
 
     #[test]

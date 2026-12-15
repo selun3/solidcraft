@@ -1,33 +1,50 @@
-//! Qualification-only sequence policy. The animation caller must provide
+//! Explicit sequence recovery policy. The animation caller must provide
 //! stable occurrence keys for the complete sampled sequence, not packed BVH
 //! indices. No frame or image data is retained, and no document is modified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+pub enum Mode {
     Certified { parent: Option<u64> },
     Sheet,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Observation {
+pub struct Observation {
     pub key: u64,
     pub mode: Mode,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PlanError {
+pub enum PlanError {
     Catalog,
     Parent,
     Cycle,
     NoFrames,
     FrameCount,
+    SceneBinding,
+    Material,
 }
 
-pub(super) struct SequencePlanner {
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Catalog => "optical occurrence catalog or planned recovery mode changed",
+            Self::Parent => "optical parent is missing, invalid, or requires unplanned recovery",
+            Self::Cycle => "optical parent relation contains a cycle",
+            Self::NoFrames => "sequence recovery needs at least one sampled pose",
+            Self::FrameCount => "sequence recovery frame count overflow",
+            Self::SceneBinding => "captured optical occurrence bindings do not match the frozen catalog",
+            Self::Material => "cannot construct a bounded recovery sheet",
+        })
+    }
+}
+impl std::error::Error for PlanError {}
+
+pub struct SequencePlanner {
     catalog: Vec<u64>,
     groups: Vec<usize>,
     needs_sheet: Vec<bool>,
     frames: u64,
 }
 
-pub(super) struct FrozenRecovery {
+pub struct FrozenRecovery {
     catalog: Vec<u64>,
     forced: Vec<u64>,
     frames: u64,
@@ -71,7 +88,7 @@ fn ordered(catalog: &[u64], observations: &[Observation]) -> Result<Vec<Observat
 }
 
 impl SequencePlanner {
-    pub(super) fn new(mut catalog: Vec<u64>) -> Result<Self, PlanError> {
+    pub fn new(mut catalog: Vec<u64>) -> Result<Self, PlanError> {
         if catalog.len() > 1024 {
             return Err(PlanError::Catalog);
         }
@@ -91,7 +108,7 @@ impl SequencePlanner {
         index
     }
 
-    pub(super) fn observe(&mut self, observations: &[Observation]) -> Result<(), PlanError> {
+    pub fn observe(&mut self, observations: &[Observation]) -> Result<(), PlanError> {
         let frame = ordered(&self.catalog, observations)?;
         let frames = self.frames.checked_add(1).ok_or(PlanError::FrameCount)?;
         for (i, o) in frame.into_iter().enumerate() {
@@ -109,7 +126,7 @@ impl SequencePlanner {
         Ok(())
     }
 
-    pub(super) fn freeze(mut self) -> Result<FrozenRecovery, PlanError> {
+    pub fn freeze(mut self) -> Result<FrozenRecovery, PlanError> {
         if self.frames == 0 {
             return Err(PlanError::NoFrames);
         }
@@ -131,18 +148,64 @@ impl SequencePlanner {
 }
 
 impl FrozenRecovery {
-    pub(super) fn forced_sheets(&self) -> &[u64] {
+    pub fn forced_sheets(&self) -> &[u64] {
         &self.forced
     }
-    pub(super) fn frame_count(&self) -> u64 {
+    pub fn frame_count(&self) -> u64 {
         self.frames
+    }
+
+    /// Materialize only the recovery choices in a captured render copy.
+    /// The caller supplies stable occurrence keys for each optical body in
+    /// scene order and the actual per-pose observations from the renderer.
+    /// No mesh vertices, names, face identities, or authoring materials are
+    /// modified in the original ProductScene. Only the approximation's
+    /// authored/nominal sheet thickness and extinction survive in the copy.
+    /// This helper is opt-in; the exporter must verify the resulting mode
+    /// signature after final preparation before accepting history.
+    pub fn apply_to_capture(
+        &self,
+        scene: &solidcraft_render::ProductScene,
+        keys: &[Option<u64>],
+        observations: &[Observation],
+    ) -> Result<solidcraft_render::ProductScene, PlanError> {
+        use solidcraft_render::transmission::Transmission;
+        let _signature = self.signature(observations)?;
+        if keys.len() != scene.meshes.len() {
+            return Err(PlanError::SceneBinding);
+        }
+        let mut captured = Vec::new();
+        for (body, key) in scene.meshes.iter().zip(keys) {
+            let optical = body.transmission.is_some() || body.faces.iter().any(|f| f.transmission.is_some());
+            match (optical, key) {
+                (true, Some(key)) => captured.push(*key),
+                (false, None) => (),
+                _ => return Err(PlanError::SceneBinding),
+            }
+        }
+        captured.sort_unstable();
+        if captured != self.catalog {
+            return Err(PlanError::SceneBinding);
+        }
+        let mut copy = scene.clone();
+        let sheet =
+            |t: Transmission| Transmission::new(t.extinction(), Some(t.thin_wall_thickness_mm().unwrap_or(1.0))).map_err(|_| PlanError::Material);
+        for (body, key) in copy.meshes.iter_mut().zip(keys) {
+            if key.is_some_and(|id| self.forced.binary_search(&id).is_ok()) {
+                body.transmission = body.transmission.map(sheet).transpose()?;
+                for face in &mut body.faces {
+                    face.transmission = face.transmission.map(sheet).transpose()?;
+                }
+            }
+        }
+        Ok(copy)
     }
 
     /// Apply one immutable plan to every pose. The sorted mode/parent
     /// signature may be compared exactly to reject incompatible history.
     /// A later unplanned sheet is an explicit replan/cut, not a silent
     /// promotion of a new recovery mode mid-clip.
-    pub(super) fn signature(&self, observations: &[Observation]) -> Result<Vec<Observation>, PlanError> {
+    pub fn signature(&self, observations: &[Observation]) -> Result<Vec<Observation>, PlanError> {
         let mut frame = ordered(&self.catalog, observations)?;
         for o in &mut frame {
             let forced = self.forced.binary_search(&o.key).is_ok();
@@ -211,6 +274,46 @@ mod tests {
         assert_eq!(plan.frame_count(), 1);
         assert!(plan.forced_sheets().is_empty());
     }
+    #[test]
+    fn apply_materializes_only_forced_stable_keys_in_a_render_copy() {
+        use solidcraft_geom::{Aabb3, Mesh};
+        use solidcraft_kernel_api::Vec3;
+        use solidcraft_render::{FaceAppearance, ProductMesh, ProductScene, transmission::Transmission};
+        use std::sync::Arc;
+        let authored = Transmission::new(Vec3::new(0.1, 0.2, 0.3), None).unwrap();
+        let explicit = Transmission::new(Vec3::new(0.3, 0.2, 0.1), Some(2.0)).unwrap();
+        let body = |name: &str, t| ProductMesh {
+            name: name.into(),
+            mesh: Arc::new(Mesh::default()),
+            color: [120; 3],
+            opacity: 1.0,
+            surface: None,
+            transmission: t,
+            faces: vec![],
+        };
+        let mut a = body("A", Some(authored));
+        a.faces.push(FaceAppearance { face: 37, color: [10; 3], opacity: 1.0, surface: None, transmission: Some(explicit) });
+        let b = body("B", Some(authored));
+        let opaque = body("Opaque", None);
+        let mut planner = SequencePlanner::new(vec![100, 200]).unwrap();
+        planner.observe(&[cert(100, None), cert(200, None)]).unwrap();
+        planner.observe(&[sheet(100), cert(200, None)]).unwrap();
+        let plan = planner.freeze().unwrap();
+        let scene = ProductScene { meshes: vec![b, opaque, a], bounds: Aabb3::EMPTY };
+        let observed = [cert(200, None), cert(100, None)];
+        let rendered = plan.apply_to_capture(&scene, &[Some(200), None, Some(100)], &observed).unwrap();
+        assert_eq!(rendered.meshes[0].transmission, Some(authored));
+        assert_eq!(rendered.meshes[1].transmission, None);
+        assert_eq!(rendered.meshes[2].transmission.unwrap().thin_wall_thickness_mm(), Some(1.0));
+        assert_eq!(rendered.meshes[2].transmission.unwrap().extinction(), authored.extinction());
+        assert_eq!(rendered.meshes[2].faces[0].face, 37);
+        assert_eq!(rendered.meshes[2].faces[0].transmission, Some(explicit));
+        assert_eq!(scene.meshes[2].transmission, Some(authored));
+        assert!(Arc::ptr_eq(&rendered.meshes[2].mesh, &scene.meshes[2].mesh));
+        assert!(plan.apply_to_capture(&scene, &[Some(100), None, Some(100)], &observed).is_err());
+        assert!(plan.apply_to_capture(&scene, &[Some(200), Some(100), None], &observed).is_err());
+    }
+
     #[test]
     fn sequence_order_does_not_change_frozen_group() {
         let frames = [

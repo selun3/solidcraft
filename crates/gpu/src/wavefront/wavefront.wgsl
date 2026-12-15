@@ -496,7 +496,9 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                 var take=false;
                 var orientation=false;
                 if shell {
-                    if t.brush.x<=0.0 || index==excluded || (medium>0.0 && medium!=t.a.w) {continue;}
+                    let occupied=medium==t.a.w;
+                    let parent=select(0.0,t.brush.y,camera.optical_upper.z!=0u);
+                    if t.brush.x<=0.0 || index==excluded || (!occupied && medium!=parent) {continue;}
                     // Plane IDs are local to a shell. At an exit in air the
                     // next hit can have the same plane number on another body.
                     let same_previous=t.a.w==previous_shell;
@@ -508,10 +510,10 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                     // crossing or overrides an opaque hit.
                     let tie=4.8e-7*max(1.0,result.distance);
                     let limit=min(end,result.distance+select(0.0,tie,same_best));
-                    dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0,origin_low,volume_origin);
+                    dist=shell_triangle_hit(t,o,d,limit,same_previous,occupied,origin_low,volume_origin);
                     if dist>=limit {continue;}
                     let side=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
-                    orientation=select((side<0.0),(side>0.0),medium>0.0);
+                    orientation=select((side<0.0),(side>0.0),occupied);
                     let ambiguous=same_best && abs(dist-result.distance)<=tie && orientation!=best_orientation;
                     take=select(dist<result.distance,orientation,ambiguous);
                 } else {
@@ -939,7 +941,8 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
             } else if t.brush.x>0.0 {
                 let outward=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
                 let entering=dot(ray.d.xyz,outward)<0.0;
-                if (entering && ray.medium.w==t.a.w) || (!entering && ray.medium.w==0.0) {
+                let parent=select(0.0,t.brush.y,camera.optical_upper.z!=0u);
+                if (entering && ray.medium.w==t.a.w) || (!entering && ray.medium.w==parent) {
                     retry_shell=t.a.w;
                 }
             }
@@ -947,7 +950,7 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
         if retry_shell>0.0 && (RECOVER_OPTICAL_PATHS || retained_subsurface(retry_shell).x>0.0) {
             for(var k=0u;k<camera.optical_meta.x;k++){
                 if camera.optical[k].lo.w==retry_shell && camera.optical[k].hi.w<0.0 {
-                    let recovered=recover_retained_crossing(ray.o.xyz,ray.d.xyz,h.distance,retry_shell,ray.state.y,low,ray.medium.w>0.0);
+                    let recovered=recover_retained_crossing(ray.o.xyz,ray.d.xyz,h.distance,retry_shell,ray.state.y,low,ray.medium.w==retry_shell);
                     if recovered.error!=0u {h.error|=recovered.error;}
                     else if recovered.index!=MISS {h=recovered;}
                     break;
@@ -1424,15 +1427,19 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         var parent_medium=vec4(0.0);
         if analytic_hit && camera.optical_upper.z!=0u && camera.optical[slot].hi.w==0.0 {
             parent=camera.optical[slot].planes[3].w;
-            if parent>0.0 {
-                for(var k=0u;k<camera.optical_meta.x;k++) {
-                    if camera.optical[k].lo.w==parent {
-                        let p=camera.optical[k];
-                        parent_ior=select(p.attenuation_ior.w,p.optics[camera_band(i)],p.optics.x!=p.optics.z);
-                        parent_medium=vec4(p.attenuation_ior.xyz,parent);
-                    }
+        } else if mesh_boundary && camera.optical_upper.z!=0u {
+            parent=triangles[ray.state.y].brush.y;
+        }
+        if parent>0.0 {
+            for(var k=0u;k<camera.optical_meta.x;k++) {
+                if camera.optical[k].lo.w==parent {
+                    let p=camera.optical[k];
+                    parent_ior=select(p.attenuation_ior.w,p.optics[camera_band(i)],p.optics.x!=p.optics.z);
+                    parent_medium=vec4(p.attenuation_ior.xyz,parent);
+                    break;
                 }
             }
+            if parent_medium.w!=parent {ray.state.w|=8u;rays[i]=ray;return;}
         }
         if (entering && ray.medium.w!=parent) || (!entering && ray.medium.w!=occurrence) {
             ray.state.w|=8u;rays[i]=ray;return;

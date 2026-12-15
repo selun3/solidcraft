@@ -8,8 +8,10 @@ pub use bond_probe::{BondProbe, probe_bonded_native_hits};
 #[doc(hidden)]
 pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;
-#[allow(dead_code, reason = "sequence recovery qualification, not yet integrated with animation export")]
-mod recovery_sequence;
+/// Explicit renderer-side sequence recovery adapter; not automatically
+/// enabled for ordinary still renders or the current animation exporter.
+#[doc(hidden)]
+pub mod recovery_sequence;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod automatic;
@@ -1087,6 +1089,7 @@ struct OpticalVolume {
     rough_bond_material: Option<RoughBondConductor>,
     crossing_opaque_occurrence: Option<u32>,
     mesh: bool,
+    certified_mesh_parent: Option<usize>,
     straight_shadow: bool,
     finite_slab: bool,
     subsurface: [f32; 2],
@@ -1155,7 +1158,10 @@ fn nested_box_material(body: &solidcraft_render::ProductMesh) -> bool {
 // A parent is the smallest fully containing certified box. Prism and mesh
 // records never share this descriptor. Parent occurrence 0 denotes air.
 fn nested_parent(glass: &[OpticalVolume], child: &OpticalVolume) -> Option<usize> {
-    if child.mesh || child.prism_planes.is_some() || child.ideal_opaque_box.is_some() {
+    if child.mesh {
+        return child.certified_mesh_parent;
+    }
+    if child.prism_planes.is_some() || child.ideal_opaque_box.is_some() {
         return None;
     }
     glass
@@ -1172,6 +1178,29 @@ fn nested_parent(glass: &[OpticalVolume], child: &OpticalVolume) -> Option<usize
             volume(a).total_cmp(&volume(b)).then(a.body.cmp(&b.body))
         })
         .map(|g| g.body)
+}
+
+fn nested_mesh_material(body: &solidcraft_render::ProductMesh) -> bool {
+    body.mesh.triangle_count() >= 13
+        && body.transmission.is_some_and(|t| {
+            t.thin_wall_thickness_mm().is_none()
+                && !t.shadow_transmission()
+                && t.subsurface().is_none_or(|s| !s.active())
+                && t.model().is_none_or(|m| m.roughness == 0.0 && m.thin_film.is_none() && m.dispersion.is_none())
+        })
+}
+
+fn nested_mesh_pair(a: &OpticalVolume, b: &OpticalVolume) -> bool {
+    let eligible = |g: &OpticalVolume| {
+        g.mesh
+            && g.alpha == 0.0
+            && g.indices[0] == g.indices[2]
+            && !g.straight_shadow
+            && !g.finite_slab
+            && g.subsurface[0] == 0.0
+            && g.ideal_opaque_box.is_none()
+    };
+    eligible(a) && eligible(b) && (nested_contains(a.lo, a.hi, b.lo, b.hi) || nested_contains(b.lo, b.hi, a.lo, a.hi))
 }
 
 fn optical_volume(
@@ -1311,6 +1340,7 @@ fn optical_volume(
         rough_bond_material: None,
         crossing_opaque_occurrence: None,
         mesh,
+        certified_mesh_parent: None,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
         finite_slab,
         subsurface,
@@ -1542,6 +1572,9 @@ fn prepare_scene_geometry(
     };
     let mut retries = 0;
     loop {
+        for g in &mut glass {
+            g.certified_mesh_parent = None;
+        }
         let mut failed_optical = None;
         let result = lower_scene_profile(
             scene,
@@ -1555,9 +1588,12 @@ fn prepare_scene_geometry(
             &mut failed_optical,
         )
         .and_then(|mut geometry| {
+            let mut mesh_contains = Vec::new();
             if workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
                 if recover {
-                    let rejected = retained_separation::incompatible_shells(&geometry, &glass, scene.meshes.len(), cancel, true)?;
+                    let (rejected, contains) =
+                        retained_separation::incompatible_shells(&geometry, &glass, scene.meshes.len(), cancel, true, nested_mesh_pair)?;
+                    mesh_contains = contains;
                     if !rejected.is_empty() {
                         for triangle in &mut geometry {
                             let index = triangle.occurrence as usize - 1;
@@ -1606,10 +1642,11 @@ fn prepare_scene_geometry(
                 loop {
                     let rejected: Vec<_> = glass
                         .iter()
-                        .filter(|g| !g.mesh && g.prism_planes.is_none())
+                        .filter(|g| g.prism_planes.is_none())
                         .filter(|g| {
                             scene.meshes.iter().enumerate().any(|(i, other)| {
-                                if i == g.body || !nested_box_material(other) || glass.iter().any(|v| v.body == i) {
+                                let eligible = if g.mesh { nested_mesh_material(other) } else { nested_box_material(other) };
+                                if i == g.body || !eligible || glass.iter().any(|v| v.body == i) {
                                     return false;
                                 }
                                 let bounds = other.mesh.bounds();
@@ -1635,6 +1672,35 @@ fn prepare_scene_geometry(
                         }
                     }
                     glass.retain(|g| !rejected.contains(&g.body));
+                }
+            }
+            // Compile all proven surviving relations into a laminar parent graph.
+            // Every omitted relation has already passed exterior separation.
+            if !mesh_contains.is_empty() {
+                use retained_separation::ShellRelation;
+                let ids: Vec<_> = glass.iter().filter(|g| g.mesh).map(|g| g.body).collect();
+                let mut relations = Vec::new();
+                for a in 0..ids.len() {
+                    for b in a + 1..ids.len() {
+                        let relation = if mesh_contains.contains(&(ids[a], ids[b])) {
+                            ShellRelation::AContainsB
+                        } else if mesh_contains.contains(&(ids[b], ids[a])) {
+                            ShellRelation::BContainsA
+                        } else {
+                            ShellRelation::Separate
+                        };
+                        relations.push((a, b, relation));
+                    }
+                }
+                let parents = retained_separation::containment_parents(ids.len(), &relations)?;
+                for (i, parent) in parents.into_iter().enumerate() {
+                    let g = glass.iter_mut().find(|g| g.body == ids[i]).expect("certified mesh identity");
+                    g.certified_mesh_parent = parent.map(|p| ids[p]);
+                }
+                for t in &mut geometry {
+                    if let Some(g) = glass.iter().find(|g| g.mesh && g.body + 1 == t.occurrence as usize) {
+                        t.brush[1] = g.certified_mesh_parent.map_or(0.0, |p| (p + 1) as f32);
+                    }
                 }
             }
             check_optics(&glass)?;
@@ -2767,6 +2833,7 @@ mod tests {
                 rough_bond_material: None,
                 crossing_opaque_occurrence: None,
                 mesh: false,
+                certified_mesh_parent: None,
                 straight_shadow: false,
                 finite_slab: false,
                 subsurface: [0.0; 2],
@@ -2875,6 +2942,22 @@ mod tests {
                 assert_eq!(triangle.brush, [0.0; 4]);
             }
         }
+        // The same mesh profile admits actual containment, with an explicit
+        // parent occurrence in both the CPU descriptor and packed triangle.
+        let mut outer = shell(0.0);
+        let mut inner = shell(0.0);
+        for p in &mut Arc::make_mut(&mut outer.mesh).positions {
+            *p = Vec3::new(2.0 * p.x + 0.5 * p.z, 2.0 * p.y, 2.0 * p.z);
+        }
+        for p in &mut Arc::make_mut(&mut inner.mesh).positions {
+            *p = Vec3::new(p.x + 0.25 * p.z, p.y, p.z);
+        }
+        let nested = ProductScene { meshes: vec![inner, outer, shell(18.0)], bounds: Aabb3::EMPTY };
+        let (geometry, glass) = prepare_scene_geometry(&nested, &request, options, Workload::TiledFinal, 144, &cancel, true, |_| Ok(()))?;
+        assert_eq!(glass.len(), 3);
+        assert_eq!(glass.iter().find(|g| g.body == 0).unwrap().certified_mesh_parent, Some(1));
+        assert!(glass.iter().filter(|g| g.body != 0).all(|g| g.certified_mesh_parent.is_none()));
+        assert!(geometry.iter().all(|t| t.optics_or_coat[3] > 0.0 && t.brush[0] > 0.0 && t.brush[1] == if t.occurrence == 1 { 2.0 } else { 0.0 }));
         Ok(())
     }
 

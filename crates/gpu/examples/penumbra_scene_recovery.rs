@@ -144,10 +144,10 @@ fn nested_witness(host: &ImageHost, strict: &ImageHost, serial: &mut u64, scale:
     Ok(())
 }
 
-// Independent normal-incidence path enumeration: sum reflected and
-// transmitted paths through air / outer / inner / outer / air, with the
-// actual per-segment extinction and eta-squared radiance Jacobian.
-fn layered_reference(indices: [f64; 5], extinction: [f64; 5], layer: usize, direction: i32, depth: u32) -> f64 {
+// Independent parallel-layer path enumeration: Snell's conserved
+// tangential optical momentum gives the oblique chord and both Fresnel
+// polarizations. Recursion accounts for repeated internal reflections.
+fn layered_reference(indices: [f64; 5], extinction: [f64; 5], momentum: f64, layer: usize, direction: i32, depth: u32) -> f64 {
     if (layer == 0 && direction < 0) || (layer == 4 && direction > 0) {
         return 1.0;
     }
@@ -157,12 +157,32 @@ fn layered_reference(indices: [f64; 5], extinction: [f64; 5], layer: usize, dire
     let next = (layer as i32 + direction) as usize;
     let ni = indices[layer];
     let nt = indices[next];
-    let reflectance = ((ni - nt) / (ni + nt)).powi(2);
-    let distance = [0.0, 2.0, 4.0, 2.0, 0.0][layer];
+    let ci = (1.0 - (momentum / ni).powi(2)).sqrt();
+    let distance = [0.0, 2.0, 4.0, 2.0, 0.0][layer] / ci;
     let attenuation = (-distance * extinction[layer]).exp();
+    if momentum >= nt {
+        return attenuation * layered_reference(indices, extinction, momentum, layer, -direction, depth - 1);
+    }
+    let ct = (1.0 - (momentum / nt).powi(2)).sqrt();
+    let rs = (ni * ci - nt * ct) / (ni * ci + nt * ct);
+    let rp = (nt * ci - ni * ct) / (nt * ci + ni * ct);
+    let reflectance = 0.5 * (rs * rs + rp * rp);
     attenuation
-        * (reflectance * layered_reference(indices, extinction, layer, -direction, depth - 1)
-            + (1.0 - reflectance) * (ni / nt).powi(2) * layered_reference(indices, extinction, next, direction, depth - 1))
+        * (reflectance * layered_reference(indices, extinction, momentum, layer, -direction, depth - 1)
+            + (1.0 - reflectance) * (ni / nt).powi(2) * layered_reference(indices, extinction, momentum, next, direction, depth - 1))
+}
+
+#[test]
+fn normal_oblique_and_tir_reference() {
+    let n = [1.0, 1.5, 2.4, 1.5, 1.0];
+    let tau = [0.0, 0.07, 0.2, 0.07, 0.0];
+    let normal = layered_reference(n, tau, 0.0, 0, 1, 15);
+    assert!((normal - 0.3691305815762256).abs() < 1e-12);
+    let oblique = layered_reference(n, tau, 0.35_f64.sin(), 0, 1, 15);
+    assert!((oblique - 0.3642474170713081).abs() < 1e-12);
+    // A ray starting inside the central layer with tangential momentum
+    // above both adjacent IORs remains trapped in this reference model.
+    assert_eq!(layered_reference(n, [0.0; 5], 1.6, 2, 1, 15), 0.0);
 }
 
 fn mean_rgb(exr: &[u8], w: usize, h: usize) -> [f64; 3] {
@@ -188,10 +208,30 @@ fn mean_rgb(exr: &[u8], w: usize, h: usize) -> [f64; 3] {
     rgb.map(|v| v / (w * h) as f64)
 }
 
-fn nested_ior_witness(host: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
+// Subdivide each face, then shear using exact dyadic coordinates. This is
+// a 48-triangle general closed shell, not a certified analytic cuboid.
+fn retained_shell(mut body: ProductMesh) -> ProductMesh {
+    let source = body.mesh.clone();
+    let mut mesh = Mesh::default();
+    for f in &source.triangles {
+        let [a, b, c] = f.map(|i| source.positions[i as usize]);
+        let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+        for triangle in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+            let at = mesh.positions.len() as u32;
+            mesh.positions.extend(triangle.map(|p| Vec3::new(p.x + 0.25 * p.z, p.y, p.z)));
+            mesh.triangles.push([at, at + 1, at + 2]);
+            mesh.tri_face.push(0);
+        }
+    }
+    body.mesh = Arc::new(mesh);
+    body
+}
+
+fn nested_ior_witness(host: &ImageHost, serial: &mut u64, scale: u32, retained: bool, oblique: bool) -> R<()> {
+    let angle: f64 = if oblique { 0.35 } else { 0.0 };
     let req: ImageRequest = serde_json::from_value(json!({
         "width":32,"height":32,"background":[0,0,0],"transparent_background":false,
-        "camera":{"target":[0,0,0],"yaw":0.0,"pitch":1.5707963267948966,"distance":40.0,"fov":0.005}
+        "camera":{"target":[0,0,0],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2-angle,"distance":40.0,"fov":0.005}
     }))?;
     let opt: JobOptions = serde_json::from_value(json!({
         "samples":128,"seed":37,"max_depth":16,"linear_exr":true,"lighting":{"environment":[1,1,1]}
@@ -207,13 +247,26 @@ fn nested_ior_witness(host: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
     inner.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 2.4)?);
     outer.transmission = Some(Transmission::new(Vec3::new(outer_tau[0], outer_tau[1], outer_tau[2]), None)?);
     inner.transmission = Some(Transmission::new(Vec3::new(inner_tau[0], inner_tau[1], inner_tau[2]), None)?);
+    if oblique {
+        // Make the finite side boundaries unreachable in the depth-16
+        // narrow-angle fixture, retaining the original layer thicknesses.
+        for b in [&mut outer, &mut inner] {
+            for p in &mut Arc::make_mut(&mut b.mesh).positions {
+                *p = Vec3::new(p.x * 8.0, p.y * 8.0, p.z);
+            }
+        }
+    }
+    if retained {
+        outer = retained_shell(outer);
+        inner = retained_shell(inner);
+    }
     *serial += 1;
     let (_, exr) = render(host, *serial, scene(vec![outer, inner]), &req, JobOptions { supersampling: scale, ..opt })?;
     let got = mean_rgb(&exr, 32, 32);
     let expected = std::array::from_fn::<_, 3, _>(|k| {
-        layered_reference([1.0, 1.5, 2.4, 1.5, 1.0], [0.0, outer_tau[k], inner_tau[k], outer_tau[k], 0.0], 0, 1, 15)
+        layered_reference([1.0, 1.5, 2.4, 1.5, 1.0], [0.0, outer_tau[k], inner_tau[k], outer_tau[k], 0.0], angle.sin(), 0, 1, 15)
     });
-    println!("scale {scale}: unequal-IOR nested mean {got:?}, path enumeration {expected:?}");
+    println!("scale {scale}: unequal-IOR nested retained={retained} oblique={oblique} mean {got:?}, path enumeration {expected:?}");
     for k in 0..3 {
         assert!((got[k] - expected[k]).abs() < 0.008, "nested unequal-IOR channel {k}: {} != {}", got[k], expected[k]);
     }
@@ -356,7 +409,9 @@ fn main() -> R<()> {
         println!("scale {scale}: strict refusal, exact clean/dirty PNG+EXR, crossed glass, empty film passed");
         shadow_witness(&host, &mut serial, scale)?;
         nested_witness(&host, &strict, &mut serial, scale)?;
-        nested_ior_witness(&host, &mut serial, scale)?;
+        nested_ior_witness(&host, &mut serial, scale, false, false)?;
+        nested_ior_witness(&host, &mut serial, scale, true, false)?;
+        nested_ior_witness(&host, &mut serial, scale, true, true)?;
         contact_sequence(&host, &mut serial, &req, options)?;
         coincident_witness(&host, &mut serial, &req, options)?;
         texture_witness(&host, &strict, &mut serial, &req, options)?;

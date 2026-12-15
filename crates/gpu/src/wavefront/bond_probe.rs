@@ -165,6 +165,7 @@ pub fn probe_bonded_native_hits(glass: &[[V3; 3]], carrier: &[[V3; 3]], cancel: 
         rough_bond_material: None,
         crossing_opaque_occurrence: None,
         mesh: true,
+        certified_mesh_parent: None,
         straight_shadow: false,
         finite_slab: false,
         subsurface: [0.0; 2],
