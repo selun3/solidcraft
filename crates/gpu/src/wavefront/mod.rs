@@ -8,6 +8,8 @@ pub use bond_probe::{BondProbe, probe_bonded_native_hits};
 #[doc(hidden)]
 pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;
+#[allow(dead_code, reason = "sequence recovery qualification, not yet integrated with animation export")]
+mod recovery_sequence;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod automatic;

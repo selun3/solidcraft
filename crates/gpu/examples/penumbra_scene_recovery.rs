@@ -144,6 +144,82 @@ fn nested_witness(host: &ImageHost, strict: &ImageHost, serial: &mut u64, scale:
     Ok(())
 }
 
+// Independent normal-incidence path enumeration: sum reflected and
+// transmitted paths through air / outer / inner / outer / air, with the
+// actual per-segment extinction and eta-squared radiance Jacobian.
+fn layered_reference(indices: [f64; 5], extinction: [f64; 5], layer: usize, direction: i32, depth: u32) -> f64 {
+    if (layer == 0 && direction < 0) || (layer == 4 && direction > 0) {
+        return 1.0;
+    }
+    if depth == 0 {
+        return 0.0;
+    }
+    let next = (layer as i32 + direction) as usize;
+    let ni = indices[layer];
+    let nt = indices[next];
+    let reflectance = ((ni - nt) / (ni + nt)).powi(2);
+    let distance = [0.0, 2.0, 4.0, 2.0, 0.0][layer];
+    let attenuation = (-distance * extinction[layer]).exp();
+    attenuation
+        * (reflectance * layered_reference(indices, extinction, layer, -direction, depth - 1)
+            + (1.0 - reflectance) * (ni / nt).powi(2) * layered_reference(indices, extinction, next, direction, depth - 1))
+}
+
+fn mean_rgb(exr: &[u8], w: usize, h: usize) -> [f64; 3] {
+    assert_eq!(&exr[..8], &[118, 47, 49, 1, 2, 0, 0, 0]);
+    let cstr_end = |i: usize| i + exr[i..].iter().position(|&b| b == 0).unwrap() + 1;
+    let mut n = 8;
+    while exr[n] != 0 {
+        n = cstr_end(cstr_end(n));
+        n += 4 + u32::from_le_bytes(exr[n..n + 4].try_into().unwrap()) as usize;
+    }
+    let mut rgb = [0.0; 3];
+    for y in 0..h {
+        let entry = n + 1 + y * 8;
+        let row = u64::from_le_bytes(exr[entry..entry + 8].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(exr[row + 4..row + 8].try_into().unwrap()) as usize, 16 * w);
+        for (c, plane) in [3, 2, 1].into_iter().enumerate() {
+            for x in 0..w {
+                let p = row + 8 + (plane * w + x) * 4;
+                rgb[c] += f64::from(f32::from_le_bytes(exr[p..p + 4].try_into().unwrap()));
+            }
+        }
+    }
+    rgb.map(|v| v / (w * h) as f64)
+}
+
+fn nested_ior_witness(host: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":32,"height":32,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[0,0,0],"yaw":0.0,"pitch":1.5707963267948966,"distance":40.0,"fov":0.005}
+    }))?;
+    let opt: JobOptions = serde_json::from_value(json!({
+        "samples":128,"seed":37,"max_depth":16,"linear_exr":true,"lighting":{"environment":[1,1,1]}
+    }))?;
+    let mut outer = cube("Outer IOR 1.5", 0.0);
+    for p in &mut Arc::make_mut(&mut outer.mesh).positions {
+        *p = *p * 2.0;
+    }
+    let mut inner = cube("Inner IOR 2.4", 0.0);
+    let outer_tau = [0.07, 0.12, 0.2];
+    let inner_tau = [0.2, 0.35, 0.5];
+    outer.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 1.5)?);
+    inner.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 2.4)?);
+    outer.transmission = Some(Transmission::new(Vec3::new(outer_tau[0], outer_tau[1], outer_tau[2]), None)?);
+    inner.transmission = Some(Transmission::new(Vec3::new(inner_tau[0], inner_tau[1], inner_tau[2]), None)?);
+    *serial += 1;
+    let (_, exr) = render(host, *serial, scene(vec![outer, inner]), &req, JobOptions { supersampling: scale, ..opt })?;
+    let got = mean_rgb(&exr, 32, 32);
+    let expected = std::array::from_fn::<_, 3, _>(|k| {
+        layered_reference([1.0, 1.5, 2.4, 1.5, 1.0], [0.0, outer_tau[k], inner_tau[k], outer_tau[k], 0.0], 0, 1, 15)
+    });
+    println!("scale {scale}: unequal-IOR nested mean {got:?}, path enumeration {expected:?}");
+    for k in 0..3 {
+        assert!((got[k] - expected[k]).abs() < 0.008, "nested unequal-IOR channel {k}: {} != {}", got[k], expected[k]);
+    }
+    Ok(())
+}
+
 fn contact_sequence(host: &ImageHost, serial: &mut u64, req: &ImageRequest, opt: JobOptions) -> R<()> {
     let mut metal = receiver();
     metal.name = "Metal contact surface".into();
@@ -280,6 +356,7 @@ fn main() -> R<()> {
         println!("scale {scale}: strict refusal, exact clean/dirty PNG+EXR, crossed glass, empty film passed");
         shadow_witness(&host, &mut serial, scale)?;
         nested_witness(&host, &strict, &mut serial, scale)?;
+        nested_ior_witness(&host, &mut serial, scale)?;
         contact_sequence(&host, &mut serial, &req, options)?;
         coincident_witness(&host, &mut serial, &req, options)?;
         texture_witness(&host, &strict, &mut serial, &req, options)?;

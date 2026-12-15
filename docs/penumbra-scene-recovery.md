@@ -110,3 +110,46 @@ different poses.
   Full repository CI, full Rust suite, native unequal-IOR and arbitrary
   nested mesh transport, large unfiltered holdout, perceptual continuity,
   and combined-lane installation remain pending.
+
+## Precision, sequence policy and unequal-IOR follow-up (2026-12-15)
+
+- 13/13 actual optical-components/retained-separation CPU module tests:
+  two new extreme-coordinate cases exercise nested clearance on exact
+  binary32 coordinates around 8,000 mm and cyclic winding recovery on a
+  skinny triangle extending to 9,000 mm; collapsed packed area is refused.
+- 4/4 isolated sequence planner tests. The qualification-only planner
+  consumes the sampled optical-body modes with stable occurrence keys;
+  union-find connects every certified nested relationship encountered.
+  If a body needs sheet fallback at any sampled pose, its whole connected
+  group is frozen to that mode for the clip. Independent certified bodies
+  remain unchanged. Invalid catalogs, cycles, unplanned fallbacks and
+  parent contradictions reject the plan; mode/parent signatures can
+  invalidate history. No frames or images are retained. The renderer
+  and Animation #19 do **not** yet consume this plan. No claim of
+  perceptual continuity between distinct poses or arbitrary motion.
+- Offline Cargo CI-profile library build passed. Full public recovery
+  witness rerun on isolated RX 9070 XT Vulkan/RADV: **40/40 renders**,
+  both 1x and 2x; all prior comparisons preserved. New 32x32, 128-spp,
+  depth-16, near-normal nested box witness uses IOR 1.5 outside / 2.4
+  inside with distinct absorption and a separate finite-depth path
+  enumeration reference (Fresnel, Beer, eta-squared). Mean linear RGB:
+
+  | Case | R | G | B |
+  | --- | ---: | ---: | ---: |
+  | Reference | 0.369130582 | 0.199186922 | 0.112879678 |
+  | Native 1x | 0.368675058 | 0.198828552 | 0.112663425 |
+  | Native 2x | 0.369049204 | 0.199167116 | 0.112939234 |
+
+  All six additional channel checks passed (absolute tolerance 0.008;
+  maximum observed difference 0.000456). Near-normal incidence only:
+  this is not a general TIR, roughness, spectral or nested mesh result.
+- Executable SHA-256:
+  `346859e510c6df5ba16eb91166b2cfc9afd36a9141563b2707732b3cd663f6cb`.
+  Tested source: parent 00bd14b8fa1ec54b54b5bc0cda05555a2294095f
+  plus tracked diff SHA-256
+  `143c462d4cd32b1176057e093ebae31211ffd0bfdaedb540d447d11ad442f25a`
+  and new recovery_sequence.rs SHA-256
+  `cdab710096e27d3404f61d9538a348e264550161fe12376a6ba1553c3652e739`.
+  No production shader change. Full crate test suite, general nested mesh
+  runtime, sequence-plan integration, combined Opus/SELENE holdout and
+  hosted CI remain gates before installation.

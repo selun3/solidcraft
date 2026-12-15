@@ -345,6 +345,33 @@ mod tests {
     }
 
     #[test]
+    fn retained_clearance_scales_with_large_binary32_coordinates() {
+        let pack = |shell: [Triangle; 4]| shell.map(|t| t.map(|p| p.map(|x| f64::from(x as f32))));
+        let outer = pack(tetra(8000.0, 1.0));
+        let inner = pack(tetra(8001.0, 0.1));
+        let almost_contact = pack(tetra(8000.001, 0.1));
+        let far = pack(tetra(8003.0, 0.1));
+        let bounds = ([8000.0; 3], [8008.0; 3]);
+        let clearance = clearance_if_close(bounds, bounds).unwrap();
+        assert!(clearance > 0.03);
+        let c = CancelToken::default();
+        let relation = |b: &[Triangle]| certify_relation(&outer, b, clearance, &mut SeparationBudget::default(), &c);
+        assert_eq!(relation(&inner).unwrap(), ShellRelation::AContainsB);
+        assert_eq!(relation(&far).unwrap(), ShellRelation::Separate);
+        assert!(relation(&almost_contact).is_err());
+    }
+
+    #[test]
+    fn far_skinny_triangle_preserves_packed_winding_but_not_collapsed_area() {
+        let p = [[9000.0_f32, 9000.0, 0.0], [1.0, 1.0, 0.0], [1.0 + f32::EPSILON, 1.0, 0.0]];
+        let original = p.map(|a| Vec3::new(f64::from(a[0]), f64::from(a[1]), f64::from(a[2])));
+        let (order, normal) = cad_geom::retained_triangle::stable_packed_winding(p, original).unwrap();
+        assert!(order == [1, 2, 0] || order == [2, 0, 1]);
+        assert!(normal[2] > 0.0);
+        assert!(cad_geom::retained_triangle::stable_packed_winding([p[0], p[1], p[1]], original).is_none());
+    }
+
+    #[test]
     fn nested_graph_uses_proven_immediate_parent_not_input_order() {
         use ShellRelation::*;
         let relations = [(0, 1, AContainsB), (0, 2, AContainsB), (0, 3, Separate), (1, 2, AContainsB), (1, 3, Separate), (2, 3, Separate)];
