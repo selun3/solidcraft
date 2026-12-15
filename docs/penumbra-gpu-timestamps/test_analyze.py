@@ -35,6 +35,25 @@ class TestAnalysis(unittest.TestCase):
         self.assertAlmostEqual(sum(p["stage_share_of_interval_sum"].values()),1.)
         self.assertEqual(r["exact_files"],6)
 
+    def test_threaded_reference_and_sparse_receipt(self):
+        m,c,a=fixture()
+        m["modes"]=["threaded","threaded-sparse"]
+        c.update(completed_arms=2,exact_files=4)
+        a=a[:2]
+        for arm,mode in zip(a,m["modes"]):
+            arm["mode"]=mode
+            arm["threaded_conversions"]=1
+        a[1]["frames"][0].update(sparse_completed_samples=16,sparse_prepare_passes=80,sparse_dispatches=160)
+        r=validate_and_summarize(m,c,a)
+        self.assertEqual(r["exact_files"],4)
+        a[1]["frames"][0]["sparse_dispatches"]=159
+        with self.assertRaises(ValueError):
+            validate_and_summarize(m,c,a)
+        a[1]["frames"][0]["sparse_dispatches"]=160
+        del a[1]["frames"][0]["sparse_prepare_passes"]
+        with self.assertRaises(ValueError):
+            validate_and_summarize(m,c,a)
+
     def test_reject_partial(self):
         m,c,a=fixture()
         with self.assertRaises(ValueError):

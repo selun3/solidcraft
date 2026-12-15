@@ -18,7 +18,7 @@ def route_name(mode):
 def validate_and_summarize(manifest, complete, arms):
     modes = manifest["modes"]
     frame_count = manifest["frames"]
-    if not modes or modes[0] != "base" or frame_count < 1:
+    if not modes or modes[0] not in ("base", "threaded") or frame_count < 1:
         raise ValueError("invalid study manifest")
     if len(arms) != len(modes) or complete["completed_arms"] != len(modes):
         raise ValueError("incomplete study")
@@ -36,6 +36,14 @@ def validate_and_summarize(manifest, complete, arms):
             raise ValueError("route mismatch")
         if [f["frame"] for f in arm["frames"]] != list(range(frame_count)):
             raise ValueError("missing frame")
+        for f in arm["frames"]:
+            keys = ("sparse_completed_samples", "sparse_prepare_passes", "sparse_dispatches")
+            if route_name(mode) == "threaded-sparse":
+                samples = sum((i + 1) * n for i, n in enumerate(f["batches"]))
+                if samples <= 0 or tuple(f.get(k) for k in keys) != (samples, samples * 5, samples * 10):
+                    raise ValueError("sparse route receipt mismatch")
+            elif any(k in f for k in keys):
+                raise ValueError("unexpected sparse route receipt")
         groups[mode].append(arm)
 
     report = {"settings": {k: manifest[k] for k in ("width", "height", "samples", "frames")},

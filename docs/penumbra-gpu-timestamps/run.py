@@ -1,7 +1,7 @@
 import os,sys,time,json,subprocess,hashlib,signal,math
 from pathlib import Path
 root=Path(sys.argv[1]); width=int(sys.argv[2]); spp=int(sys.argv[3]); frames=int(sys.argv[4]); origin=sys.argv[5:8]; modes=sys.argv[8:]
-assert width>0 and width%16==0 and spp>0 and frames>0 and modes and modes[0]=="base"
+assert width>0 and width%16==0 and spp>0 and frames>0 and modes and modes[0] in ("base","threaded")
 assert all(m.removesuffix("-occupancy").removesuffix("-profile") in ("base","threaded","threaded-batch2","threaded-batch4","threaded-sparse") for m in modes)
 pci=Path('/sys/bus/pci/devices/0000:03:00.0')
 out=root/f"timestamp-{width}-{spp}-{frames}";out.mkdir()

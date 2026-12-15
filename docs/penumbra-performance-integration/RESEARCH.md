@@ -175,6 +175,8 @@ byte-identical and is not promoted.
 
 [Selective sparse tail native result](../penumbra-sparse-tail/README.md): 14 processes/28 exact files; actual candidate 983fc2c compiled with private PR15 target. 640x360/8 spp threaded 5.462 s vs sparse 5.506 s (+0.805%), profiled GPU sample span 4.650→4.649 s. No throughput gain; keep off. Witness compile+link 0.763 s, rust-lld sampled ~0.121 s. No alternate-linker or production GPU claim.
 
+[Sparse Tail 4K follow-up](../penumbra-sparse-tail/README.md#independent-resolution-holdout-3840x2160--4-spp): same verified binary, A/B/B/A 3840x2160/4 spp depth 8, threaded 60.183837 s vs sparse 60.289387 s (+0.1754%), host trace submit/wait 56.775611→56.878943 s, eight exact files, four threaded conversions, two sparse frames (20,400 scheduled indirect passes). Neutral, no default change; no 4K GPU timestamp attribution.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

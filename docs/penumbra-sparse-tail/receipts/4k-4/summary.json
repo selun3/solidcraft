@@ -1,0 +1,45 @@
+{
+  "threaded": {
+    "wall_ms": 60183.836561000004,
+    "trace_wait_ms": 56775.611256000004,
+    "tiled_prepare_ms": 572.4643775,
+    "readback_merge_ms": 224.6271975,
+    "encoding_ms": 2413.812718,
+    "prepare_submission_ms": 89.9715295,
+    "max_wait_ms": 117.543975,
+    "peak_rss_kib": 598328,
+    "peak_device_vram_bytes": 1982304256
+  },
+  "threaded-sparse": {
+    "wall_ms": 60289.386522500005,
+    "trace_wait_ms": 56878.9425775,
+    "tiled_prepare_ms": 583.7177315,
+    "readback_merge_ms": 224.09191199999998,
+    "encoding_ms": 2405.670876,
+    "prepare_submission_ms": 86.8143135,
+    "max_wait_ms": 115.595738,
+    "peak_rss_kib": 598840,
+    "peak_device_vram_bytes": 1847660544
+  },
+  "wall_difference_pct": 0.17537925052852898,
+  "trace_difference_pct": 0.18199948748076622,
+  "provenance": {
+    "review_head": "26f97dc4356962c42a12ae7c3b0690e2eeaaef74",
+    "gpu_source": "983fc2c24cd511e608a2093d0cd385482a0b68a6",
+    "binary_sha256": "27b0a2e05a19c01c0f12056b211361e0ef336be7d9db493a6b802d530c4b3da9",
+    "runner_sha256": "1d8d65270ef47e05cfd4084e0c30855dded722ac28ef220a427c25ee41d6d695",
+    "reused_binary_from": "../provenance.json",
+    "new_build": false,
+    "admission": {
+      "wait_s": 46.8046519519994,
+      "psi_full_avg10": 0.21,
+      "available_kib": 55444912,
+      "gpu_busy_samples": [
+        6,
+        6,
+        6
+      ]
+    },
+    "installed_release_unchanged": "56c22b55333b441bca366160176c2e38efb6f47b"
+  }
+}

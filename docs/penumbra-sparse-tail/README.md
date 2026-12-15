@@ -62,8 +62,7 @@ threaded conversions, six sparse frames with 1,600 scheduled
 producer and 3,200 indirect passes in total. Candidate correctness
 validated only on this opaque fixture. The logical lane reduction
 does not translate into a measured throughput gain. Leave default
-off; do not extend this candidate to expensive 1080p/4K without
-a new reason. Surviving rays may dominate traversal cost; investigate
+off. A user-requested 4K holdout was subsequently completed below. Surviving rays may dominate traversal cost; investigate
 actual geometry predicates, register pressure, node/primitive
 visits, locality and protected hardware RT instead. Prior generic
 indirect-dispatch negative results remain relevant.
@@ -80,3 +79,66 @@ and exact private Cargo witness, under the private target and shared GPU/build l
 
     python3 run.py PRIVATE_WORK 320 4 1 OX OY OZ base threaded threaded-sparse threaded-profile threaded-sparse-profile
     python3 run.py PRIVATE_WORK 640 8 1 OX OY OZ base threaded threaded-sparse threaded-profile threaded-sparse-profile threaded-sparse-profile threaded-profile threaded-sparse threaded
+
+
+## Independent resolution holdout: 3840x2160 / 4 spp
+
+2026-12-15. User-requested follow-up to determine whether the
+640x360 result generalizes to a much larger resolution. Exact review
+HEAD `26f97dc4356962c42a12ae7c3b0690e2eeaaef74`, unchanged GPU
+implementation `983fc2c24cd511e608a2093d0cd385482a0b68a6`.
+The previously qualified binary was reused with verified SHA-256;
+no new compilation or linking. Same filtered opaque PBR control,
+depth 8, 1x, seed 37. Four fresh processes/devices with shared
+isolated warm shader cache, A/B/B/A order, no GPU timestamp
+instrumentation or queue-header probe. Existing tiled host phase
+diagnostics remain enabled in both routes.
+
+The first admission attempt was deferred by the joint integration
+build. On the retry, all seven target/build/GPU coordination
+locks were acquired after 46.805 s, memory full PSI avg10 0.21%,
+52.9 GiB available and three idle GPU samples at 6%. The wait
+is excluded from frame wall time. Installation unchanged.
+
+| Arm | Route | Frame wall (s) | Host trace submit/wait (s) | Longest call (ms) |
+| --- | --- | ---: | ---: | ---: |
+| A1 | threaded | 60.095352 | 56.672706 | 117.544 |
+| B1 | threaded-sparse | 60.216529 | 56.808818 | 115.596 |
+| B2 | threaded-sparse | 60.362244 | 56.949067 | 115.466 |
+| A2 | threaded | 60.272321 | 56.878516 | 117.419 |
+| Mean A | threaded | 60.183837 | 56.775611 | — |
+| Mean B | threaded-sparse | 60.289387 | 56.878943 | — |
+
+Wall difference **+0.1754%** (0.10555 s/frame); host trace
+submit/wait difference +0.1820%. This is essentially neutral,
+within the magnitude of the reference repeat spread, not a
+demonstrated improvement or meaningful regression. The 4K
+result independently confirms the earlier near-neutral outcome.
+All eight PNG/EXR file comparisons passed exactly, including
+reference repeats. Four actual threaded conversions, 1,020
+single tile-sample calls per frame; each sparse frame scheduled
+5,100 argument producer passes and 10,200 indirect dispatches.
+Totals for this holdout: 10,200 producer passes and 20,400
+indirect dispatches. These count scheduled passes, not measured
+physical groups. Peak child RSS 598,328 vs 598,840 KiB.
+Peak device-wide VRAM 1,982,304,256 vs 1,847,660,544 bytes;
+device-wide readings vary across arms (last reference
+1,846,181,888 bytes), so no candidate memory saving is claimed.
+
+Keep Sparse Tail off by default. Combined sparse campaign now
+18 processes, 36 exact file comparisons and eight sparse frames.
+Prioritize reducing per-ray traversal cost rather than expanding
+this scheduling strategy. No 4K per-kernel GPU timestamps,
+full optical scene, 32/64 spp, animation export, production
+defaults or CI qualification claimed.
+
+[Complete 4K receipts](receipts/4k-4/), including admission,
+provenance and phase summary. The shared runner and analyzer
+now accept a threaded first reference to avoid a redundant
+conventional stack render. The analyzer additionally checks
+sparse activation counts and rejects unexpected/missing receipts;
+five synthetic analyzer tests and all prior receipt sets pass.
+
+Reproduce under the same coordinated locks and matching binary:
+
+    python3 run.py PRIVATE_WORK 3840 4 1 OX OY OZ threaded threaded-sparse threaded-sparse threaded
