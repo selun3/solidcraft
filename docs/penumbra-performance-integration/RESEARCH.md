@@ -153,6 +153,10 @@ byte-identical and is not promoted.
 
 [Exact pinned results](../penumbra-four-arm/README.md): 28 measured native arms, 496 exact PNG/EXR file comparisons, actual route and cache counters, 4 exact H.264 outputs. Published implementation 5743261, instrumented source 7cb27c3. At 128x96, warm parallel-only -35.38% motion / -33.94% repeated poses, both -31.21% / -31.66%; cache alone -17.03% / -18.70%, with one build and seven refits but zero hits, including repeated moved poses. Parallel-only expanded at 320x240 -16.93% / -16.28%; optical 256x192 -10.33%. Retain separate local recent-pose correction as unqualified on this head. Full application exporter, representative 4K, full matrix, pinned full workspace and CI pending. No defaults or installed release changed.
 
+## Dense private CAD holdout (2026-12-15)
+
+[Native dense CAD study](../penumbra-dense-cad/README.md): actual visible 981-body, 1,204,191-triangle assembly; full geometry rejected by narrow-triangle admission. Separately filtered opaque PBR control removes 82 triangles (1,204,109 remain), no guard disabled. Parallel-only vs serial A/B/B/A: 640x360/4 spp 3.828→3.541 s mean frame (-7.50%), 1080p/8 spp 43.574→43.487 s (-0.20%, within observed variation). 24 exact PNG/EXR comparisons, six actual parallel builds, peak RSS/VRAM recorded. Actual full optical design, isolated tiled phase timings, 4K, exporter and CI not qualified. No private asset/output published, no defaults changed.
+
 ## Reproduction / reporting contract
 
 For every promoted candidate record source revision, compiler/backend,

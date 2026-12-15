@@ -102,6 +102,10 @@ ownership and acceptance criteria for subsequent optimization rounds.
 
 [Report and raw aggregate receipts](../penumbra-four-arm/README.md): compare exact base/cache/parallel/both, separate startup, preparation, trace waits and complete frame/encode. 28 native measured arms, 496 exact file comparisons and four matching synthetic MP4s. Parallel-only advanced; combined regressed versus it. Recent-pose correction remains separate. Adaptive subset of the full planned matrix, not a production 4K or application export qualification.
 
+## Dense private CAD holdout
+
+[Native report and aggregate receipts](../penumbra-dense-cad/README.md): 1.204M triangles; full geometry rejected, filtered opaque control exact in 24 file comparisons. Parallel-only -7.50% at 640x360/4 spp, negligible -0.20% at 1080p/8 spp. GPU tracing-dominated workloads need separate optimization; no full optical/4K claim.
+
 ## Verification gates
 
 - [x] Source PR cherry-picks and whitespace check.
