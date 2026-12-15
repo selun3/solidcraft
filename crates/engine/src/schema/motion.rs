@@ -527,6 +527,10 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_retime", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudyRetime")]
     pub retime_movement: Option<MotionStudyRetime>,
+    /// Set easing on one existing segment, addressed by exact endpoints.
+    #[serde(default, deserialize_with = "present_segment_easing", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudySegmentEasing")]
+    pub segment_easing: Option<MotionStudySegmentEasing>,
     /// Step-keyed configuration row switches `[{step, config}]`, replacing any the study has.
     #[serde(default, deserialize_with = "study_configs", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_configs_schema")]
@@ -570,6 +574,23 @@ pub struct MotionStudyRetime {
 
 fn present_retime<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MotionStudyRetime>, D::Error> {
     MotionStudyRetime::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudySegmentEasing {
+    pub joint: u64,
+    pub index: usize,
+    pub start: f64,
+    pub end: f64,
+    #[schemars(schema_with = "segment_easing_schema")]
+    pub easing: StudyEasing,
+}
+fn segment_easing_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum":["linear","ease_in","ease_out","ease_in_out","step"]})
+}
+fn present_segment_easing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudySegmentEasing>, D::Error> {
+    MotionStudySegmentEasing::deserialize(d).map(Some)
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its

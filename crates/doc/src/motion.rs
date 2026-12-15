@@ -95,6 +95,13 @@ pub struct StudyKey {
     pub curves: Vec<Option<String>>,
 }
 
+/// Reasons the preset editor cannot update a segment in the current study.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentEasingError {
+    MissingSegment,
+    FormulaSegment,
+}
+
 impl StudyKey {
     pub fn expr(&self, i: usize) -> Option<&str> {
         self.exprs.get(i).and_then(Option::as_deref)
@@ -110,6 +117,33 @@ impl StudyKey {
             self.exprs.pop();
         }
         self.normalize_segments();
+    }
+
+    /// Change one authored segment using both exact endpoint steps as a stale edit guard.
+    /// Formula segments are never overwritten by the preset easing editor.
+    pub fn set_segment_easing(&mut self, start: f64, end: f64, easing: StudyEasing) -> Result<(), SegmentEasingError> {
+        if !start.is_finite() || !end.is_finite() || end - start < 1e-12 || !(end - start).is_finite() {
+            return Err(SegmentEasingError::MissingSegment);
+        }
+        let seg = self
+            .points
+            .windows(2)
+            .position(|w| w[0].0.to_bits() == start.to_bits() && w[1].0.to_bits() == end.to_bits())
+            .ok_or(SegmentEasingError::MissingSegment)?;
+        if self.curve(seg).is_some() {
+            return Err(SegmentEasingError::FormulaSegment);
+        }
+        if easing == self.easing(seg) {
+            return Ok(());
+        }
+        if self.easings.len() <= seg {
+            self.easings.resize(seg + 1, StudyEasing::Linear);
+        }
+        self.easings[seg] = easing;
+        while self.easings.last().is_some_and(|e| e.is_linear()) {
+            self.easings.pop();
+        }
+        Ok(())
     }
 
     pub fn easing(&self, seg: usize) -> StudyEasing {
@@ -598,5 +632,31 @@ mod tests {
         assert_eq!(doc.assembly.studies[0].params[0].value, "root_span * 1");
         assert!(doc.rename_param("gap", "clearance").is_ok());
         assert_eq!(doc.assembly.studies[0].params[0].name, "clearance");
+    }
+}
+
+#[cfg(test)]
+mod guarded_segment_easing_tests {
+    use super::*;
+    #[test]
+    fn exact_endpoints_and_formula_guard_preserve_payload() {
+        let mut track = StudyKey {
+            joint: 7,
+            index: 0,
+            points: vec![(0., 0.), (2.125, 2.), (5.5, 4.), (8., 4.)],
+            exprs: vec![None, Some("travel".into())],
+            easings: vec![StudyEasing::Linear, StudyEasing::Step],
+            curves: vec![None, Some("t * 2 mm".into())],
+        };
+        let before = track.clone();
+        assert_eq!(track.set_segment_easing(2.125, 5.5, StudyEasing::EaseOut), Err(SegmentEasingError::FormulaSegment));
+        assert_eq!(track.set_segment_easing(0., 2.125_f64.next_up(), StudyEasing::EaseOut), Err(SegmentEasingError::MissingSegment));
+        assert_eq!(track, before);
+        track.set_segment_easing(0., 2.125, StudyEasing::EaseInOut).unwrap();
+        let mut expected = before.clone();
+        expected.easings[0] = StudyEasing::EaseInOut;
+        assert_eq!(track, expected);
+        track.set_segment_easing(0., 2.125, StudyEasing::Linear).unwrap();
+        assert_eq!(track, before);
     }
 }

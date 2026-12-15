@@ -6262,3 +6262,30 @@ fn retime_selected_movement_keys_is_one_undo_without_editing_the_joint() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.assembly.studies[0], before);
 }
+
+#[test]
+fn segment_easing_preserves_payload_and_rejects_stale_endpoints() {
+    let mut s = rail();
+    run(&mut s, "parameters.add", json!({"name":"travel","expression":"5 mm"}));
+    let study = run(
+        &mut s,
+        "motion.study",
+        json!({"steps":24,"keys":[{"joint":"Rail","points":[[0,0],[4.25,"travel"],[24,12]],"easings":["linear","step"]}]}),
+    )["study"]
+        .as_u64()
+        .unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    let joint = before.keys[0].joint;
+    let edit = |end, easing| json!({"study":study,"segment_easing":{"joint":joint,"index":0,"start":0.0,"end":end,"easing":easing}});
+    let undo = s.undo.len();
+    assert!(s.execute("motion.study", &edit(4.5, "ease_in")).is_err());
+    assert_eq!(s.doc.assembly.studies[0], before);
+    assert_eq!(s.undo.len(), undo);
+    run(&mut s, "motion.study", edit(4.25, "ease_in_out"));
+    let mut expected = before.clone();
+    expected.keys[0].easings[0] = solidcraft_doc::motion::StudyEasing::EaseInOut;
+    assert_eq!(s.doc.assembly.studies[0], expected);
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
+}

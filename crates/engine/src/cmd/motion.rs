@@ -130,6 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
+         segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
          configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
          → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
@@ -1289,6 +1290,44 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             },
         )?;
         s.doc_mut().assembly.studies[index] = after;
+        return Ok(reply);
+    }
+    if let Some(raw) = p.get("segment_easing") {
+        if p.as_object().is_none_or(|args| args.keys().any(|key| !matches!(key.as_str(), "study" | "segment_easing"))) {
+            return Err(bad(cmd, "segment_easing cannot be combined with other study edits"));
+        }
+        let index = existing.ok_or_else(|| bad(cmd, "segment_easing requires an existing study"))?;
+        let mut after = s.doc.assembly.studies[index].clone();
+        let op = serde_json::from_value::<crate::schema::motion::MotionStudySegmentEasing>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+        let track =
+            after.keys.iter_mut().find(|k| (k.joint, k.index) == (op.joint, op.index)).ok_or_else(|| bad(cmd, "movement track no longer exists"))?;
+        use solidcraft_doc::motion::SegmentEasingError;
+        track.set_segment_easing(op.start, op.end, op.easing).map_err(|why| {
+            bad(
+                cmd,
+                match why {
+                    SegmentEasingError::MissingSegment => "movement segment no longer exists",
+                    SegmentEasingError::FormulaSegment => "a formula segment cannot be replaced by a preset",
+                },
+            )
+        })?;
+        if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &after).into_iter().next() {
+            return Err(bad(cmd, err));
+        }
+        let reply = typed_reply(
+            cmd,
+            MotionStudySaved {
+                study: after.id,
+                name: after.name.clone(),
+                steps: after.steps,
+                keys: after.keys.len(),
+                warnings: study_limit_warnings(s, &after.keys),
+                param_warnings: Vec::new(),
+            },
+        )?;
+        if after != s.doc.assembly.studies[index] {
+            s.doc_mut().assembly.studies[index] = after;
+        }
         return Ok(reply);
     }
     let steps = match p.get("steps") {

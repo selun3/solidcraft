@@ -120,3 +120,7 @@ clipboard operations, and a guarded native interpolation/curve editor remain
 separate integration work. The native study format and solver are not silently
 extended by UI-only controls. Source tests and compiler checks must be reported
 separately from desktop screenshots, runtime interaction, GPU export and CI.
+
+### Compact editing and interpolation
+
+The Edit ribbon owns movement track Add/Edit/Delete. Export exposes the MP4 In/Out controls through the effective range summary dropdown. The timeline reserves the scrolling body for tracks, with a compact Movement disclosure in the header. Dense key clusters use the same representative for paint and pointer hit testing; a selected exact key replaces its bin representative and hover identifies clustered keys. Focused lanes support Enter/Space nearest-key selection and Shift+Arrow native key range selection. Fractional cursor positions report sampled rather than exact poses. Small monitors omit the full CAD orientation gizmo but retain navigation. Properties shows the existing native outgoing easing curve and can edit one exact segment through the guarded motion.study transaction; formula segments are displayed but never overwritten.

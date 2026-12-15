@@ -1,0 +1,92 @@
+{
+  "en": {
+    "animation.easing.in": "Ease in",
+    "animation.easing.in_out": "Ease in/out",
+    "animation.easing.linear": "Linear",
+    "animation.easing.out": "Ease out",
+    "animation.easing.outgoing": "Outgoing interpolation",
+    "animation.easing.step": "Step",
+    "animation.selection.cluster": "Zoom in or use Shift+Arrow to select individual keys."
+  },
+  "es": {
+    "animation.easing.in": "Aceleración suave",
+    "animation.easing.in_out": "Aceleración y desaceleración suaves",
+    "animation.easing.linear": "Lineal",
+    "animation.easing.out": "Desaceleración suave",
+    "animation.easing.outgoing": "Interpolación de salida",
+    "animation.easing.step": "Escalón",
+    "animation.selection.cluster": "Amplía la escala o usa Mayús+flecha para seleccionar claves individuales."
+  },
+  "ca": {
+    "animation.easing.in": "Acceleració suau",
+    "animation.easing.in_out": "Acceleració i desacceleració suaus",
+    "animation.easing.linear": "Lineal",
+    "animation.easing.out": "Desacceleració suau",
+    "animation.easing.outgoing": "Interpolació de sortida",
+    "animation.easing.step": "Esglaó",
+    "animation.selection.cluster": "Amplia l’escala o usa Maj+fletxa per seleccionar claus individuals."
+  },
+  "de": {
+    "animation.easing.in": "Sanft beschleunigen",
+    "animation.easing.in_out": "Sanft beschleunigen/abbremsen",
+    "animation.easing.linear": "Linear",
+    "animation.easing.out": "Sanft abbremsen",
+    "animation.easing.outgoing": "Ausgehende Interpolation",
+    "animation.easing.step": "Sprung",
+    "animation.selection.cluster": "Vergrößern oder Umschalt+Pfeil zum Auswählen einzelner Schlüssel verwenden."
+  },
+  "ar": {
+    "animation.easing.in": "تسارع تدريجي",
+    "animation.easing.in_out": "تسارع وتباطؤ تدريجيان",
+    "animation.easing.linear": "خطي",
+    "animation.easing.out": "تباطؤ تدريجي",
+    "animation.easing.outgoing": "الاستيفاء الصادر",
+    "animation.easing.step": "خطوة",
+    "animation.selection.cluster": "كبّر العرض أو استخدم Shift مع السهم لتحديد المفاتيح منفردة."
+  },
+  "he": {
+    "animation.easing.in": "האצה הדרגתית",
+    "animation.easing.in_out": "האצה והאטה הדרגתיות",
+    "animation.easing.linear": "לינארי",
+    "animation.easing.out": "האטה הדרגתית",
+    "animation.easing.outgoing": "אינטרפולציה יוצאת",
+    "animation.easing.step": "מדרגה",
+    "animation.selection.cluster": "הגדילו או השתמשו ב-Shift וחץ לבחירת מפתחות בודדים."
+  },
+  "ja": {
+    "animation.easing.in": "イーズイン",
+    "animation.easing.in_out": "イーズイン/アウト",
+    "animation.easing.linear": "線形",
+    "animation.easing.out": "イーズアウト",
+    "animation.easing.outgoing": "次の区間の補間",
+    "animation.easing.step": "ステップ",
+    "animation.selection.cluster": "拡大するか Shift+矢印キーで個別のキーを選択します。"
+  },
+  "ko": {
+    "animation.easing.in": "천천히 시작",
+    "animation.easing.in_out": "부드러운 시작/끝",
+    "animation.easing.linear": "선형",
+    "animation.easing.out": "천천히 끝",
+    "animation.easing.outgoing": "다음 구간 보간",
+    "animation.easing.step": "단계",
+    "animation.selection.cluster": "확대하거나 Shift+화살표로 개별 키를 선택하세요."
+  },
+  "vi": {
+    "animation.easing.in": "Tăng tốc dần",
+    "animation.easing.in_out": "Tăng/giảm tốc dần",
+    "animation.easing.linear": "Tuyến tính",
+    "animation.easing.out": "Giảm tốc dần",
+    "animation.easing.outgoing": "Nội suy đoạn tiếp theo",
+    "animation.easing.step": "Bước",
+    "animation.selection.cluster": "Phóng to hoặc dùng Shift+mũi tên để chọn từng khóa."
+  },
+  "zh": {
+    "animation.easing.in": "缓入",
+    "animation.easing.in_out": "缓入缓出",
+    "animation.easing.linear": "线性",
+    "animation.easing.out": "缓出",
+    "animation.easing.outgoing": "出段插值",
+    "animation.easing.step": "阶跃",
+    "animation.selection.cluster": "放大或使用 Shift+方向键选择单个关键帧。"
+  }
+}

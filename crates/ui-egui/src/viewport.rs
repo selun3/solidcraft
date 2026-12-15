@@ -15334,7 +15334,7 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
-            let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
+            let orbit = crate::navigation_bar_view::canvas_caps(app).orbit && !crate::animation_workspace::compact_monitor(app, rect);
             let (usable, full) = usable;
             let layout = if app.viewport.card {
                 crate::viewport_layout::Layout::host_with_axis(rect, &usable, crate::view_gizmo::style(app), egui::Vec2::ZERO, navigation, orbit)
@@ -15477,7 +15477,7 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
         return;
     }
     refresh_layout(app, ui.ctx());
-    if crate::navigation_bar_view::canvas_caps(app).orbit {
+    if crate::navigation_bar_view::canvas_caps(app).orbit && !crate::animation_workspace::compact_monitor(app, rect) {
         axis_view(app, ui, rect, true);
         if !crate::render_workspace::active(app) {
             crate::view_angles::show(app, ui, rect);
