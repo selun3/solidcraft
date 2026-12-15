@@ -758,6 +758,7 @@ impl Run {
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
+        let recovery_sheets = gpu.recovers_scene() && geometry.iter().any(|t| t.optics_or_coat[3] < 0.0);
         let (geo, node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
@@ -870,6 +871,15 @@ impl Run {
                 return Err("missing optical path recovery switch".into());
             }
             std::borrow::Cow::Owned(source.replace(from, "const RECOVER_OPTICAL_PATHS: bool = true;"))
+        } else {
+            source
+        };
+        let source = if recovery_sheets {
+            let switch = "const RECOVERY_SHEETS: bool = false;";
+            if !source.contains(switch) {
+                return Err("missing recovery sheets switch".into());
+            }
+            std::borrow::Cow::Owned(source.replace(switch, "const RECOVERY_SHEETS: bool = true;"))
         } else {
             source
         };

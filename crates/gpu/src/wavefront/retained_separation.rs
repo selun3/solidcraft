@@ -102,6 +102,20 @@ fn pair_context(mut error: JobError, optical: usize, other: usize) -> JobError {
 }
 
 pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count: usize, cancel: &CancelToken) -> Result<()> {
+    incompatible_shells(packed, glass, count, cancel, false).map(|_| ())
+}
+
+/// Collect only optical occurrences implicated by a failed pair proof.
+/// A fallback sheet is still geometry, so pairs against an already marked
+/// shell must be checked too. Resource and cancellation errors stay fatal.
+pub(super) fn incompatible_shells(
+    packed: &[PackedTriangle],
+    glass: &[OpticalVolume],
+    count: usize,
+    cancel: &CancelToken,
+    recover: bool,
+) -> Result<Vec<usize>> {
+    let mut incompatible = std::collections::BTreeSet::new();
     let mut bodies = vec![Vec::<Triangle>::new(); count];
     let mut bounds = vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); count];
     for tri in packed {
@@ -135,10 +149,20 @@ pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count
             } else {
                 certify_pair(&bodies[shell.body], body, other.is_some(), clearance, &mut budget, cancel)
             };
-            checked.map_err(|error| pair_context(error, shell.body, i))?;
+            if let Err(error) = checked {
+                let error = pair_context(error, shell.body, i);
+                if !recover || error.code != ErrorCode::InvalidScene {
+                    return Err(error);
+                }
+                log::warn!("Penumbra local optical separation fallback: {}", error.message);
+                incompatible.insert(shell.body);
+                if other.is_some() {
+                    incompatible.insert(i);
+                }
+            }
         }
     }
-    Ok(())
+    Ok(incompatible.into_iter().collect())
 }
 
 #[cfg(test)]

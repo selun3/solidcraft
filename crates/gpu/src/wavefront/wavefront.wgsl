@@ -24,7 +24,7 @@ struct Triangle {
     color: vec4<f32>, // w is emitted radiance multiplier
     brush: vec4<f32>, // positive w: direction, negative w: turned center; abs(w) is cross roughness squared
     na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0, nb.w passive-stage, nc.w certified receiver-front
-    glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
+    glass: vec4<f32>, // w>0: closed medium; w<0: recovery sheet (optical depth, -IOR); w=0: opaque coat
 };
 struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
 struct HdrDraw { direction: vec3<f32>, radiance: vec3<f32>, pdf: f32 };
@@ -69,6 +69,7 @@ const PI: f32 = 3.141592653589793;
 const FAR: f32 = 1e30;
 const IMPORTANCE_LIGHTS: bool = false;
 const RECOVER_OPTICAL_PATHS: bool = false;
+const RECOVERY_SHEETS: bool = false;
 const OCCLUSION_LIGHTS: bool = false;
 struct LightChoice { index:u32, inverse_pmf:f32 }
 fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32,draw:f32)->LightChoice {
@@ -1768,7 +1769,7 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
     // A straight line intersects each plane at most once. Allow one final
     // miss/occlusion query after the last possible crossing, even if a
     // nonconvex shell produced more than two crossings on this ray.
-    let crossing_budget=arrayLength(&triangles);
+    let crossing_budget=select(arrayLength(&triangles),min(arrayLength(&triangles),256u),RECOVERY_SHEETS);
     for (var cross_index=0u; cross_index<=crossing_budget; cross_index++) {
         let h=trace(o,d,remaining,false,medium,excluded,vec3(0.0));
         if h.error!=0u {return ShadowVisibility(vec3<f32>(0.0),h.error);}
@@ -1776,11 +1777,30 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
             if medium!=0.0 {return blocked;}
             return ShadowVisibility(result,0u);
         }
-        if h.index>=crossing_budget {return blocked;}
+        if h.index>=arrayLength(&triangles) {return blocked;}
         // More hits than uploaded triangles imply numerical re-hits, not
         // physical occlusion. Preserve the diagnostic instead of painting black.
         if cross_index==crossing_budget {return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);}
         let t=triangles[h.index];
+        if RECOVERY_SHEETS && t.glass.w<0.0 && medium==0.0 {
+            let face=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+            let against=select(-face,face,dot(face,d)<0.0);
+            let eta=-t.glass.w;
+            let f=smooth_interface(d,against,1.0,eta,0.5).reflectance;
+            let ci=clamp(-dot(d,against),0.0,1.0);
+            let ct=sqrt(max(1.0e-6,1.0-(1.0-ci*ci)/(eta*eta)));
+            result*=(1.0-f)/(1.0+f)*homogeneous_attenuation(t.glass.xyz,1.0/ct);
+            if !any(result>vec3<f32>(0.0)) {return blocked;}
+            let next_o=o+d*h.distance;
+            // Do not repeatedly count a numerically stationary interface.
+            if all(next_o==o) || h.distance>=remaining {return ShadowVisibility(vec3<f32>(0.0),SHADOW_CROSSING_ERROR);}
+            o=next_o;
+            remaining-=h.distance;
+            penultimate=excluded;
+            excluded=h.index;
+            last_stalled=false;
+            continue;
+        }
         if t.glass.w<1.0 || t.brush.x<=0.0 {return blocked;}
         var marked=false;
         for(var slot=0u;slot<camera.optical_meta.x;slot++) {
@@ -1831,7 +1851,7 @@ fn shadow(@builtin(global_invocation_id) id: vec3<u32>) {
     // Only opaque shade schedules a shadow ray. The same source
     // triangle cannot occlude its outward segment, but any other
     // triangle (even on the same captured body) still can.
-    if (camera.optical_meta.w|camera.optical_upper.x)!=0u {
+    if RECOVERY_SHEETS || (camera.optical_meta.w|camera.optical_upper.x)!=0u {
         let visibility=straight_shadow_visibility(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,ray.state.y);
         ray.state.w|=visibility.error;
         ray.value=vec4(ray.value.xyz+ray.shadow.xyz*visibility.transmission,ray.value.w);
@@ -1848,9 +1868,9 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(film[i]<vec4<f32>(0)) {return;}
     if ray.state.w!=0u {
         // Only optical contradictions (miss inside medium, incompatible
-        // crossing, unexpected opaque contact). Queue/stack faults and
+        // crossing, unexpected opaque contact or bounded shadow ambiguity). Queue/stack faults and
         // nonfinite transport remain fatal. Do not invent a boundary.
-        if RECOVER_OPTICAL_PATHS && (ray.state.w&28u)==ray.state.w &&
+        if RECOVER_OPTICAL_PATHS && (ray.state.w&60u)==ray.state.w &&
             all(ray.value>=vec4(0.0)) && all(ray.value<=vec4(3.402823e38)) && ray.value.w<=1.0 {
             film[camera.dims.x*camera.dims.y+i].x+=1.0;
         } else {

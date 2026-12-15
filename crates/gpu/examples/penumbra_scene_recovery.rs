@@ -54,6 +54,58 @@ fn render(host: &ImageHost, serial: u64, scene: ProductScene, req: &ImageRequest
     let frame = task.frame()?.ok_or("missing frame")?;
     Ok((frame.png().to_vec(), frame.linear_exr().ok_or("missing EXR")?.to_vec()))
 }
+// The public EXR writer emits uncompressed FLOAT scanlines in ABGR order.
+fn center(exr: &[u8], w: usize, h: usize) -> [f32; 3] {
+    assert_eq!(&exr[..8], &[118, 47, 49, 1, 2, 0, 0, 0]);
+    let cstr_end = |i: usize| i + exr[i..].iter().position(|&b| b == 0).unwrap() + 1;
+    let mut n = 8;
+    while exr[n] != 0 {
+        n = cstr_end(cstr_end(n));
+        let size = u32::from_le_bytes(exr[n..n + 4].try_into().unwrap()) as usize;
+        n += 4 + size;
+    }
+    let entry = n + 1 + h / 2 * 8;
+    let row = u64::from_le_bytes(exr[entry..entry + 8].try_into().unwrap()) as usize;
+    assert_eq!(u32::from_le_bytes(exr[row + 4..row + 8].try_into().unwrap()) as usize, 16 * w);
+    [3, 2, 1].map(|i| {
+        let p = row + 8 + (i * w + w / 2) * 4;
+        f32::from_le_bytes(exr[p..p + 4].try_into().unwrap())
+    })
+}
+
+fn shadow_witness(host: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
+    // Camera lies between the receiver and sheet: the primary ray never
+    // touches glass, whereas each direct-light segment crosses it once.
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":32,"height":32,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[0,0,-4],"yaw":0.0,"pitch":1.5,"distance":2.0,"fov":0.52}
+    }))?;
+    let opt: JobOptions = serde_json::from_value(json!({
+        "samples":4,"seed":37,"max_depth":1,"linear_exr":true,
+        "lighting":{"environment":[0,0,0],"directional_lights":[{"direction":[0,0,1],"color":[1,1,1],"intensity":1.0}]}
+    }))?;
+    let opt = JobOptions { supersampling: scale, ..opt };
+    let mut sheet = body(
+        "Open colored sheet",
+        vec![Vec3::new(-8., -8., 0.), Vec3::new(8., -8., 0.), Vec3::new(8., 8., 0.), Vec3::new(-8., 8., 0.)],
+        vec![[0, 1, 2], [0, 2, 3]],
+        true,
+    );
+    sheet.transmission = Some(Transmission::new(Vec3::new(0.5, 0.2, 0.1), Some(2.0))?);
+    *serial += 1;
+    let (_, clear) = render(host, *serial, scene(vec![receiver()]), &req, opt)?;
+    *serial += 1;
+    let (_, tinted) = render(host, *serial, scene(vec![receiver(), sheet]), &req, opt)?;
+    let clear = center(&clear, 32, 32);
+    let tinted = center(&tinted, 32, 32);
+    for ((a, b), tau) in clear.into_iter().zip(tinted).zip([1.0_f32, 0.4, 0.2]) {
+        assert!(a > 0.0 && b > 0.0, "unexpected black receiver: {a} {b}");
+        let expected = (1.0 - 0.04) / (1.0 + 0.04) * (-tau).exp();
+        assert!((b / a - expected).abs() < 2e-5, "sheet shadow factor {} != {expected}", b / a);
+    }
+    println!("scale {scale}: colored sheet shadow matches analytic Fresnel/Beer factor");
+    Ok(())
+}
 fn main() -> R<()> {
     let host = wavefront::automatic_host()?;
     let strict = wavefront::strict_automatic_host()?;
@@ -99,6 +151,7 @@ fn main() -> R<()> {
         let background = render(&host, serial, empty.clone(), &req, options)?;
         assert!(background != good, "empty geometry did not yield a separate film");
         println!("scale {scale}: strict refusal, exact clean/dirty PNG+EXR, crossed glass, empty film passed");
+        shadow_witness(&host, &mut serial, scale)?;
     }
     Ok(())
 }

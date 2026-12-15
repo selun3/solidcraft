@@ -1112,13 +1112,20 @@ fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, 
             _ => "Penumbra tiled final admits at most 50 certified optical bodies",
         }));
     }
-    let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o, workload)).collect::<Result<Vec<_>>>()?;
+    let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o, workload, false)).collect::<Result<Vec<_>>>()?;
     if !workload.disjoint_meshes() && volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
         return Err(scene_error("Penumbra permits one general closed mesh without other optical volumes"));
     }
     Ok(volumes)
 }
-fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<OpticalVolume> {
+fn optical_volume(
+    scene: &ProductScene,
+    index: usize,
+    request: &ImageRequest,
+    o: JobOptions,
+    workload: Workload,
+    recover: bool,
+) -> Result<OpticalVolume> {
     let b = &scene.meshes[index];
     let dielectric = b.transmission.ok_or_else(|| scene_error("missing whole-body optics"))?;
     let valid_surface = |surface: OpaqueSurface| surface.clear_coat().is_none() && !surface.has_flakes() && surface.metallic() == 0.0;
@@ -1216,7 +1223,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         if index == j || other.mesh.triangle_count() == 0 {
             continue;
         }
-        if other.transmission.is_none() && other.faces.iter().any(|f| f.transmission.is_some()) {
+        if !recover && other.transmission.is_none() && other.faces.iter().any(|f| f.transmission.is_some()) {
             return Err(scene_error("Penumbra glass requires whole-body optics"));
         }
         let other_bounds = other.mesh.bounds();
@@ -1454,7 +1461,7 @@ fn prepare_scene_geometry(
                 log::warn!("Penumbra optical capacity: approximating {} as a thin sheet", body.name);
                 continue;
             }
-            match optical_volume(scene, index, request, options, workload) {
+            match optical_volume(scene, index, request, options, workload, true) {
                 Ok(volume) if !(request.environment.is_some() && volume.straight_shadow) => {
                     if !workload.disjoint_meshes() && !accepted.is_empty() && (volume.mesh || accepted.iter().any(|g: &OpticalVolume| g.mesh)) {
                         log::warn!("Penumbra optical composition: approximating {} as a thin sheet", body.name);
@@ -1489,7 +1496,23 @@ fn prepare_scene_geometry(
         )
         .and_then(|mut geometry| {
             if workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-                retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+                if recover {
+                    let rejected = retained_separation::incompatible_shells(&geometry, &glass, scene.meshes.len(), cancel, true)?;
+                    if !rejected.is_empty() {
+                        for triangle in &mut geometry {
+                            let index = triangle.occurrence as usize - 1;
+                            if rejected.binary_search(&index).is_ok() {
+                                let body = &scene.meshes[index];
+                                triangle.brush = [0.0; 4];
+                                triangle.optics_or_coat = recovery_sheet(body.transmission, body.surface)
+                                    .ok_or_else(|| scene_error("missing recovered optical material"))?;
+                            }
+                        }
+                        glass.retain(|g| rejected.binary_search(&g.body).is_err());
+                    }
+                } else {
+                    retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+                }
             }
             check_optics(&glass)?;
             if recover && geometry.is_empty() {
@@ -2590,6 +2613,54 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.code, ErrorCode::Cancelled);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_recovery_isolates_crossed_shell_pair() -> Result<()> {
+        fn shell(x: f64) -> ProductMesh {
+            let p = [[-4., -4., -2.], [4., -4., -2.], [4., 4., -2.], [-4., 4., -2.], [-4., -4., 2.], [4., -4., 2.], [4., 4., 2.], [-4., 4., 2.]]
+                .map(|[a, b, c]| Vec3::new(a + x, b, c));
+            let mut mesh = Mesh::default();
+            for f in
+                [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]
+            {
+                let [a, b, c] = f.map(|i| p[i]);
+                let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+                for vertices in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+                    let i = mesh.positions.len() as u32;
+                    mesh.positions.extend(vertices);
+                    mesh.triangles.push([i, i + 1, i + 2]);
+                    mesh.tri_face.push(0);
+                }
+            }
+            ProductMesh {
+                name: format!("Shell {x}"),
+                mesh: Arc::new(mesh),
+                color: [180; 3],
+                opacity: 1.0,
+                surface: Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 1.5).unwrap()),
+                transmission: Some(solidcraft_render::transmission::Transmission::new(Vec3::new(0.1, 0.2, 0.3), None).unwrap()),
+                faces: vec![],
+            }
+        }
+        let scene = ProductScene { meshes: vec![shell(-2.0), shell(2.0), shell(18.0)], bounds: Aabb3::EMPTY };
+        let request = recovery_request();
+        let options: JobOptions = serde_json::from_value(serde_json::json!({"samples":8,"max_depth":8})).unwrap();
+        let cancel = CancelToken::default();
+        assert!(prepare_scene_geometry(&scene, &request, options, Workload::TiledFinal, 144, &cancel, false, |_| Ok(())).is_err());
+        let (geometry, glass) = prepare_scene_geometry(&scene, &request, options, Workload::TiledFinal, 144, &cancel, true, |_| Ok(()))?;
+        assert_eq!(geometry.len(), 144);
+        assert_eq!(glass.len(), 1);
+        assert_eq!(glass[0].body, 2);
+        for triangle in geometry {
+            if triangle.occurrence == 3 {
+                assert!(triangle.optics_or_coat[3] > 0.0 && triangle.brush[0] > 0.0);
+            } else {
+                assert_eq!(triangle.optics_or_coat[3], -1.5);
+                assert_eq!(triangle.brush, [0.0; 4]);
+            }
+        }
         Ok(())
     }
 
