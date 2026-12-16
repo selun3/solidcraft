@@ -354,7 +354,14 @@ impl TiledExecutor {
 
     fn layout(request: &ImageRequest, mut options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
         options.validate()?;
-        let plan = FilmPlan::new(request.width, request.height, options.supersampling)?;
+        // Freeze the experiment so admission and execution always agree.
+        static LARGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let large = LARGE.get_or_init(|| std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").as_deref() == Some(std::ffi::OsStr::new("1")));
+        let plan = if *large && options.supersampling == 1 {
+            FilmPlan::with_tile(request.width, request.height, 1, [512, 256])?
+        } else {
+            FilmPlan::new(request.width, request.height, options.supersampling)?
+        };
         options.supersampling = 1;
         let mut tile = request.clone();
         [tile.width, tile.height] = plan.sampled_tile_size();
