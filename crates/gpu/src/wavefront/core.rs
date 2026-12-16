@@ -548,6 +548,7 @@ pub(super) struct Device {
     pipelines: PipelineCache,
     scanline_atlas: Option<ScanlineAtlas>,
     scanline_geometry: Option<ScanlineGeometry>,
+    tiled_final: bool,
     threaded_bvh: bool,
     sparse_tail: bool,
     threaded_conversions: AtomicU64,
@@ -641,7 +642,8 @@ impl Device {
             scanline_geometry: None,
             threaded_conversions: AtomicU64::new(0),
             sparse_tail,
-            threaded_bvh: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").as_deref() == Some(std::ffi::OsStr::new("1")),
+            tiled_final,
+            threaded_bvh: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").map_or(tiled_final, |v| v == "1"),
             importance_lights: false,
             occlusion_hint: false,
             benchmark_panels: None,
@@ -953,7 +955,7 @@ impl Run {
             && caustic_data.is_none()
             && traversal_specialization::analytic_camera(&camera)
             && geometry.iter().all(|t| t.optics_or_coat[3] <= 0.0 || t.brush[0] <= 0.0);
-        let opaque_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OPAQUE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        let opaque_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OPAQUE_TRACE").map_or(gpu.tiled_final, |v| v == "1")
             && caustic_data.is_none()
             && traversal_specialization::opaque_camera(&camera)
             && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0);
@@ -1097,7 +1099,7 @@ impl Run {
         } else {
             source
         };
-        let source = if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_UNROLLED_SLABS").as_deref() == Some(std::ffi::OsStr::new("1"))
+        let source = if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_UNROLLED_SLABS").map_or(gpu.tiled_final, |v| v == "1")
             && let Some(specialized) = traversal_specialization::unrolled_slabs(&source)
         {
             if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {

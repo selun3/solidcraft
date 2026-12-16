@@ -367,7 +367,7 @@ impl TiledExecutor {
     fn planned(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions, Admission)> {
         // Freeze policy across lease, validation and execution. Never use live free RAM here.
         static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let mode = MODE.get_or_init(|| std::env::var("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").unwrap_or_default());
+        let mode = MODE.get_or_init(|| std::env::var("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").unwrap_or_else(|_| "auto".into()));
         let candidate = |large| {
             let (plan, tile, options) = Self::layout(request, options, large)?;
             let mut a = self.base.admit(scene, &tile, options)?;
@@ -390,7 +390,6 @@ impl TiledExecutor {
         }
         let base = candidate(false)?;
         if mode == "auto"
-            && scene.has_transmission()
             && auto_tile(request.width, request.height, options.supersampling, base.3.triangles as u64)
             && let Ok(big) = candidate(true)
             && big.3.estimated_total_bytes <= self.memory_limit_bytes().saturating_mul(3) / 4
@@ -756,15 +755,16 @@ impl ImageWork for TiledWork {
             // Keep the host step and EXR stream at one row. Prepare up to
             // eight display rows ahead, writing only disjoint output slices.
             static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-            let pool = POOL.get_or_init(|| {
-                if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_DISPLAY_ROWS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-                    rayon::ThreadPoolBuilder::new().num_threads(4).build().ok()
-                } else {
-                    None
-                }
-            });
             let source = &self.band[i as usize * w..(i as usize + 1) * w];
-            if let Some(pool) = pool.as_ref().filter(|_| w >= 1920) {
+            if w >= 1920
+                && let Some(pool) = POOL.get_or_init(|| {
+                    let workers = std::thread::available_parallelism().ok()?.get().min(4);
+                    if workers < 2 || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_DISPLAY_ROWS").is_some_and(|v| v != "1") {
+                        return None;
+                    }
+                    rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok()
+                })
+            {
                 if i % 8 == 0 {
                     use rayon::prelude::*;
                     let count = (h - i).min(8) as usize;

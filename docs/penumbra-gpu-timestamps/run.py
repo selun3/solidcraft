@@ -7,6 +7,9 @@ pci=Path('/sys/bus/pci/devices/0000:03:00.0')
 out=root/f"timestamp-{width}-{spp}-{frames}";out.mkdir()
 (out/"manifest.json").write_text(json.dumps({"width":width,"height":width*9//16,"samples":spp,"frames":frames,"modes":modes,"binary_sha256":hashlib.sha256((root/"render").read_bytes()).hexdigest()},indent=2)+"\n")
 env={k:v for k,v in os.environ.items() if not k.startswith(("SOLIDCRAFT_EXPERIMENTAL_", "PENUMBRA_"))}
+# Pin the historical baseline even when production defaults advance.
+for feature in ("THREADED_BVH","OPAQUE_TRACE","UNROLLED_SLABS","LARGE_TILES","DISPLAY_ROWS"):
+ env["SOLIDCRAFT_EXPERIMENTAL_"+feature]="0"
 env.update(XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}",XDG_CACHE_HOME=str(root/"cache"),VK_DRIVER_FILES="/usr/share/vulkan/icd.d/radeon_icd.json",MESA_VK_DEVICE_SELECT="1002:7550!",WGPU_BACKEND="vulkan",SOLIDCRAFT_GPU="hardware",SOLIDCRAFT_REQUIRE_GPU="1",PENUMBRA_BENCH_DIAGNOSTICS="1",SOLIDCRAFT_UPDATE_CHECK="0",SOLIDCRAFT_NO_TELEMETRY="1")
 wrapper="import resource,sys,subprocess; r=subprocess.call(sys.argv[1:]); print('RSS_KIB,'+str(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss),flush=True); sys.exit(r)"
 results=[];ref=None;queue_ref=None
