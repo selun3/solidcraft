@@ -521,9 +521,12 @@ impl TiledExecutor {
             ..Default::default()
         }
         .display(request.width, request.height)?;
+        let stream = pipeline && !progressive && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PNG_OVERLAP").is_none_or(|v| v == "1");
+        let png = if stream { Some(PngTask::streaming(&request, cancel.clone())?) } else { None };
+        let rows = if stream { 32 } else { plan.output[1] };
         let mut rgba = Vec::new();
-        reserve(&mut rgba, (plan.output[0] * plan.output[1] * 4) as usize)?;
-        rgba.resize((plan.output[0] * plan.output[1] * 4) as usize, 0u8);
+        reserve(&mut rgba, (plan.output[0] * rows * 4) as usize)?;
+        rgba.resize((plan.output[0] * rows * 4) as usize, 0u8);
         let mut band = Vec::new();
         reserve(&mut band, (plan.output[0] * plan.tile[1]) as usize)?;
         band.resize((plan.output[0] * plan.tile[1]) as usize, [0.; 4]);
@@ -557,7 +560,7 @@ impl TiledExecutor {
             },
             pending: None,
             band,
-            output: BandOutput { rgba, exr },
+            output: BandOutput { rgba, exr, png },
             exr_bytes: None,
             png: None,
             x: 0,
@@ -654,6 +657,7 @@ type CompletedBand = (BandOutput, Vec<[f32; 4]>, std::time::Duration);
 
 #[derive(Default)]
 struct BandOutput {
+    png: Option<PngTask>,
     rgba: Vec<u8>,
     exr: Option<solidcraft_render::job::linear_exr::ExrScanlineWriter<Vec<u8>>>,
 }
@@ -672,6 +676,8 @@ impl BandOutput {
         diagnostic: bool,
     ) -> Result<()> {
         let row = (y + i) as usize;
+        // The parallel display pass produces at most 32 rows per group.
+        let slot = if self.png.is_some() { i as usize % 32 } else { row };
         let w = width as usize;
         // Keep the host step and EXR stream at one row. Prepare up to
         // 32 display rows ahead, writing only disjoint output slices.
@@ -690,7 +696,7 @@ impl BandOutput {
                 use rayon::prelude::*;
                 let count = (h - i).min(32) as usize;
                 let band = &band_pixels[i as usize * w..(i as usize + count) * w];
-                let out = &mut self.rgba[row * w * 4..(row + count) * w * 4];
+                let out = &mut self.rgba[slot * w * 4..(slot + count) * w * 4];
                 let cancel = cancel_token;
                 pool.install(|| {
                     out.par_chunks_mut(w * 4)
@@ -702,10 +708,16 @@ impl BandOutput {
                 }
             }
         } else {
-            display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], cancel_token, row * w)?;
+            display.encode_at(source, &mut self.rgba[slot * w * 4..(slot + 1) * w * 4], cancel_token, row * w)?;
         }
         if let Some(exr) = &mut self.exr {
             exr.write_row(y + i, source)?;
+        }
+        if let Some(png) = &mut self.png {
+            png.write_row(row, &self.rgba[slot * w * 4..(slot + 1) * w * 4])?;
+            if row == 0 && diagnostic {
+                eprintln!("PERF_ROUTE,png_overlap");
+            }
         }
         Ok(())
     }
@@ -857,7 +869,10 @@ impl ImageWork for TiledWork {
             if let Some(exr) = self.output.exr.take() {
                 self.exr_bytes = Some(exr.finish()?);
             }
-            self.png = Some(PngTask::new(&self.request, std::mem::take(&mut self.output.rgba), self.cancel.clone())?);
+            self.png = Some(match self.output.png.take() {
+                Some(stream) => stream,
+                None => PngTask::new(&self.request, std::mem::take(&mut self.output.rgba), self.cancel.clone())?,
+            });
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 perf.encoding += start.elapsed();
             }
