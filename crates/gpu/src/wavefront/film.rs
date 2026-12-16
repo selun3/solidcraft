@@ -380,7 +380,7 @@ impl TiledExecutor {
             let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
             a.encoded_limit = pixels * 8 + 65536;
             a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
-            if read_mode() == 2 {
+            if read_mode() == Some(2) {
                 a.pixel_scratch_bytes += u64::from(tile.width) * u64::from(tile.height) * 32;
             }
             a.preparation_bytes += u64::from(request.width) * 16 + 4096;
@@ -563,7 +563,15 @@ impl TiledExecutor {
             },
             pending: None,
             deferred: None,
-            read_mode: if !progressive && pipeline { read_mode() } else { 0 },
+            read_mode: if !progressive && pipeline {
+                match read_mode() {
+                    None if plan.output == [3840, 2160] && plan.tile == [512, 256] => 1,
+                    None => 0,
+                    Some(mode) => mode,
+                }
+            } else {
+                0
+            },
             band,
             output: BandOutput { rgba, exr, png },
             exr_bytes: None,
@@ -646,14 +654,14 @@ impl TiledPerf {
     }
 }
 
-fn read_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+fn read_mode() -> Option<u8> {
+    static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("SOLIDCRAFT_EXPERIMENTAL_TILE_READ").as_deref() {
-        Ok("3") => 3,
-        Ok("2") => 2,
-        Ok("1") => 1,
-        Err(std::env::VarError::NotPresent) => 3,
-        _ => 0,
+        Ok("3") => Some(3),
+        Ok("2") => Some(2),
+        Ok("1") => Some(1),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => Some(0),
     })
 }
 fn overlap(plan: FilmPlan, samples: u32) -> bool {
