@@ -1038,3 +1038,31 @@ fn srgb_tables_give_the_formulas_codes() {
         assert_eq!(encode(decode(code)), code);
     }
 }
+
+#[test]
+fn streamed_png_matches_buffered_and_enforces_row_order() {
+    use crate::job::{CancelToken, ImageWork, PngTask, TaskPoll};
+    let mut r = request();
+    r.width = 37;
+    r.height = 65;
+    let stride = r.width as usize * 4;
+    let pixels: Vec<_> = (0..stride * r.height as usize).map(|i| (i * 71) as u8).collect();
+    let finish_png = |mut task: PngTask| loop {
+        if let TaskPoll::Complete(bytes) = task.step(1).unwrap() {
+            break bytes;
+        }
+    };
+    let mut stream = PngTask::streaming(&r, CancelToken::default()).unwrap();
+    assert!(stream.write_row(1, &pixels[..stride]).is_err());
+    assert!(stream.write_row(0, &pixels[..stride - 1]).is_err());
+    for (i, row) in pixels.chunks_exact(stride).enumerate() {
+        stream.write_row(i, row).unwrap();
+    }
+    assert!(stream.write_row(r.height as usize, &pixels[..stride]).is_err());
+    let buffered = PngTask::new(&r, pixels, CancelToken::default()).unwrap();
+    assert_eq!(finish_png(stream), finish_png(buffered));
+    let cancel = CancelToken::default();
+    let mut pending = PngTask::streaming(&r, cancel.clone()).unwrap();
+    cancel.cancel();
+    assert!(pending.write_row(0, &vec![0; stride]).is_err());
+}

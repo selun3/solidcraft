@@ -1,0 +1,39 @@
+{
+  "settings": {
+    "width": 1920,
+    "height": 1080,
+    "samples": 4,
+    "frames": 1
+  },
+  "arms": 4,
+  "exact_files": 8,
+  "modes": {
+    "threaded": {
+      "processes": 2,
+      "wall_ms": 17234.350272,
+      "wall_range_ms": [
+        17226.428394,
+        17242.27215
+      ],
+      "peak_child_rss_kib": 598844,
+      "peak_device_vram_bytes": 1938706432
+    },
+    "threaded-opaque-unroll": {
+      "processes": 2,
+      "wall_ms": 13451.281052,
+      "wall_range_ms": [
+        13388.924874,
+        13513.63723
+      ],
+      "peak_child_rss_kib": 598896,
+      "peak_device_vram_bytes": 1938182144
+    }
+  },
+  "interpretation": [
+    "GPU stage shares use sum of intervals; overlap is possible. They are not exclusive wall shares.",
+    "Live queue / launched lanes is logical useful-work density, not wave occupancy or GPU utilization.",
+    "The sparse-expensive rule (<=25% live, >=5% of summed pass intervals) screens targeted experiments, not predicted acceleration.",
+    "Compare matching route and instrumentation state; report range and process count. Do not combine independent savings.",
+    "Require exact parity and real activation; keep instrumentation off for production throughput tests."
+  ]
+}

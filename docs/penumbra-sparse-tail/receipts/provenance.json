@@ -1,0 +1,51 @@
+{
+  "review_head": "d9b5c768931912a00bce95a1d8a7907e919b4d7d",
+  "implementation": "983fc2c24cd511e608a2093d0cd385482a0b68a6",
+  "source_build": "cargo +1.99.1 build --lib -p solidcraft-gpu --locked --offline --profile ci -j 16; private PR15 target",
+  "source_same_as_implementation": true,
+  "link": {
+    "exit": 0,
+    "wall_s": 0.7631229030084796,
+    "link_active_sampled_s": 0.12086593796266243,
+    "sample_interval_s": 0.02,
+    "linker_names": [
+      "rust-lld"
+    ],
+    "peak_tree_rss_mib": 401.1875,
+    "swap_pages": {
+      "pswpin": 38,
+      "pswpout": 0
+    },
+    "artifacts": {
+      "solidcraft_render": {
+        "name": "libsolidcraft_render-6039d263c64f3b1c.rlib",
+        "sha256": "038f32e636f69ed2b481d6578e0934c63b4e319d1a8d2104b4c298b306b6d0ef"
+      },
+      "solidcraft_geom": {
+        "name": "libsolidcraft_geom-dd7d4c9fd8e71758.rlib",
+        "sha256": "d959ff04edcd6d40b30ec9b550fb2ba30d7c6136fea1cd12ed4a91060ec506db"
+      },
+      "solidcraft_viewport": {
+        "name": "libsolidcraft_viewport-94d60a2d63ecbfd9.rlib",
+        "sha256": "57476601f4ac48f82cc7c0d44b35bc3b2d1e25c82d91363ac6d571f9738ab1d2"
+      },
+      "solidcraft_kernel_api": {
+        "name": "libsolidcraft_kernel_api-850363f18f103d34.rlib",
+        "sha256": "6cfa09bdae3cfc71ec6f1bfeac86268a2151430fc649c06cc8964a4a89ea8fbe"
+      },
+      "log": {
+        "name": "liblog-c2d98c669058a3b5.rlib",
+        "sha256": "e6e1e609c8a72f4c766e63e9d496e5d49ce4ca91ee1324241487702d42f0d6cb"
+      },
+      "solidcraft_gpu": {
+        "name": "libsolidcraft_gpu-7e5012706e91874d.rlib",
+        "sha256": "93e8e64a9240379be883f4774c290ba5d9176be9e3aa2c7f27f28dd5c1694d6c"
+      }
+    },
+    "binary_sha256": "27b0a2e05a19c01c0f12056b211361e0ef336be7d9db493a6b802d530c4b3da9"
+  },
+  "witness_source_sha256": "aed0eb555e23aa7e83c451002e7f4b917b989627d1ebb2e5881f6c50624acd6c",
+  "capture": "same private filtered basic-PBR geometry as dense CAD holdout; no private data published",
+  "triangles": 1204109,
+  "installed_release_unchanged": "56c22b55333b441bca366160176c2e38efb6f47b"
+}

@@ -1,0 +1,21 @@
+{
+  "width": 640,
+  "height": 360,
+  "samples": 8,
+  "frames": 1,
+  "modes": [
+    "threaded",
+    "threaded-opaque",
+    "threaded-unroll",
+    "threaded-opaque-unroll",
+    "threaded-opaque-unroll",
+    "threaded-unroll",
+    "threaded-opaque",
+    "threaded",
+    "threaded-profile",
+    "threaded-opaque-profile",
+    "threaded-unroll-profile",
+    "threaded-opaque-unroll-profile"
+  ],
+  "binary_sha256": "6771c65cc94d0f4f5719c34024b20a2f69d3ed1854ddb074e04b390369879dee"
+}

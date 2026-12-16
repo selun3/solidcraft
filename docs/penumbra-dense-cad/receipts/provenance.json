@@ -1,0 +1,29 @@
+{
+  "review_head": "a240e7d9870fa17c079dbffd60c55adf1e6762f4",
+  "gpu_implementation": "57432613fc9a44e2155faffc6e78af4c53ba4c76",
+  "gpu_instrumented_source": "7cb27c321310fce2d6564e86e2b85ead87e51e8c",
+  "gpu_artifact": {
+    "artifact": "libsolidcraft_gpu-6833712190be3db2.rlib",
+    "sha256": "d5b959da7f5325504e92d336f5071ff807151a1dc25b36ee07f49f14ea1253a7"
+  },
+  "source_relation": "git diff --exit-code 7cb27c3 HEAD -- crates/gpu/src passed; GPU artifact SHA matches prior native qualification",
+  "capture_artifact_names": [
+    "libsolidcraft_engine-9460e23f5d176b28.rlib",
+    "libsolidcraft_engine_app-c3da54344c479615.rlib",
+    "libsolidcraft_io-ed5879fa69c09222.rlib"
+  ],
+  "capture_tools": "historical CAD artifact set, not current GPU implementation",
+  "capture_bodies": 981,
+  "capture_triangles": 1204191,
+  "filtered_triangles": 82,
+  "tools": {
+    "capture.rs": "899447e39e03acaffb75714926200d366fdb1d6dc5d96e8c5cb1444c1a677589",
+    "capture": "3833aaec9b68f964ea3d20dad8fdb360ceaa019c32b7e45132206bd376bfec54",
+    "render.rs": "04af5c063118aebaddd6f67f3bfcbc491ab4ccc12758cc5c7224d1a7ed1203d8",
+    "render": "78c4a9571a42b27127e092eee688573e4b7c29cf5a7b6cb996eaf38060190f9a",
+    "run.py": "6c8cbee04fe51cc5f8da173bd5ad1fc7227634022695ee317020258e959bade5"
+  },
+  "installed_release_unchanged": "56c22b55333b441bca366160176c2e38efb6f47b",
+  "full_geometry_smoke_exit": 1,
+  "filtered_smoke_exit": 0
+}

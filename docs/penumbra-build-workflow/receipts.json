@@ -1,0 +1,631 @@
+{
+  "tested_head": "cf13c6b2aaebf4ebbe73af0f7a0ada3abe6faa63",
+  "toolchain": "Rust/Cargo 1.99.1",
+  "profile": "ci",
+  "logical_cpus": 32,
+  "seed_reflink_s": 1.504,
+  "first_attempt_lock_wait_s": 40.003954334009904,
+  "first_attempt_result": "locks acquired but memory PSI admission refused before build; no target or source edits made",
+  "runs": [
+    {
+      "order": [
+        4,
+        16
+      ],
+      "queue": {
+        "state": "admitted",
+        "wait_s": 7.543998071923852e-05
+      },
+      "campaign_wall_s": 17.96,
+      "receipts": {
+        "initial-check": {
+          "label": "initial-check",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "check",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 2.818,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 551.3,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 55289.0,
+          "system_swap_delta_mib": -1.4,
+          "swap_pages": {
+            "pswpin": 316,
+            "pswpout": 0
+          },
+          "fresh": 147,
+          "rebuilt": 2,
+          "rebuilt_targets": [
+            "solidcraft_render",
+            "solidcraft_gpu"
+          ],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 1,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": [
+            {
+              "name": "solidcraft-render",
+              "duration_s": 1.46
+            },
+            {
+              "name": "solidcraft-gpu",
+              "duration_s": 0.74
+            }
+          ]
+        },
+        "baseline": {
+          "label": "baseline",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 2.834,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 861.8,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 54580.3,
+          "system_swap_delta_mib": -7.3,
+          "swap_pages": {
+            "pswpin": 1763,
+            "pswpout": 0
+          },
+          "fresh": 147,
+          "rebuilt": 1,
+          "rebuilt_targets": [
+            "solidcraft_gpu"
+          ],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 1,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": [
+            {
+              "name": "solidcraft-gpu",
+              "duration_s": 2.62
+            }
+          ]
+        },
+        "warm-no-change": {
+          "label": "warm-no-change",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 0.255,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 11.9,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 55237.7,
+          "system_swap_delta_mib": -0.9,
+          "swap_pages": {
+            "pswpin": 193,
+            "pswpout": 0
+          },
+          "fresh": 148,
+          "rebuilt": 0,
+          "rebuilt_targets": [],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 0,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": []
+        },
+        "edit-j4": {
+          "label": "edit-j4",
+          "jobs": 4,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "4",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 3.86,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 716.1,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 54658.0,
+          "system_swap_delta_mib": -19.8,
+          "swap_pages": {
+            "pswpin": 4906,
+            "pswpout": 0
+          },
+          "fresh": 147,
+          "rebuilt": 1,
+          "rebuilt_targets": [
+            "solidcraft_gpu"
+          ],
+          "errors": [],
+          "source_sha": "7ccc57b2eb36fa23fda1d942afe2bd36d7b830bc3cdc0d885da0772f013be5e0",
+          "max_concurrent_rustc_sampled": 1,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": [
+            {
+              "name": "solidcraft-gpu",
+              "duration_s": 3.62
+            }
+          ]
+        },
+        "edit-j16": {
+          "label": "edit-j16",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 3.09,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 832.6,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 54233.9,
+          "system_swap_delta_mib": -4.2,
+          "swap_pages": {
+            "pswpin": 812,
+            "pswpout": 0
+          },
+          "fresh": 147,
+          "rebuilt": 1,
+          "rebuilt_targets": [
+            "solidcraft_gpu"
+          ],
+          "errors": [],
+          "source_sha": "7ccc57b2eb36fa23fda1d942afe2bd36d7b830bc3cdc0d885da0772f013be5e0",
+          "max_concurrent_rustc_sampled": 1,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": [
+            {
+              "name": "solidcraft-gpu",
+              "duration_s": 2.72
+            }
+          ]
+        },
+        "restored-no-change": {
+          "label": "restored-no-change",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 0.255,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 11.7,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 54757.4,
+          "system_swap_delta_mib": -0.0,
+          "swap_pages": {
+            "pswpin": 2,
+            "pswpout": 0
+          },
+          "fresh": 148,
+          "rebuilt": 0,
+          "rebuilt_targets": [],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 0,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": []
+        }
+      }
+    },
+    {
+      "order": [
+        16,
+        4
+      ],
+      "queue": {
+        "state": "admitted",
+        "wait_s": 4.000607553985901
+      },
+      "campaign_wall_s": 14.98,
+      "receipts": {
+        "initial-check": {
+          "label": "initial-check",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "check",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 0.253,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 1.6,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 56383.6,
+          "system_swap_delta_mib": -0.9,
+          "swap_pages": {
+            "pswpin": 231,
+            "pswpout": 0
+          },
+          "fresh": 149,
+          "rebuilt": 0,
+          "rebuilt_targets": [],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 0,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": []
+        },
+        "baseline": {
+          "label": "baseline",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 0.255,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 12.1,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 56375.7,
+          "system_swap_delta_mib": -0.0,
+          "swap_pages": {
+            "pswpin": 1,
+            "pswpout": 0
+          },
+          "fresh": 148,
+          "rebuilt": 0,
+          "rebuilt_targets": [],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 0,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": []
+        },
+        "warm-no-change": {
+          "label": "warm-no-change",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 0.254,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 12.3,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 56353.2,
+          "system_swap_delta_mib": 0.0,
+          "swap_pages": {
+            "pswpin": 0,
+            "pswpout": 0
+          },
+          "fresh": 148,
+          "rebuilt": 0,
+          "rebuilt_targets": [],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 0,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": []
+        },
+        "edit-j4": {
+          "label": "edit-j4",
+          "jobs": 4,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "4",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 3.861,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 709.7,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 55501.3,
+          "system_swap_delta_mib": -0.4,
+          "swap_pages": {
+            "pswpin": 48,
+            "pswpout": 0
+          },
+          "fresh": 147,
+          "rebuilt": 1,
+          "rebuilt_targets": [
+            "solidcraft_gpu"
+          ],
+          "errors": [],
+          "source_sha": "7ccc57b2eb36fa23fda1d942afe2bd36d7b830bc3cdc0d885da0772f013be5e0",
+          "max_concurrent_rustc_sampled": 1,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": [
+            {
+              "name": "solidcraft-gpu",
+              "duration_s": 3.6
+            }
+          ]
+        },
+        "edit-j16": {
+          "label": "edit-j16",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 2.832,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 863.4,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 55418.1,
+          "system_swap_delta_mib": -0.5,
+          "swap_pages": {
+            "pswpin": 103,
+            "pswpout": 0
+          },
+          "fresh": 147,
+          "rebuilt": 1,
+          "rebuilt_targets": [
+            "solidcraft_gpu"
+          ],
+          "errors": [],
+          "source_sha": "7ccc57b2eb36fa23fda1d942afe2bd36d7b830bc3cdc0d885da0772f013be5e0",
+          "max_concurrent_rustc_sampled": 1,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": [
+            {
+              "name": "solidcraft-gpu",
+              "duration_s": 2.49
+            }
+          ]
+        },
+        "restored-no-change": {
+          "label": "restored-no-change",
+          "jobs": 16,
+          "command": [
+            "cargo",
+            "+1.99.1",
+            "build",
+            "--lib",
+            "-p",
+            "solidcraft-gpu",
+            "--offline",
+            "--locked",
+            "--profile",
+            "ci",
+            "-j",
+            "16",
+            "--timings",
+            "--message-format",
+            "json"
+          ],
+          "wall_s": 0.254,
+          "exit": 0,
+          "timeout": false,
+          "peak_tree_rss_mib": 10.5,
+          "peak_tree_swap_mib": 0.0,
+          "minimum_system_available_mib": 56018.8,
+          "system_swap_delta_mib": 0.0,
+          "swap_pages": {
+            "pswpin": 0,
+            "pswpout": 0
+          },
+          "fresh": 148,
+          "rebuilt": 0,
+          "rebuilt_targets": [],
+          "errors": [],
+          "source_sha": "fd8310c94055f269ae28a769abd93a6c0a68bd2059834ff7de086abdbbfc6148",
+          "max_concurrent_rustc_sampled": 0,
+          "link_active_sampled_s": 0.0,
+          "linker_names": [],
+          "sample_interval_s": 0.25,
+          "cargo_timing_units": []
+        }
+      }
+    }
+  ],
+  "wrapper_check": {
+    "head": "cf13c6b2aaebf4ebbe73af0f7a0ada3abe6faa63",
+    "dirty": false,
+    "jobs": 4,
+    "command": [
+      "cargo",
+      "+1.99.1",
+      "check",
+      "--lib",
+      "-p",
+      "solidcraft-gpu",
+      "--offline",
+      "--locked",
+      "--profile",
+      "ci",
+      "-j",
+      "4",
+      "--timings"
+    ],
+    "lock_wait_s": 0.018521627003792673,
+    "available_gib": 53.783878326416016,
+    "load": 3.13916015625,
+    "exit": 0,
+    "wall_s": 0.25503355299588293,
+    "peak_tree_rss_mib": 13.2,
+    "peak_tree_swap_mib": 0.0,
+    "minimum_system_available_mib": 55102.4,
+    "system_swap_delta_mib": 0.0,
+    "swap_pages": {
+      "pswpin": 0,
+      "pswpout": 0
+    },
+    "link_active_sampled_s": 0,
+    "linker_processes": {},
+    "link_sampling_interval_s": 0.25,
+    "heavy_locks_occupied": 3,
+    "busy_locks": [
+      "build.lock",
+      "independent-compile.lock",
+      "solidcraft-independent-compile.lock"
+    ]
+  },
+  "installed_release_unchanged": "56c22b55333b441bca366160176c2e38efb6f47b"
+}

@@ -87,6 +87,45 @@ fn hosted(h: &ImageHost, serial: u64, out: &Path, scene: &ProductScene, req: &Im
     fs::write(out.with_extension("exr"), frame.linear_exr().ok_or("missing hosted EXR")?)?;
     Ok(())
 }
+fn tiled_motion_refit(out: &Path) -> Result<(), Box<dyn Error>> {
+    let (automatic, cache) = wavefront::automatic_host_layout_diagnostics()?;
+    let fresh = wavefront::tiled_final_host()?;
+    let source = scene();
+    let mut scene = source.clone();
+    scene.meshes.clear();
+    for i in 0..18 {
+        let mut body = source.meshes[0].clone();
+        body.name = format!("Plate {i}");
+        for v in &mut Arc::make_mut(&mut body.mesh).positions {
+            *v += Vec3::new(f64::from(i * 16), 0.0, 0.0);
+        }
+        scene.bounds = scene.bounds.union(&body.mesh.bounds());
+        scene.meshes.push(body);
+    }
+    let mut r = request(287, 151);
+    r.camera.target = Vec3::new(120.0, 0.0, 0.0);
+    r.camera.distance = 265.0;
+    let o = JobOptions { samples: 3, max_depth: 2, seed: 37, linear_exr: true, supersampling: 2, ..Default::default() };
+    hosted(&automatic, 1, &out.join("motion-first"), &scene, &r, o)?;
+    for body in &mut scene.meshes[9..] {
+        for v in &mut Arc::make_mut(&mut body.mesh).positions {
+            *v += Vec3::new(2.0, 0.0, 0.0);
+        }
+        scene.bounds = scene.bounds.union(&body.mesh.bounds());
+    }
+    hosted(&automatic, 2, &out.join("motion-refit"), &scene, &r, o)?;
+    hosted(&fresh, 1, &out.join("motion-fresh"), &scene, &r, o)?;
+    let stats = cache.snapshot()?;
+    assert_eq!((stats.bvh_builds, stats.refits), (1, 1), "{stats:?}");
+    for ext in ["png", "exr"] {
+        assert!(
+            fs::read(out.join(format!("motion-refit.{ext}")))? == fs::read(out.join(format!("motion-fresh.{ext}")))?,
+            "a moved frame differs from fresh tiled {ext}"
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().collect();
     if !(args.len() == 2 || args.len() == 3 && args[2] == "uhd") {
@@ -161,6 +200,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         assert!(e.to_string().contains("1024"), "{e:?}");
         hosted(&tiled, 3, &out.join("hosted-uhd"), &geometry, &r, opt)?;
     }
-    println!("tiled Host validated: irregular tile edges, 1x output identity and supersampled backing");
+    tiled_motion_refit(out)?;
+    println!("tiled Host validated: irregular tile edges, 1x output identity, supersampled backing and exact motion refit");
     Ok(())
 }

@@ -1,0 +1,40 @@
+{
+  "review_head": "fd2663da7059e4efe48ec3b866f2bfe7f789b15d",
+  "review_base": "1a6aca7b9b8219dc95f1da745f62d42110ba1270",
+  "instrumented_source": "80e6db57cca5941b15ab04453b74ad3c1e0cd843",
+  "build": "cargo +1.99.1 build --locked --offline --profile ci -p solidcraft-gpu --lib; witness direct-linked against exact Cargo fingerprint dependencies",
+  "artifacts": {
+    "solidcraft_render": {
+      "name": "libsolidcraft_render-6039d263c64f3b1c.rlib",
+      "sha256": "038f32e636f69ed2b481d6578e0934c63b4e319d1a8d2104b4c298b306b6d0ef"
+    },
+    "solidcraft_geom": {
+      "name": "libsolidcraft_geom-dd7d4c9fd8e71758.rlib",
+      "sha256": "d959ff04edcd6d40b30ec9b550fb2ba30d7c6136fea1cd12ed4a91060ec506db"
+    },
+    "solidcraft_viewport": {
+      "name": "libsolidcraft_viewport-94d60a2d63ecbfd9.rlib",
+      "sha256": "57476601f4ac48f82cc7c0d44b35bc3b2d1e25c82d91363ac6d571f9738ab1d2"
+    },
+    "solidcraft_kernel_api": {
+      "name": "libsolidcraft_kernel_api-850363f18f103d34.rlib",
+      "sha256": "6cfa09bdae3cfc71ec6f1bfeac86268a2151430fc649c06cc8964a4a89ea8fbe"
+    },
+    "log": {
+      "name": "liblog-c2d98c669058a3b5.rlib",
+      "sha256": "e6e1e609c8a72f4c766e63e9d496e5d49ce4ca91ee1324241487702d42f0d6cb"
+    },
+    "solidcraft_gpu": {
+      "name": "libsolidcraft_gpu-7e5012706e91874d.rlib",
+      "sha256": "db01a203b944f8e0bea858b901246f820904500ecafaa2801a4ce44bf73d102d"
+    }
+  },
+  "capture": "same private filtered basic-PBR geometry as dense CAD holdout; no private data published",
+  "triangles": 1204109,
+  "tools": {
+    "render.rs": "c19c624c4e39016a8c91666719882360ca874624c8420ebd913c283a02f3876b",
+    "render": "1d4e4a81e018a01a0f71e339dc5d0bccc909dc2abd0250c458047b37fbd6c83f",
+    "run.py": "5a59c1c673c73a2fa4ff0ed5ffd46bfd17bc31c161d6e7c471254199b9643072"
+  },
+  "installed_release_unchanged": "56c22b55333b441bca366160176c2e38efb6f47b"
+}

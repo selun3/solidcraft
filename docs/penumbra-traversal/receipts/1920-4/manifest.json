@@ -1,0 +1,13 @@
+{
+  "width": 1920,
+  "height": 1080,
+  "samples": 4,
+  "frames": 1,
+  "modes": [
+    "threaded",
+    "threaded-opaque-unroll",
+    "threaded-opaque-unroll",
+    "threaded"
+  ],
+  "binary_sha256": "6771c65cc94d0f4f5719c34024b20a2f69d3ed1854ddb074e04b390369879dee"
+}

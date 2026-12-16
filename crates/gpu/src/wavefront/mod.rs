@@ -13,15 +13,17 @@ pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod automatic;
 mod core;
 mod film;
-pub use automatic::automatic_host;
+mod geometry_admission;
+mod sample_batch;
+pub use automatic::{automatic_host, automatic_host_layout_diagnostics};
 mod hdr_environment;
-pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
+pub use film::{FilmPlan, LinearScanlineSession, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
 mod textured;
 use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
 #[doc(hidden)]
-pub use core::{LayoutCache, LayoutStats};
+pub use core::{LayoutCache, LayoutStats, ScanlineAtlasStats, ScanlineGeometryStats};
 #[doc(hidden)]
 pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
 use solidcraft_geom::{MeshGeom, UnitVec3};
@@ -467,8 +469,8 @@ enum Workload {
 }
 
 impl Workload {
-    fn geometry_limit(self) -> u64 {
-        match self {
+    fn qualified_geometry_limit(self) -> Option<u64> {
+        Some(match self {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
             Self::FiniteSlabTransmission => 14,
@@ -482,7 +484,7 @@ impl Workload {
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
-            Self::TiledFinal => film::TILED_GEOMETRY_TRIANGLES,
+            Self::TiledFinal => return None,
             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => EXTENDED_AUTHORED_TRIANGLES,
@@ -491,7 +493,7 @@ impl Workload {
             | Self::CompatibilityShadows
             | Self::DispersiveClosedMesh
             | Self::RoughClosedMesh => 8192,
-        }
+        })
     }
 
     fn larger_budget(self) -> bool {
@@ -1721,17 +1723,17 @@ impl ImageExecutor for Executor {
         (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
     }
     fn memory_limit_bytes(&self) -> u64 {
-        if self.workload == Workload::TiledFinal {
-            // One coherent limit: film admission additionally accounts for
-            // the full-resolution RGBA, band and encoded master.
-            film::TILED_WORK_LIMIT
+        let layout_reserve = self.layout.as_ref().filter(|(_, enabled)| *enabled).map_or(0, |(cache, _)| cache.reserve_bytes());
+        let limit = if self.workload == Workload::TiledFinal {
+            // The outer image host leases the full checked estimate,
+            // including the tiled encoder and retained request.
+            film::TILED_HOST_POOL_CEILING
         } else if self.workload.larger_budget() {
             LARGE_GEOMETRY_BENCHMARK_BYTES
-        } else if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) {
-            LIMITS.max_scratch_bytes - core::LAYOUT_RESERVE_BYTES
         } else {
             LIMITS.max_scratch_bytes
-        }
+        };
+        limit.saturating_sub(layout_reserve).saturating_sub(self.gpu.scanline_reserve_bytes())
     }
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         Ok(ExecutorDescriptor {
@@ -1796,17 +1798,11 @@ impl ImageExecutor for Executor {
             faces = faces.saturating_add(b.faces.len() as u64);
             vertices = vertices.saturating_add(b.mesh.positions.len() as u64);
         }
-        let triangle_limit = self.workload.geometry_limit();
-        let counts =
-            [(triangles, triangle_limit, "triangles"), (faces, triangle_limit, "face appearances"), (vertices, 3 * triangle_limit, "vertices")];
-        if triangles == 0 {
+        // Fixture/interactive profiles retain their qualified domains; tiled
+        // Final uses actual buffer and working-memory admission below.
+        if triangles == 0 || self.workload.qualified_geometry_limit().is_some_and(|limit| triangles > limit || faces > limit || vertices > 3 * limit)
+        {
             return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
-        }
-        if let Some((count, limit, label)) = counts.into_iter().find(|&(count, limit, _)| count > limit) {
-            if self.workload != Workload::TiledFinal {
-                return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
-            }
-            return Err(JobError::new(ErrorCode::LimitExceeded, format!("Penumbra geometry exceeds admission: {count} {label} > {limit}")));
         }
         let pixels = u64::from(request.width) * u64::from(request.height);
         let sample_cap = self.workload.benchmark_samples();
@@ -2018,19 +2014,17 @@ impl ImageExecutor for Executor {
         }
         // Binding-level caps and total admission answer different questions.
         // Each buffer must fit independently even when the host lease fits.
-        let binding_limit = self.gpu.geometry_binding_limit();
-        if triangles * core::TRIANGLE_BYTES > binding_limit || 2 * triangles * core::NODE_BYTES > binding_limit {
-            return Err(JobError::new(
-                ErrorCode::LimitExceeded,
-                format!(
-                    "Penumbra geometry buffers exceed the device binding envelope: triangle upper bound {} B, node upper bound {} B, binding {} B",
-                    triangles * core::TRIANGLE_BYTES,
-                    2 * triangles * core::NODE_BYTES,
-                    binding_limit
+        geometry_admission::check_bindings(triangles, self.gpu.geometry_binding_limit()).map_err(|error| {
+            let message = match error {
+                geometry_admission::BindingError::AddressSpace => "Penumbra geometry exceeds packed triangle or BVH address space".to_owned(),
+                geometry_admission::BindingError::Binding { triangle_bytes, node_bytes, limit } => format!(
+                    "Penumbra geometry buffers exceed the device binding envelope: triangle upper bound {triangle_bytes} B, node upper bound {node_bytes} B, binding {limit} B"
                 ),
-            ));
-        }
-        let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
+            };
+            JobError::new(ErrorCode::LimitExceeded, message)
+        })?;
+        let geometry_bytes = geometry_admission::retained_bytes(triangles, vertices, faces)
+            .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra geometry memory estimate overflow"))?;
         let pixel_scratch_bytes = pixels * 240;
         let adaptive_bytes = if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() { pixels * 5 } else { 0 };
         let optical_bytes = if self.caustic.is_some() {
@@ -2066,10 +2060,20 @@ impl ImageExecutor for Executor {
         } else {
             0
         };
-        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes;
+        let preparation_bytes = triangles * 488
+            + (1 << 20)
+            + optical_bytes
+            + adaptive_bytes
+            + texture_bytes
+            + hdr_bytes
+            + self.gpu.threaded_reserve_bytes(triangles)
+            + self.gpu.timestamp_reserve_bytes()
+            + self.gpu.sparse_tail_reserve_bytes();
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
-        let estimated_total_bytes = geometry_bytes + pixel_scratch_bytes + preparation_bytes + encoded_limit + exr;
+        let estimated_total_bytes = geometry_bytes
+            .checked_add(pixel_scratch_bytes + preparation_bytes + encoded_limit + exr)
+            .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra working-memory estimate overflow"))?;
         if estimated_total_bytes > self.memory_limit_bytes() {
             return Err(JobError::new(
                 ErrorCode::LimitExceeded,
@@ -2247,7 +2251,7 @@ impl ImageWork for Work {
         }
         let run = self.run.as_mut().ok_or_else(|| device_error("experimental Render v2 has no work"))?;
         if run.sample < self.options.samples {
-            run.pass().map_err(device_error)?;
+            run.pass_until(self.options.samples, true).map_err(device_error)?;
             self.cancel.check()?;
             // Triplets keep all three hero lanes balanced. Readbacks are
             // bounded to at most two non-final passes. The host prepays PNG

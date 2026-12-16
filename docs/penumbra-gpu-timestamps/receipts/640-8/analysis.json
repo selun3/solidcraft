@@ -1,0 +1,427 @@
+{
+  "settings": {
+    "width": 640,
+    "height": 360,
+    "samples": 8,
+    "frames": 1
+  },
+  "arms": 12,
+  "exact_files": 24,
+  "modes": {
+    "base": {
+      "processes": 2,
+      "wall_ms": 7004.897797,
+      "wall_range_ms": [
+        6962.755726,
+        7047.039868
+      ],
+      "peak_child_rss_kib": 599188,
+      "peak_device_vram_bytes": 1875210240
+    },
+    "base-profile": {
+      "processes": 2,
+      "wall_ms": 7002.2785555,
+      "wall_range_ms": [
+        7000.946815,
+        7003.610296
+      ],
+      "peak_child_rss_kib": 598616,
+      "peak_device_vram_bytes": 1877880832,
+      "stage_interval_ms": {
+        "primary": 0.53768,
+        "intersect": 4356.63608,
+        "shade": 4.0453600000000005,
+        "shadow": 1761.2073,
+        "sum": 0.24222
+      },
+      "stage_share_of_interval_sum": {
+        "primary": 8.781791594718738e-05,
+        "intersect": 0.7115583638705623,
+        "shade": 0.0006607184281656635,
+        "shadow": 0.2876535386046958,
+        "sum": 3.956118062923621e-05
+      },
+      "gpu_sample_span_ms": 6157.69464,
+      "host_submit_map_ms": 22.612921999999998,
+      "host_wait_ms": 6191.829469,
+      "host_collect_ms": 0.5303795,
+      "host_trace_wall_ms": 6215.1036395,
+      "dominant_stage": "intersect",
+      "bounces": [
+        {
+          "bounce": 0,
+          "intersect_ms": 351.70852,
+          "shade_ms": 0.8068599999999999,
+          "shadow_ms": 180.52682
+        },
+        {
+          "bounce": 1,
+          "intersect_ms": 611.87554,
+          "shade_ms": 0.5548200000000001,
+          "shadow_ms": 226.1977
+        },
+        {
+          "bounce": 2,
+          "intersect_ms": 595.0769,
+          "shade_ms": 0.49792000000000003,
+          "shadow_ms": 241.39532
+        },
+        {
+          "bounce": 3,
+          "intersect_ms": 590.8590999999999,
+          "shade_ms": 0.45524,
+          "shadow_ms": 230.6942
+        },
+        {
+          "bounce": 4,
+          "intersect_ms": 576.48246,
+          "shade_ms": 0.44166,
+          "shadow_ms": 233.51596
+        },
+        {
+          "bounce": 5,
+          "intersect_ms": 568.83772,
+          "shade_ms": 0.42854,
+          "shadow_ms": 218.05007999999998
+        },
+        {
+          "bounce": 6,
+          "intersect_ms": 525.1823999999999,
+          "shade_ms": 0.4326,
+          "shadow_ms": 227.37158
+        },
+        {
+          "bounce": 7,
+          "intersect_ms": 536.6134400000001,
+          "shade_ms": 0.42772,
+          "shadow_ms": 203.45564
+        }
+      ],
+      "wall_overhead_vs_uninstrumented_pct": -0.037391573380574084
+    },
+    "base-occupancy": {
+      "processes": 2,
+      "wall_ms": 7010.380992,
+      "wall_range_ms": [
+        6992.84815,
+        7027.913834
+      ],
+      "peak_child_rss_kib": 599036,
+      "peak_device_vram_bytes": 1877426176,
+      "stage_interval_ms": {
+        "primary": 0.54038,
+        "intersect": 4367.5723,
+        "shade": 4.05818,
+        "shadow": 1752.06326,
+        "sum": 0.2425
+      },
+      "stage_share_of_interval_sum": {
+        "primary": 8.82328456010989e-05,
+        "intersect": 0.7131339657232622,
+        "shade": 0.0006626166204549901,
+        "shadow": 0.2860755895905437,
+        "sum": 3.959522013817403e-05
+      },
+      "gpu_sample_span_ms": 6160.0033,
+      "host_submit_map_ms": 25.689073999999998,
+      "host_wait_ms": 6198.565019,
+      "host_collect_ms": 0.7612115,
+      "host_trace_wall_ms": 6225.1935075,
+      "dominant_stage": "intersect",
+      "bounces": [
+        {
+          "bounce": 0,
+          "intersect_ms": 351.4047,
+          "shade_ms": 0.81332,
+          "shadow_ms": 180.5192,
+          "live_lane_fraction": 1.0,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.08698493815133546
+        },
+        {
+          "bounce": 1,
+          "intersect_ms": 612.7774999999999,
+          "shade_ms": 0.55614,
+          "shadow_ms": 226.06894,
+          "live_lane_fraction": 0.8992605251736111,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.13705703067897418
+        },
+        {
+          "bounce": 2,
+          "intersect_ms": 598.6231,
+          "shade_ms": 0.4983,
+          "shadow_ms": 238.35896,
+          "live_lane_fraction": 0.41164605034722224,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.1367431720230814
+        },
+        {
+          "bounce": 3,
+          "intersect_ms": 593.07494,
+          "shade_ms": 0.45665999999999995,
+          "shadow_ms": 229.56014,
+          "live_lane_fraction": 0.24262641059027779,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.13439380882149568
+        },
+        {
+          "bounce": 4,
+          "intersect_ms": 573.60746,
+          "shade_ms": 0.44428,
+          "shadow_ms": 230.9203,
+          "live_lane_fraction": 0.14760416666666668,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.1314352376448455
+        },
+        {
+          "bounce": 5,
+          "intersect_ms": 574.1501599999999,
+          "shade_ms": 0.42746,
+          "shadow_ms": 220.04880000000003,
+          "live_lane_fraction": 0.09945366753472222,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.12974601248457374
+        },
+        {
+          "bounce": 6,
+          "intersect_ms": 531.88244,
+          "shade_ms": 0.43354000000000004,
+          "shadow_ms": 224.33834000000002,
+          "live_lane_fraction": 0.06826985677083333,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.12354595616041393
+        },
+        {
+          "bounce": 7,
+          "intersect_ms": 532.052,
+          "shade_ms": 0.42847999999999997,
+          "shadow_ms": 202.24858,
+          "live_lane_fraction": 0.04970052083333333,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.11996601596954093
+        }
+      ],
+      "sparse_expensive_bounces": [
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "wall_overhead_vs_uninstrumented_pct": 0.07827658816590422,
+      "extra_wall_overhead_vs_timestamp_only_pct": 0.1157114278699467
+    },
+    "threaded": {
+      "processes": 2,
+      "wall_ms": 5503.3232515,
+      "wall_range_ms": [
+        5481.15811,
+        5525.488393
+      ],
+      "peak_child_rss_kib": 598972,
+      "peak_device_vram_bytes": 1869742080
+    },
+    "threaded-profile": {
+      "processes": 2,
+      "wall_ms": 5536.50779,
+      "wall_range_ms": [
+        5523.13121,
+        5549.88437
+      ],
+      "peak_child_rss_kib": 599012,
+      "peak_device_vram_bytes": 1880489984,
+      "stage_interval_ms": {
+        "primary": 0.5492600000000001,
+        "intersect": 3330.63382,
+        "shade": 4.10744,
+        "shadow": 1308.30746,
+        "sum": 0.24303999999999998
+      },
+      "stage_share_of_interval_sum": {
+        "primary": 0.0001182770895115613,
+        "intersect": 0.7172152977795093,
+        "shade": 0.000884491950157243,
+        "shadow": 0.2817295971945224,
+        "sum": 5.233598629954821e-05
+      },
+      "gpu_sample_span_ms": 4675.8969,
+      "host_submit_map_ms": 22.695119,
+      "host_wait_ms": 4706.789499500001,
+      "host_collect_ms": 0.4788605,
+      "host_trace_wall_ms": 4730.077315,
+      "dominant_stage": "intersect",
+      "bounces": [
+        {
+          "bounce": 0,
+          "intersect_ms": 280.65672,
+          "shade_ms": 0.81818,
+          "shadow_ms": 138.87224
+        },
+        {
+          "bounce": 1,
+          "intersect_ms": 467.24226,
+          "shade_ms": 0.56578,
+          "shadow_ms": 169.44028
+        },
+        {
+          "bounce": 2,
+          "intersect_ms": 459.0917,
+          "shade_ms": 0.50378,
+          "shadow_ms": 176.79542
+        },
+        {
+          "bounce": 3,
+          "intersect_ms": 447.48580000000004,
+          "shade_ms": 0.4629,
+          "shadow_ms": 170.4423
+        },
+        {
+          "bounce": 4,
+          "intersect_ms": 439.976,
+          "shade_ms": 0.44874,
+          "shadow_ms": 169.40570000000002
+        },
+        {
+          "bounce": 5,
+          "intersect_ms": 430.42679999999996,
+          "shade_ms": 0.43326,
+          "shadow_ms": 163.45578
+        },
+        {
+          "bounce": 6,
+          "intersect_ms": 402.09619999999995,
+          "shade_ms": 0.43946,
+          "shadow_ms": 169.06906
+        },
+        {
+          "bounce": 7,
+          "intersect_ms": 403.65833999999995,
+          "shade_ms": 0.43534,
+          "shadow_ms": 150.82668
+        }
+      ],
+      "wall_overhead_vs_uninstrumented_pct": 0.6029909017420509
+    },
+    "threaded-occupancy": {
+      "processes": 2,
+      "wall_ms": 5531.111105,
+      "wall_range_ms": [
+        5526.221786,
+        5536.000424
+      ],
+      "peak_child_rss_kib": 598896,
+      "peak_device_vram_bytes": 1882198016,
+      "stage_interval_ms": {
+        "primary": 0.5555,
+        "intersect": 3322.79702,
+        "shade": 4.13382,
+        "shadow": 1311.04104,
+        "sum": 0.247
+      },
+      "stage_share_of_interval_sum": {
+        "primary": 0.00011975145900499692,
+        "intersect": 0.7163092549459152,
+        "shade": 0.0008911448717624417,
+        "shadow": 0.28262660189996136,
+        "sum": 5.324682335595723e-05
+      },
+      "gpu_sample_span_ms": 4671.74238,
+      "host_submit_map_ms": 24.798742,
+      "host_wait_ms": 4706.6809539999995,
+      "host_collect_ms": 0.5170785,
+      "host_trace_wall_ms": 4732.1216810000005,
+      "dominant_stage": "intersect",
+      "bounces": [
+        {
+          "bounce": 0,
+          "intersect_ms": 281.52638,
+          "shade_ms": 0.8482000000000001,
+          "shadow_ms": 138.97432,
+          "live_lane_fraction": 1.0,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.09083194513978497
+        },
+        {
+          "bounce": 1,
+          "intersect_ms": 467.54524000000004,
+          "shade_ms": 0.56252,
+          "shadow_ms": 172.10992,
+          "live_lane_fraction": 0.8992605251736111,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.13801440370980061
+        },
+        {
+          "bounce": 2,
+          "intersect_ms": 459.92384000000004,
+          "shade_ms": 0.50248,
+          "shadow_ms": 177.51886000000002,
+          "live_lane_fraction": 0.41164605034722224,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.13752451137750746
+        },
+        {
+          "bounce": 3,
+          "intersect_ms": 447.6848,
+          "shade_ms": 0.46264,
+          "shadow_ms": 170.54372,
+          "live_lane_fraction": 0.24262641059027779,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.13337384173446262
+        },
+        {
+          "bounce": 4,
+          "intersect_ms": 435.01959999999997,
+          "shade_ms": 0.44898,
+          "shadow_ms": 170.38526000000002,
+          "live_lane_fraction": 0.14760416666666668,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.13060644695549947
+        },
+        {
+          "bounce": 5,
+          "intersect_ms": 428.32722,
+          "shade_ms": 0.43438,
+          "shadow_ms": 161.36616,
+          "live_lane_fraction": 0.09945366753472222,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.12721631009784096
+        },
+        {
+          "bounce": 6,
+          "intersect_ms": 399.4267,
+          "shade_ms": 0.43988,
+          "shadow_ms": 168.32334,
+          "live_lane_fraction": 0.06826985677083333,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.1224870781492934
+        },
+        {
+          "bounce": 7,
+          "intersect_ms": 403.34324000000004,
+          "shade_ms": 0.43474,
+          "shadow_ms": 151.81946,
+          "live_lane_fraction": 0.04970052083333333,
+          "empty_tile_sample_fraction": 0.0,
+          "share_of_stage_interval_sum": 0.11977246455344957
+        }
+      ],
+      "sparse_expensive_bounces": [
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "wall_overhead_vs_uninstrumented_pct": 0.5049286082264182,
+      "extra_wall_overhead_vs_timestamp_only_pct": -0.09747453096240477
+    }
+  },
+  "interpretation": [
+    "GPU stage shares use sum of intervals; overlap is possible. They are not exclusive wall shares.",
+    "Live queue / launched lanes is logical useful-work density, not wave occupancy or GPU utilization.",
+    "The sparse-expensive rule (<=25% live, >=5% of summed pass intervals) screens targeted experiments, not predicted acceleration.",
+    "Compare matching route and instrumentation state; report range and process count. Do not combine independent savings.",
+    "Require exact parity and real activation; keep instrumentation off for production throughput tests."
+  ]
+}

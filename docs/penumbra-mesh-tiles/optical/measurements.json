@@ -1,0 +1,402 @@
+[
+  {
+    "scene": "opus",
+    "width": 512,
+    "arm": 0,
+    "tile": "wide",
+    "rss": 196759552,
+    "device_vram": 1503367168,
+    "estimated": 227572592.0,
+    "frame": [
+      208.44868499999998,
+      192.731382
+    ],
+    "cancel": [],
+    "calls": [
+      24,
+      24
+    ]
+  },
+  {
+    "scene": "opus",
+    "width": 512,
+    "arm": 1,
+    "tile": "large",
+    "rss": 197070848,
+    "device_vram": 1503367168,
+    "estimated": 252214128.0,
+    "frame": [
+      140.463379,
+      140.87543399999998
+    ],
+    "cancel": [],
+    "calls": [
+      8,
+      8
+    ]
+  },
+  {
+    "scene": "opus",
+    "width": 512,
+    "arm": 2,
+    "tile": "large",
+    "rss": 198627328,
+    "device_vram": 1503367168,
+    "estimated": 252214128.0,
+    "frame": [
+      143.57532,
+      138.669546
+    ],
+    "cancel": [],
+    "calls": [
+      8,
+      8
+    ]
+  },
+  {
+    "scene": "opus",
+    "width": 512,
+    "arm": 3,
+    "tile": "wide",
+    "rss": 200785920,
+    "device_vram": 1503367168,
+    "estimated": 227572592.0,
+    "frame": [
+      196.500863,
+      192.233883
+    ],
+    "cancel": [],
+    "calls": [
+      24,
+      24
+    ]
+  },
+  {
+    "scene": "opus",
+    "width": 1024,
+    "arm": 0,
+    "tile": "wide",
+    "rss": 199811072,
+    "device_vram": 1503367168,
+    "estimated": 241020272.0,
+    "frame": [],
+    "cancel": [
+      0.229356
+    ],
+    "calls": []
+  },
+  {
+    "scene": "opus",
+    "width": 1024,
+    "arm": 1,
+    "tile": "large",
+    "rss": 206876672,
+    "device_vram": 1503367168,
+    "estimated": 266710384.0,
+    "frame": [],
+    "cancel": [
+      5.049704999999999
+    ],
+    "calls": []
+  },
+  {
+    "scene": "opus",
+    "width": 1024,
+    "arm": 2,
+    "tile": "large",
+    "rss": 196956160,
+    "device_vram": 1502056448,
+    "estimated": 266710384.0,
+    "frame": [],
+    "cancel": [
+      4.624919
+    ],
+    "calls": []
+  },
+  {
+    "scene": "opus",
+    "width": 1024,
+    "arm": 3,
+    "tile": "wide",
+    "rss": 196538368,
+    "device_vram": 1502040064,
+    "estimated": 241020272.0,
+    "frame": [],
+    "cancel": [
+      0.07962
+    ],
+    "calls": []
+  },
+  {
+    "scene": "opus",
+    "width": 3840,
+    "arm": 0,
+    "tile": "wide",
+    "rss": 274100224,
+    "device_vram": 1503367168,
+    "estimated": 462585968.0,
+    "frame": [
+      2271.869312,
+      2266.350829
+    ],
+    "cancel": [],
+    "calls": [
+      510,
+      510
+    ]
+  },
+  {
+    "scene": "opus",
+    "width": 3840,
+    "arm": 1,
+    "tile": "large",
+    "rss": 289665024,
+    "device_vram": 1503367168,
+    "estimated": 494043248.0,
+    "frame": [
+      1512.6642960000001,
+      1523.875749
+    ],
+    "cancel": [],
+    "calls": [
+      144,
+      144
+    ]
+  },
+  {
+    "scene": "opus",
+    "width": 3840,
+    "arm": 2,
+    "tile": "large",
+    "rss": 288681984,
+    "device_vram": 1503367168,
+    "estimated": 494043248.0,
+    "frame": [
+      1538.3866340000002,
+      1523.4005659999998
+    ],
+    "cancel": [],
+    "calls": [
+      144,
+      144
+    ]
+  },
+  {
+    "scene": "opus",
+    "width": 3840,
+    "arm": 3,
+    "tile": "wide",
+    "rss": 273944576,
+    "device_vram": 1503367168,
+    "estimated": 462585968.0,
+    "frame": [
+      2273.803965,
+      2213.0790540000003
+    ],
+    "cancel": [],
+    "calls": [
+      510,
+      510
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 512,
+    "arm": 0,
+    "tile": "wide",
+    "rss": 91705344,
+    "device_vram": 1503367168,
+    "estimated": 224745328.0,
+    "frame": [
+      210.953341,
+      208.988179
+    ],
+    "cancel": [],
+    "calls": [
+      24,
+      24
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 512,
+    "arm": 1,
+    "tile": "large",
+    "rss": 93011968,
+    "device_vram": 1503367168,
+    "estimated": 249386864.0,
+    "frame": [
+      152.426589,
+      143.513214
+    ],
+    "cancel": [],
+    "calls": [
+      8,
+      8
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 512,
+    "arm": 2,
+    "tile": "large",
+    "rss": 92868608,
+    "device_vram": 1503367168,
+    "estimated": 249386864.0,
+    "frame": [
+      150.926172,
+      145.801468
+    ],
+    "cancel": [],
+    "calls": [
+      8,
+      8
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 512,
+    "arm": 3,
+    "tile": "wide",
+    "rss": 92049408,
+    "device_vram": 1503367168,
+    "estimated": 224745328.0,
+    "frame": [
+      212.564426,
+      203.06675399999997
+    ],
+    "cancel": [],
+    "calls": [
+      24,
+      24
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 1024,
+    "arm": 0,
+    "tile": "wide",
+    "rss": 72773632,
+    "device_vram": 1485537280,
+    "estimated": 238193008.0,
+    "frame": [],
+    "cancel": [
+      0.073234
+    ],
+    "calls": []
+  },
+  {
+    "scene": "station",
+    "width": 1024,
+    "arm": 1,
+    "tile": "large",
+    "rss": 73043968,
+    "device_vram": 1503367168,
+    "estimated": 263883120.0,
+    "frame": [],
+    "cancel": [
+      5.5476350000000005
+    ],
+    "calls": []
+  },
+  {
+    "scene": "station",
+    "width": 1024,
+    "arm": 2,
+    "tile": "large",
+    "rss": 72642560,
+    "device_vram": 1503367168,
+    "estimated": 263883120.0,
+    "frame": [],
+    "cancel": [
+      5.219953
+    ],
+    "calls": []
+  },
+  {
+    "scene": "station",
+    "width": 1024,
+    "arm": 3,
+    "tile": "wide",
+    "rss": 72740864,
+    "device_vram": 1502056448,
+    "estimated": 238193008.0,
+    "frame": [],
+    "cancel": [
+      0.20071299999999997
+    ],
+    "calls": []
+  },
+  {
+    "scene": "station",
+    "width": 3840,
+    "arm": 0,
+    "tile": "wide",
+    "rss": 246407168,
+    "device_vram": 1503367168,
+    "estimated": 459758704.0,
+    "frame": [
+      2339.575763,
+      2355.8485490000003
+    ],
+    "cancel": [],
+    "calls": [
+      510,
+      510
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 3840,
+    "arm": 1,
+    "tile": "large",
+    "rss": 256098304,
+    "device_vram": 1503367168,
+    "estimated": 491215984.0,
+    "frame": [
+      1460.317121,
+      1515.219286
+    ],
+    "cancel": [],
+    "calls": [
+      144,
+      144
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 3840,
+    "arm": 2,
+    "tile": "large",
+    "rss": 253460480,
+    "device_vram": 1503367168,
+    "estimated": 491215984.0,
+    "frame": [
+      1464.822962,
+      1460.6999620000001
+    ],
+    "cancel": [],
+    "calls": [
+      144,
+      144
+    ]
+  },
+  {
+    "scene": "station",
+    "width": 3840,
+    "arm": 3,
+    "tile": "wide",
+    "rss": 247726080,
+    "device_vram": 1503367168,
+    "estimated": 459758704.0,
+    "frame": [
+      2215.6523589999997,
+      2289.303947
+    ],
+    "cancel": [],
+    "calls": [
+      510,
+      510
+    ]
+  }
+]

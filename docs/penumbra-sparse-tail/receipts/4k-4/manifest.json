@@ -1,0 +1,13 @@
+{
+  "width": 3840,
+  "height": 2160,
+  "samples": 4,
+  "frames": 1,
+  "modes": [
+    "threaded",
+    "threaded-sparse",
+    "threaded-sparse",
+    "threaded"
+  ],
+  "binary_sha256": "27b0a2e05a19c01c0f12056b211361e0ef336be7d9db493a6b802d530c4b3da9"
+}
