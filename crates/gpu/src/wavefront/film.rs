@@ -753,8 +753,37 @@ impl ImageWork for TiledWork {
             let start = self.perf.as_ref().map(|_| std::time::Instant::now());
             let row = (self.y + i) as usize;
             let w = width as usize;
+            // Keep the host step and EXR stream at one row. Prepare up to
+            // eight display rows ahead, writing only disjoint output slices.
+            static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+            let pool = POOL.get_or_init(|| {
+                if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_DISPLAY_ROWS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    rayon::ThreadPoolBuilder::new().num_threads(4).build().ok()
+                } else {
+                    None
+                }
+            });
             let source = &self.band[i as usize * w..(i as usize + 1) * w];
-            self.display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], &self.cancel, row * w)?;
+            if let Some(pool) = pool.as_ref().filter(|_| w >= 1920) {
+                if i % 8 == 0 {
+                    use rayon::prelude::*;
+                    let count = (h - i).min(8) as usize;
+                    let band = &self.band[i as usize * w..(i as usize + count) * w];
+                    let out = &mut self.rgba[row * w * 4..(row + count) * w * 4];
+                    let display = self.display;
+                    let cancel = &self.cancel;
+                    pool.install(|| {
+                        out.par_chunks_mut(w * 4)
+                            .enumerate()
+                            .try_for_each(|(j, dst)| display.encode_at(&band[j * w..(j + 1) * w], dst, cancel, (row + j) * w))
+                    })?;
+                    if row == 0 && self.perf.is_some() {
+                        eprintln!("PERF_ROUTE,display_rows");
+                    }
+                }
+            } else {
+                self.display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], &self.cancel, row * w)?;
+            }
             if let Some(exr) = &mut self.exr {
                 exr.write_row(self.y + i, source)?;
             }
