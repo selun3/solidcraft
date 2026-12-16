@@ -1369,25 +1369,51 @@ impl Run {
         let mapped = slice.get_mapped_range()?;
         let mut image = Vec::new();
         image.try_reserve_exact(self.pixels as usize)?;
-        for (i, pixel) in mapped.as_chunks::<16>().0.iter().enumerate() {
+        let pixels = mapped.as_chunks::<16>().0;
+        let sample = self.sample;
+        let adaptive = self.adaptive.as_deref();
+        let decode = |(i, pixel): (usize, &[u8; 16])| {
             let mut v = [0.0; 4];
-            let denom = self.adaptive.as_ref().map_or(self.sample, |a| self.sample.min(u32::from(a[i]))) as f32;
+            let denom = adaptive.map_or(sample, |a| sample.min(u32::from(a[i]))) as f32;
             for (value, bytes) in v.iter_mut().zip(pixel.as_chunks::<4>().0) {
                 *value = f32::from_le_bytes(*bytes) / denom;
             }
-            if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
-                let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
-                let error = format!(
-                    "wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}",
-                    self.sample,
-                    v.map(|x| x * self.sample as f32)
-                );
-                drop(mapped);
-                self.readback.unmap();
-                return Err(error.into());
+            v
+        };
+        let invalid = |v: &[f32; 4]| !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0;
+        let failure = if self.gpu.tiled_final
+            && region.is_some()
+            && pixels.len() >= 65536
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PARALLEL_DECODE").is_none_or(|v| v == "1")
+            && let Some(pool) = super::film::display_pool()
+        {
+            use rayon::prelude::*;
+            pool.install(|| {
+                pixels.par_iter().enumerate().with_min_len(4096).map(decode).collect_into_vec(&mut image);
+                image.par_iter().with_min_len(4096).position_first(invalid).map(|i| (i, image[i]))
+            })
+        } else {
+            let mut bad = None;
+            for (i, pixel) in pixels.iter().enumerate() {
+                let v = decode((i, pixel));
+                if invalid(&v) {
+                    bad = Some((i, v));
+                    break;
+                }
+                image.push(v);
             }
-            debug_assert!(i < self.pixels as usize);
-            image.push(v);
+            bad
+        };
+        if let Some((i, v)) = failure {
+            let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
+            let error = format!(
+                "wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}",
+                self.sample,
+                v.map(|x| x * self.sample as f32)
+            );
+            drop(mapped);
+            self.readback.unmap();
+            return Err(error.into());
         }
         drop(mapped);
         self.readback.unmap();

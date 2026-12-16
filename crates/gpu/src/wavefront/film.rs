@@ -662,6 +662,18 @@ struct BandOutput {
     exr: Option<solidcraft_render::job::linear_exr::ExrScanlineWriter<Vec<u8>>>,
 }
 
+pub(super) fn display_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism().ok()?.get().min(8);
+        if workers < 2 || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_DISPLAY_ROWS").is_some_and(|v| v != "1") {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok()
+    })
+    .as_ref()
+}
+
 impl BandOutput {
     #[allow(clippy::too_many_arguments)]
     fn row(
@@ -681,16 +693,9 @@ impl BandOutput {
         let w = width as usize;
         // Keep the host step and EXR stream at one row. Prepare up to
         // 32 display rows ahead, writing only disjoint output slices.
-        static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
         let source = &band_pixels[i as usize * w..(i as usize + 1) * w];
         if w >= 1920
-            && let Some(pool) = POOL.get_or_init(|| {
-                let workers = std::thread::available_parallelism().ok()?.get().min(8);
-                if workers < 2 || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_DISPLAY_ROWS").is_some_and(|v| v != "1") {
-                    return None;
-                }
-                rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok()
-            })
+            && let Some(pool) = display_pool()
         {
             if i % 32 == 0 {
                 use rayon::prelude::*;
