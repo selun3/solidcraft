@@ -81,6 +81,19 @@ fn box_body(name: &str, center: Vec3, half: Vec3, glass: bool) -> R<ProductMesh>
         m.triangles.push([i, i + 1, i + 2]);
         m.tri_face.push(0);
     }
+    if glass && std::env::var_os("PENUMBRA_SEQUENCE_MESH").is_some() {
+        let faces = std::mem::take(&mut m.triangles);
+        m.tri_face.clear();
+        for [a, b, c] in faces {
+            let center = (m.positions[a as usize] + m.positions[b as usize] + m.positions[c as usize]) * (1.0 / 3.0);
+            let j = m.positions.len() as u32;
+            m.positions.push(center);
+            m.normals.push(m.normals[a as usize]);
+            m.triangles.extend([[a, b, j], [b, c, j], [c, a, j]]);
+            m.tri_face.extend([0; 3]);
+        }
+        assert_eq!(m.triangles.len(), 36);
+    }
     Ok(ProductMesh {
         name: name.into(),
         mesh: Arc::new(m),
@@ -109,7 +122,13 @@ fn main() -> R<()> {
     r.height -= r.height % 2;
     r.transparent_background = false;
     let o = JobOptions { samples, max_depth: 8, seed: 37, linear_exr: true, supersampling: 1, ..Default::default() };
-    let plan = FilmPlan::with_tile(r.width, r.height, 1, [128, 96])?;
+    let tile = match std::env::var("PENUMBRA_SEQUENCE_TILE").as_deref() {
+        Ok("wide") => [256, 128],
+        Ok("large") => [512, 256],
+        _ => [128, 96],
+    };
+    let plan = FilmPlan::with_tile(r.width, r.height, 1, tile)?;
+    eprintln!("SEQUENCE_TILE,{:?}", plan.sampled_tile_size());
     let display = Presentation {
         exposure_ev: o.exposure_ev,
         tone_map: o.tone_map,
@@ -142,6 +161,7 @@ fn main() -> R<()> {
             display.encode_at(pixels, &mut rgba[at..at + (r.width * 4) as usize], &cancel, (y * r.width) as usize)
         })?;
         assert_eq!(next, r.height);
+        eprintln!("SEQUENCE_THREADED,{}", session.threaded_conversions());
         writer.finish()?.sync_all()?;
         let before_png = t.elapsed();
         image::save_buffer(out.join(format!("frame-{frame:04}.png")), &rgba, r.width, r.height, image::ColorType::Rgba8)?;
