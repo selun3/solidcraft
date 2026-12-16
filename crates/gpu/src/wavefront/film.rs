@@ -380,6 +380,9 @@ impl TiledExecutor {
             let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
             a.encoded_limit = pixels * 8 + 65536;
             a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
+            if read_mode() == 2 {
+                a.pixel_scratch_bytes += u64::from(tile.width) * u64::from(tile.height) * 32;
+            }
             a.preparation_bytes += u64::from(request.width) * 16 + 4096;
             a.estimated_total_bytes = [a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr]
                 .into_iter()
@@ -559,6 +562,8 @@ impl TiledExecutor {
                 None
             },
             pending: None,
+            deferred: None,
+            read_mode: if !progressive && pipeline { read_mode() } else { 0 },
             band,
             output: BandOutput { rgba, exr, png },
             exr_bytes: None,
@@ -641,6 +646,14 @@ impl TiledPerf {
     }
 }
 
+fn read_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SOLIDCRAFT_EXPERIMENTAL_TILE_READ").as_deref() {
+        Ok("2") => 2,
+        Ok("1") => 1,
+        _ => 0,
+    })
+}
 fn overlap(plan: FilmPlan, samples: u32) -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     plan.scale == 1
@@ -743,6 +756,8 @@ struct TiledWork {
     band: Vec<[f32; 4]>,
     output: BandOutput,
     spare: Option<Vec<[f32; 4]>>,
+    deferred: Option<super::core::TileRead>,
+    read_mode: u8,
     pending: Option<std::thread::JoinHandle<Result<CompletedBand>>>,
     exr_bytes: Option<Vec<u8>>,
     png: Option<PngTask>,
@@ -906,7 +921,12 @@ impl ImageWork for TiledWork {
         if run.sample < self.options.samples {
             let start = self.perf.as_ref().map(|_| std::time::Instant::now());
             let before = run.sample;
-            run.pass_until(self.options.samples, false).map_err(device_error)?;
+            if let Some(read) = self.deferred.take() {
+                let x = self.x - tw;
+                run.pass_with_read(self.options.samples, read, |raw| merge_tile(self.plan, x, tw, h, &raw, &mut self.band)).map_err(device_error)?;
+            } else {
+                run.pass_until(self.options.samples, false).map_err(device_error)?;
+            }
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 let elapsed = start.elapsed();
                 perf.trace_wait += elapsed;
@@ -921,8 +941,15 @@ impl ImageWork for TiledWork {
         }
         let w = tw.min(width - self.x);
         let start = self.perf.as_ref().map(|_| std::time::Instant::now());
-        let raw = run.snapshot_in_tile(self.x, self.y, w, self.plan.scale).map_err(device_error)?;
-        merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);
+        if self.read_mode != 0 && self.x + w < width {
+            if self.finished_tiles == 0 && self.perf.is_some() {
+                eprintln!("PERF_ROUTE,tile_read,{}", self.read_mode);
+            }
+            self.deferred = Some(run.begin_read([self.x, self.y, w, 1], self.read_mode == 2).map_err(device_error)?);
+        } else {
+            let raw = run.snapshot_in_tile(self.x, self.y, w, self.plan.scale).map_err(device_error)?;
+            merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);
+        }
         if let (Some(perf), Some(start)) = (&mut self.perf, start) {
             perf.readback_merge += start.elapsed();
         }

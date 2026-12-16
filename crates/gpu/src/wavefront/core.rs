@@ -897,6 +897,14 @@ impl Device {
         if self.available() { Ok(()) } else { Err("experimental Render v2 device is unavailable".into()) }
     }
 }
+pub(super) struct TileRead {
+    buffer: wgpu::Buffer,
+    ready: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+    pixels: u32,
+    sample: u32,
+    region: [u32; 4],
+}
+
 pub(super) struct Run {
     gpu: Arc<Device>,
     params: wgpu::Buffer,
@@ -904,6 +912,7 @@ pub(super) struct Run {
     q1: wgpu::Buffer,
     film: wgpu::Buffer,
     readback: wgpu::Buffer,
+    alternate: Option<wgpu::Buffer>,
     film_bytes: u64,
     even: wgpu::BindGroup,
     odd: wgpu::BindGroup,
@@ -1189,6 +1198,7 @@ impl Run {
             q1,
             film,
             readback,
+            alternate: None,
             film_bytes,
             even,
             odd,
@@ -1265,6 +1275,18 @@ impl Run {
         self.pass_batch(count)
     }
     fn pass_batch(&mut self, count: u32) -> Result<()> {
+        self.pass_during(count, |_| Ok(()))
+    }
+    pub(super) fn pass_with_read(&mut self, total: u32, read: TileRead, consume: impl FnOnce(Vec<[f32; 4]>)) -> Result<()> {
+        let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, false);
+        self.pass_during(count, |run| {
+            read.ready.recv_timeout(Duration::from_secs(5))??;
+            let image = run.decode_read(&read.buffer, read.pixels, read.sample, Some(read.region))?;
+            consume(image);
+            Ok(())
+        })
+    }
+    fn pass_during(&mut self, count: u32, during: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         self.gpu.ensure_available()?;
         if !(1..=super::sample_batch::MAX_BATCH).contains(&count) {
             return Err("invalid wavefront sample batch".into());
@@ -1282,7 +1304,9 @@ impl Run {
         // Include mapping registration in the host submission interval.
         let submit = start.map(|t| t.elapsed());
         let wait_start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
+        let previous = during(self);
         self.wait(last)?;
+        previous?;
         if let (Some(profile), Some(mapped), Some(submit), Some(wait_start)) = (&mut self.timestamp_profile, mapped, submit, wait_start) {
             profile.collect(count, self.pixels, mapped, submit, wait_start.elapsed())?;
         }
@@ -1366,11 +1390,41 @@ impl Run {
         });
         self.wait(index)?;
         recv.recv_timeout(Duration::from_secs(5))??;
+        self.decode_read(&self.readback, self.pixels, self.sample, region)
+    }
+    pub(super) fn begin_read(&mut self, region: [u32; 4], double: bool) -> Result<TileRead> {
+        if self.sample == 0 || self.adaptive.is_some() {
+            return Err("invalid deferred tile".into());
+        }
+        if double {
+            let other = self.alternate.get_or_insert_with(|| {
+                self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("alternate tile readback"),
+                    size: self.film_bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            });
+            std::mem::swap(&mut self.readback, other);
+        }
+        let bytes = u64::from(self.pixels) * 16;
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, bytes);
+        self.gpu.queue.submit([encoder.finish()]);
+        let (send, ready) = std::sync::mpsc::channel();
+        self.readback.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = send.send(r);
+        });
+        // The following reset waits for a later submission on the same queue.
+        Ok(TileRead { buffer: self.readback.clone(), ready, pixels: self.pixels, sample: self.sample, region })
+    }
+    fn decode_read(&self, buffer: &wgpu::Buffer, pixel_count: u32, sample: u32, region: Option<[u32; 4]>) -> Result<Vec<[f32; 4]>> {
+        let slice = buffer.slice(..u64::from(pixel_count) * 16);
         let mapped = slice.get_mapped_range()?;
         let mut image = Vec::new();
-        image.try_reserve_exact(self.pixels as usize)?;
+        image.try_reserve_exact(pixel_count as usize)?;
         let pixels = mapped.as_chunks::<16>().0;
-        let sample = self.sample;
+
         let adaptive = self.adaptive.as_deref();
         let decode = |(i, pixel): (usize, &[u8; 16])| {
             let mut v = [0.0; 4];
@@ -1406,17 +1460,14 @@ impl Run {
         };
         if let Some((i, v)) = failure {
             let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
-            let error = format!(
-                "wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}",
-                self.sample,
-                v.map(|x| x * self.sample as f32)
-            );
+            let error =
+                format!("wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}", sample, v.map(|x| x * sample as f32));
             drop(mapped);
-            self.readback.unmap();
+            buffer.unmap();
             return Err(error.into());
         }
         drop(mapped);
-        self.readback.unmap();
+        buffer.unmap();
         Ok(image)
     }
 }
