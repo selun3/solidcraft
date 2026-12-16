@@ -1,0 +1,59 @@
+{
+  "settings": {
+    "width": 320,
+    "height": 180,
+    "samples": 4,
+    "frames": 1
+  },
+  "arms": 4,
+  "exact_files": 8,
+  "modes": {
+    "threaded": {
+      "processes": 1,
+      "wall_ms": 2348.270443,
+      "wall_range_ms": [
+        2348.270443,
+        2348.270443
+      ],
+      "peak_child_rss_kib": 603708,
+      "peak_device_vram_bytes": 1935622144
+    },
+    "threaded-opaque": {
+      "processes": 1,
+      "wall_ms": 1740.326558,
+      "wall_range_ms": [
+        1740.326558,
+        1740.326558
+      ],
+      "peak_child_rss_kib": 600956,
+      "peak_device_vram_bytes": 1935097856
+    },
+    "threaded-unroll": {
+      "processes": 1,
+      "wall_ms": 2225.808514,
+      "wall_range_ms": [
+        2225.808514,
+        2225.808514
+      ],
+      "peak_child_rss_kib": 598912,
+      "peak_device_vram_bytes": 1935622144
+    },
+    "threaded-opaque-unroll": {
+      "processes": 1,
+      "wall_ms": 1660.031572,
+      "wall_range_ms": [
+        1660.031572,
+        1660.031572
+      ],
+      "peak_child_rss_kib": 598324,
+      "peak_device_vram_bytes": 1935097856
+    }
+  },
+  "interpretation": [
+    "GPU stage shares use sum of intervals; overlap is possible. They are not exclusive wall shares.",
+    "Live queue / launched lanes is logical useful-work density, not wave occupancy or GPU utilization.",
+    "The sparse-expensive rule (<=25% live, >=5% of summed pass intervals) screens targeted experiments, not predicted acceleration.",
+    "Compare matching route and instrumentation state; report range and process count. Do not combine independent savings.",
+    "Require exact parity and real activation; keep instrumentation off for production throughput tests."
+  ]
+}

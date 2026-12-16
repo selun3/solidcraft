@@ -1,0 +1,13 @@
+{
+  "width": 320,
+  "height": 180,
+  "samples": 4,
+  "frames": 1,
+  "modes": [
+    "threaded",
+    "threaded-opaque",
+    "threaded-unroll",
+    "threaded-opaque-unroll"
+  ],
+  "binary_sha256": "6771c65cc94d0f4f5719c34024b20a2f69d3ed1854ddb074e04b390369879dee"
+}
