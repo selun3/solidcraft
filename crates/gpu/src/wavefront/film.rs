@@ -374,7 +374,7 @@ impl TiledExecutor {
             let pixels = u64::from(request.width) * u64::from(request.height);
             let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
             a.encoded_limit = pixels * 8 + 65536;
-            a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
+            a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes() * if overlap(plan) { 2 } else { 1 };
             a.preparation_bytes += u64::from(request.width) * 16 + 4096;
             a.estimated_total_bytes = [a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr]
                 .into_iter()
@@ -533,9 +533,17 @@ impl TiledExecutor {
             options: local_options,
             cancel,
             display,
+            spare: if overlap(plan) && !progressive {
+                let mut spare = Vec::new();
+                reserve(&mut spare, band.len())?;
+                spare.resize(band.len(), [0.; 4]);
+                Some(spare)
+            } else {
+                None
+            },
+            pending: None,
             band,
-            rgba,
-            exr,
+            output: BandOutput { rgba, exr },
             exr_bytes: None,
             png: None,
             x: 0,
@@ -616,6 +624,74 @@ impl TiledPerf {
     }
 }
 
+fn overlap(plan: FilmPlan) -> bool {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    plan.output[0] >= 1920
+        && plan.output[1] > plan.tile[1]
+        && *ENABLE.get_or_init(|| std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OVERLAP").is_some_and(|v| v == "1"))
+}
+
+type CompletedBand = (BandOutput, Vec<[f32; 4]>, std::time::Duration);
+
+#[derive(Default)]
+struct BandOutput {
+    rgba: Vec<u8>,
+    exr: Option<solidcraft_render::job::linear_exr::ExrScanlineWriter<Vec<u8>>>,
+}
+
+impl BandOutput {
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &mut self,
+        band_pixels: &[[f32; 4]],
+        y: u32,
+        i: u32,
+        h: u32,
+        width: u32,
+        display: solidcraft_render::job::presentation::Display,
+        cancel_token: &CancelToken,
+        diagnostic: bool,
+    ) -> Result<()> {
+        let row = (y + i) as usize;
+        let w = width as usize;
+        // Keep the host step and EXR stream at one row. Prepare up to
+        // 32 display rows ahead, writing only disjoint output slices.
+        static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+        let source = &band_pixels[i as usize * w..(i as usize + 1) * w];
+        if w >= 1920
+            && let Some(pool) = POOL.get_or_init(|| {
+                let workers = std::thread::available_parallelism().ok()?.get().min(8);
+                if workers < 2 || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_DISPLAY_ROWS").is_some_and(|v| v != "1") {
+                    return None;
+                }
+                rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok()
+            })
+        {
+            if i % 32 == 0 {
+                use rayon::prelude::*;
+                let count = (h - i).min(32) as usize;
+                let band = &band_pixels[i as usize * w..(i as usize + count) * w];
+                let out = &mut self.rgba[row * w * 4..(row + count) * w * 4];
+                let cancel = cancel_token;
+                pool.install(|| {
+                    out.par_chunks_mut(w * 4)
+                        .enumerate()
+                        .try_for_each(|(j, dst)| display.encode_at(&band[j * w..(j + 1) * w], dst, cancel, (row + j) * w))
+                })?;
+                if row == 0 && diagnostic {
+                    eprintln!("PERF_ROUTE,display_rows");
+                }
+            }
+        } else {
+            display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], cancel_token, row * w)?;
+        }
+        if let Some(exr) = &mut self.exr {
+            exr.write_row(y + i, source)?;
+        }
+        Ok(())
+    }
+}
+
 struct TiledWork {
     run: Option<Run>,
     studio: Studio,
@@ -629,8 +705,9 @@ struct TiledWork {
     cancel: CancelToken,
     display: solidcraft_render::job::presentation::Display,
     band: Vec<[f32; 4]>,
-    rgba: Vec<u8>,
-    exr: Option<solidcraft_render::job::linear_exr::ExrScanlineWriter<Vec<u8>>>,
+    output: BandOutput,
+    spare: Option<Vec<[f32; 4]>>,
+    pending: Option<std::thread::JoinHandle<Result<CompletedBand>>>,
     exr_bytes: Option<Vec<u8>>,
     png: Option<PngTask>,
     x: u32,
@@ -641,7 +718,27 @@ struct TiledWork {
     preview: Option<ImageWorkPreview>,
     perf: Option<TiledPerf>,
 }
+impl Drop for TiledWork {
+    fn drop(&mut self) {
+        if let Some(worker) = self.pending.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl TiledWork {
+    fn collect_band(&mut self) -> Result<()> {
+        if let Some(worker) = self.pending.take() {
+            let (output, spare, elapsed) = worker.join().map_err(|_| JobError::new(ErrorCode::Internal, "display worker panicked"))??;
+            self.output = output;
+            self.spare = Some(spare);
+            if let Some(perf) = &mut self.perf {
+                perf.encoding += elapsed;
+            }
+        }
+        Ok(())
+    }
+
     fn provisional_step(&mut self, units: usize) -> Result<()> {
         let mut state = self.provisional.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional render state"))?;
         let run = self.run.as_mut().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional tile run"))?;
@@ -738,10 +835,10 @@ impl ImageWork for TiledWork {
                 run.emit_gpu_profile();
             }
             self.band = Vec::new();
-            if let Some(exr) = self.exr.take() {
+            if let Some(exr) = self.output.exr.take() {
                 self.exr_bytes = Some(exr.finish()?);
             }
-            self.png = Some(PngTask::new(&self.request, std::mem::take(&mut self.rgba), self.cancel.clone())?);
+            self.png = Some(PngTask::new(&self.request, std::mem::take(&mut self.output.rgba), self.cancel.clone())?);
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 perf.encoding += start.elapsed();
             }
@@ -750,43 +847,7 @@ impl ImageWork for TiledWork {
         let h = th.min(height - self.y);
         if let Some(i) = self.band_row {
             let start = self.perf.as_ref().map(|_| std::time::Instant::now());
-            let row = (self.y + i) as usize;
-            let w = width as usize;
-            // Keep the host step and EXR stream at one row. Prepare up to
-            // 32 display rows ahead, writing only disjoint output slices.
-            static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-            let source = &self.band[i as usize * w..(i as usize + 1) * w];
-            if w >= 1920
-                && let Some(pool) = POOL.get_or_init(|| {
-                    let workers = std::thread::available_parallelism().ok()?.get().min(8);
-                    if workers < 2 || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_DISPLAY_ROWS").is_some_and(|v| v != "1") {
-                        return None;
-                    }
-                    rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok()
-                })
-            {
-                if i % 32 == 0 {
-                    use rayon::prelude::*;
-                    let count = (h - i).min(32) as usize;
-                    let band = &self.band[i as usize * w..(i as usize + count) * w];
-                    let out = &mut self.rgba[row * w * 4..(row + count) * w * 4];
-                    let display = self.display;
-                    let cancel = &self.cancel;
-                    pool.install(|| {
-                        out.par_chunks_mut(w * 4)
-                            .enumerate()
-                            .try_for_each(|(j, dst)| display.encode_at(&band[j * w..(j + 1) * w], dst, cancel, (row + j) * w))
-                    })?;
-                    if row == 0 && self.perf.is_some() {
-                        eprintln!("PERF_ROUTE,display_rows");
-                    }
-                }
-            } else {
-                self.display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], &self.cancel, row * w)?;
-            }
-            if let Some(exr) = &mut self.exr {
-                exr.write_row(self.y + i, source)?;
-            }
+            self.output.row(&self.band, self.y, i, h, width, self.display, &self.cancel, self.perf.is_some())?;
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 perf.encoding += start.elapsed();
             }
@@ -829,7 +890,37 @@ impl ImageWork for TiledWork {
         self.finished_tiles += 1;
         self.x += w;
         if self.x == width {
-            self.band_row = Some(0);
+            self.collect_band()?;
+            if self.y + h < height
+                && let Some(spare) = self.spare.take()
+            {
+                let band = std::mem::replace(&mut self.band, spare);
+                let mut output = std::mem::take(&mut self.output);
+                let cancel = self.cancel.clone();
+                let display = self.display;
+                let diagnostic = self.perf.is_some();
+                let y = self.y;
+                self.pending = Some(
+                    std::thread::Builder::new()
+                        .spawn(move || {
+                            let start = std::time::Instant::now();
+                            for i in 0..h {
+                                cancel.check()?;
+                                output.row(&band, y, i, h, width, display, &cancel, diagnostic)?;
+                            }
+                            Ok((output, band, start.elapsed()))
+                        })
+                        .map_err(|_| JobError::new(ErrorCode::Internal, "cannot start display worker"))?,
+                );
+                if diagnostic && y == 0 {
+                    eprintln!("PERF_ROUTE,overlap");
+                }
+                self.y += h;
+                self.x = 0;
+                self.reset_tile(tw, th.min(height - self.y))?;
+            } else {
+                self.band_row = Some(0);
+            }
         } else {
             self.reset_tile(tw.min(width - self.x), h)?;
         }
