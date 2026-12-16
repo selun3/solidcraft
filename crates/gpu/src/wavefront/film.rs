@@ -649,8 +649,10 @@ impl TiledPerf {
 fn read_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("SOLIDCRAFT_EXPERIMENTAL_TILE_READ").as_deref() {
+        Ok("3") => 3,
         Ok("2") => 2,
         Ok("1") => 1,
+        Err(std::env::VarError::NotPresent) => 3,
         _ => 0,
     })
 }
@@ -848,7 +850,7 @@ impl TiledWork {
         self.run
             .as_mut()
             .ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during reset"))?
-            .reset_tile(&camera, self.tile.width * self.tile.height)
+            .reset_for_read(&camera, self.tile.width * self.tile.height, self.read_mode == 3 && self.deferred.is_some())
             .map_err(device_error)
     }
 }
@@ -945,7 +947,7 @@ impl ImageWork for TiledWork {
             if self.finished_tiles == 0 && self.perf.is_some() {
                 eprintln!("PERF_ROUTE,tile_read,{}", self.read_mode);
             }
-            self.deferred = Some(run.begin_read([self.x, self.y, w, 1], self.read_mode == 2).map_err(device_error)?);
+            self.deferred = Some(run.begin_read([self.x, self.y, w, 1], self.read_mode).map_err(device_error)?);
         } else {
             let raw = run.snapshot_in_tile(self.x, self.y, w, self.plan.scale).map_err(device_error)?;
             merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);

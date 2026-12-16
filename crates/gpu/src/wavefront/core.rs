@@ -898,6 +898,7 @@ impl Device {
     }
 }
 pub(super) struct TileRead {
+    copy: Option<wgpu::SubmissionIndex>,
     buffer: wgpu::Buffer,
     ready: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
     pixels: u32,
@@ -1242,6 +1243,9 @@ impl Run {
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
+        self.reset_for_read(camera, pixels, false)
+    }
+    pub(super) fn reset_for_read(&mut self, camera: &[u8], pixels: u32, queued: bool) -> Result<()> {
         self.gpu.ensure_available()?;
         if self.adaptive.is_some() || pixels == 0 || u64::from(pixels) * 16 > self.film_bytes || camera.len() as u64 != self.params.size() {
             return Err("invalid wavefront tile reset".into());
@@ -1255,7 +1259,10 @@ impl Run {
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.film, 0, None);
         self.gpu.queue.write_buffer(&self.params, 0, camera);
-        self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+        let clear = self.gpu.queue.submit([encoder.finish()]);
+        if !queued {
+            self.wait(clear)?;
+        }
         self.pixels = pixels;
         self.sample = 0;
         Ok(())
@@ -1280,6 +1287,9 @@ impl Run {
     pub(super) fn pass_with_read(&mut self, total: u32, read: TileRead, consume: impl FnOnce(Vec<[f32; 4]>)) -> Result<()> {
         let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, false);
         self.pass_during(count, |run| {
+            if let Some(copy) = read.copy {
+                run.wait(copy)?;
+            }
             read.ready.recv_timeout(Duration::from_secs(5))??;
             let image = run.decode_read(&read.buffer, read.pixels, read.sample, Some(read.region))?;
             consume(image);
@@ -1392,11 +1402,11 @@ impl Run {
         recv.recv_timeout(Duration::from_secs(5))??;
         self.decode_read(&self.readback, self.pixels, self.sample, region)
     }
-    pub(super) fn begin_read(&mut self, region: [u32; 4], double: bool) -> Result<TileRead> {
+    pub(super) fn begin_read(&mut self, region: [u32; 4], mode: u8) -> Result<TileRead> {
         if self.sample == 0 || self.adaptive.is_some() {
             return Err("invalid deferred tile".into());
         }
-        if double {
+        if mode == 2 {
             let other = self.alternate.get_or_insert_with(|| {
                 self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("alternate tile readback"),
@@ -1410,13 +1420,14 @@ impl Run {
         let bytes = u64::from(self.pixels) * 16;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, bytes);
-        self.gpu.queue.submit([encoder.finish()]);
+        let copy = self.gpu.queue.submit([encoder.finish()]);
         let (send, ready) = std::sync::mpsc::channel();
         self.readback.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
             let _ = send.send(r);
         });
-        // The following reset waits for a later submission on the same queue.
-        Ok(TileRead { buffer: self.readback.clone(), ready, pixels: self.pixels, sample: self.sample, region })
+        // Queued mode relies on copy -> clear -> trace queue order. Poll the copy
+        // after submitting the next trace. Other modes wait at reset.
+        Ok(TileRead { copy: (mode == 3).then_some(copy), buffer: self.readback.clone(), ready, pixels: self.pixels, sample: self.sample, region })
     }
     fn decode_read(&self, buffer: &wgpu::Buffer, pixel_count: u32, sample: u32, region: Option<[u32; 4]>) -> Result<Vec<[f32; 4]>> {
         let slice = buffer.slice(..u64::from(pixel_count) * 16);
