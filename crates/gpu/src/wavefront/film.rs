@@ -352,12 +352,9 @@ impl TiledExecutor {
         Self { base }
     }
 
-    fn layout(request: &ImageRequest, mut options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
+    fn layout(request: &ImageRequest, mut options: JobOptions, large: bool) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
         options.validate()?;
-        // Freeze the experiment so admission and execution always agree.
-        static LARGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let large = LARGE.get_or_init(|| std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").as_deref() == Some(std::ffi::OsStr::new("1")));
-        let plan = if *large && options.supersampling == 1 {
+        let plan = if large && options.supersampling == 1 {
             FilmPlan::with_tile(request.width, request.height, 1, [512, 256])?
         } else {
             FilmPlan::new(request.width, request.height, options.supersampling)?
@@ -367,6 +364,53 @@ impl TiledExecutor {
         [tile.width, tile.height] = plan.sampled_tile_size();
         Ok((plan, tile, options))
     }
+    fn planned(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions, Admission)> {
+        // Freeze policy across lease, validation and execution. Never use live free RAM here.
+        static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let mode = MODE.get_or_init(|| std::env::var("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").unwrap_or_default());
+        let candidate = |large| {
+            let (plan, tile, options) = Self::layout(request, options, large)?;
+            let mut a = self.base.admit(scene, &tile, options)?;
+            let pixels = u64::from(request.width) * u64::from(request.height);
+            let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
+            a.encoded_limit = pixels * 8 + 65536;
+            a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
+            a.preparation_bytes += u64::from(request.width) * 16 + 4096;
+            a.estimated_total_bytes = [a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr]
+                .into_iter()
+                .try_fold(0_u64, |sum, term| sum.checked_add(term))
+                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film memory estimate overflow"))?;
+            if a.estimated_total_bytes > self.memory_limit_bytes() {
+                return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
+            }
+            Ok((plan, tile, options, a))
+        };
+        if mode == "1" {
+            return candidate(true);
+        }
+        let base = candidate(false)?;
+        if mode == "auto"
+            && scene.has_transmission()
+            && auto_tile(request.width, request.height, options.supersampling, base.3.triangles as u64)
+            && let Ok(big) = candidate(true)
+            && big.3.estimated_total_bytes <= self.memory_limit_bytes().saturating_mul(3) / 4
+        {
+            return Ok(big);
+        }
+        Ok(base)
+    }
+}
+
+// Conservative experimental envelope for the measured optical controls.
+fn auto_tile(w: u32, h: u32, scale: u32, triangles: u64) -> bool {
+    scale == 1 && w >= 512 && h >= 256 && triangles <= 100_000
+}
+#[test]
+fn auto_tile_bounds() {
+    assert!(auto_tile(3840, 2160, 1, 100_000));
+    assert!(!auto_tile(3840, 2160, 2, 70_000));
+    assert!(!auto_tile(3840, 2160, 1, 100_001));
+    assert!(!auto_tile(3840, 128, 1, 1));
 }
 impl ImageExecutor for TiledExecutor {
     fn supports_aging(&self) -> bool {
@@ -396,25 +440,10 @@ impl ImageExecutor for TiledExecutor {
         Ok(d)
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
-        let (plan, tile, options) = Self::layout(request, options)?;
-        let mut a = self.base.admit(scene, &tile, options)?;
-        let pixels = u64::from(request.width) * u64::from(request.height);
-        let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
-        a.encoded_limit = pixels * 8 + 65536;
-        a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
-        a.preparation_bytes += u64::from(request.width) * 16 + 4096;
-        a.estimated_total_bytes = [a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr]
-            .into_iter()
-            .try_fold(0_u64, |sum, term| sum.checked_add(term))
-            .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film memory estimate overflow"))?;
-        if a.estimated_total_bytes > self.memory_limit_bytes() {
-            return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
-        }
-        Ok(a)
+        Ok(self.planned(scene, request, options)?.3)
     }
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
-        let (plan, tile, options) = Self::layout(request, options)?;
-        self.admit(scene, request, options)?;
+        let (plan, tile, options, _) = self.planned(scene, request, options)?;
         // Validate geometry under the already reserved work lease. Use full
         // sensor coverage for camera validation, not the tile aspect.
         let limits = self.base.admit(scene, &tile, options)?;
@@ -469,8 +498,7 @@ impl TiledExecutor {
     ) -> Result<Box<dyn ImageWork>> {
         let diagnostic = !progressive && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
         let start = diagnostic.then(std::time::Instant::now);
-        let (plan, tile, local_options) = Self::layout(&request, options)?;
-        self.admit(&scene, &request, options)?;
+        let (plan, tile, local_options, _) = self.planned(&scene, &request, options)?;
         let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, local_options, plan, &cancel)?;
         drop(scene);
         let display = Presentation {
