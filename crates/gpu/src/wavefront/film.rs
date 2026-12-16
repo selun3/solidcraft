@@ -364,7 +364,12 @@ impl TiledExecutor {
         [tile.width, tile.height] = plan.sampled_tile_size();
         Ok((plan, tile, options))
     }
-    fn planned(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions, Admission)> {
+    fn planned(
+        &self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+    ) -> Result<(FilmPlan, ImageRequest, JobOptions, Admission, bool)> {
         // Freeze policy across lease, validation and execution. Never use live free RAM here.
         static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| std::env::var("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").unwrap_or_else(|_| "auto".into()));
@@ -374,7 +379,7 @@ impl TiledExecutor {
             let pixels = u64::from(request.width) * u64::from(request.height);
             let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
             a.encoded_limit = pixels * 8 + 65536;
-            a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes() * if overlap(plan) { 2 } else { 1 };
+            a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
             a.preparation_bytes += u64::from(request.width) * 16 + 4096;
             a.estimated_total_bytes = [a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr]
                 .into_iter()
@@ -383,7 +388,15 @@ impl TiledExecutor {
             if a.estimated_total_bytes > self.memory_limit_bytes() {
                 return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
             }
-            Ok((plan, tile, options, a))
+            // Reserve a second band only if it cannot displace the selected tile plan.
+            let extra = plan.scanline_band_bytes();
+            let pipeline =
+                overlap(plan, options.samples) && a.estimated_total_bytes.saturating_add(extra) <= self.memory_limit_bytes().saturating_mul(3) / 4;
+            if pipeline {
+                a.pixel_scratch_bytes += extra;
+                a.estimated_total_bytes += extra;
+            }
+            Ok((plan, tile, options, a, pipeline))
         };
         if mode == "1" {
             return candidate(true);
@@ -442,7 +455,7 @@ impl ImageExecutor for TiledExecutor {
         Ok(self.planned(scene, request, options)?.3)
     }
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
-        let (plan, tile, options, _) = self.planned(scene, request, options)?;
+        let (plan, tile, options, _, _) = self.planned(scene, request, options)?;
         // Validate geometry under the already reserved work lease. Use full
         // sensor coverage for camera validation, not the tile aspect.
         let limits = self.base.admit(scene, &tile, options)?;
@@ -497,7 +510,7 @@ impl TiledExecutor {
     ) -> Result<Box<dyn ImageWork>> {
         let diagnostic = !progressive && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
         let start = diagnostic.then(std::time::Instant::now);
-        let (plan, tile, local_options, _) = self.planned(&scene, &request, options)?;
+        let (plan, tile, local_options, _, pipeline) = self.planned(&scene, &request, options)?;
         let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, local_options, plan, &cancel)?;
         drop(scene);
         let display = Presentation {
@@ -533,11 +546,12 @@ impl TiledExecutor {
             options: local_options,
             cancel,
             display,
-            spare: if overlap(plan) && !progressive {
+            spare: if pipeline && !progressive {
                 let mut spare = Vec::new();
-                reserve(&mut spare, band.len())?;
-                spare.resize(band.len(), [0.; 4]);
-                Some(spare)
+                reserve(&mut spare, band.len()).ok().map(|()| {
+                    spare.resize(band.len(), [0.; 4]);
+                    spare
+                })
             } else {
                 None
             },
@@ -624,11 +638,16 @@ impl TiledPerf {
     }
 }
 
-fn overlap(plan: FilmPlan) -> bool {
+fn overlap(plan: FilmPlan, samples: u32) -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    plan.output[0] >= 1920
+    plan.scale == 1
+        && (1920..=3840).contains(&plan.output[0])
         && plan.output[1] > plan.tile[1]
-        && *ENABLE.get_or_init(|| std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OVERLAP").is_some_and(|v| v == "1"))
+        && samples >= 4
+        && *ENABLE.get_or_init(|| {
+            std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OVERLAP")
+                .map_or_else(|| std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8), |v| v == "1")
+        })
 }
 
 type CompletedBand = (BandOutput, Vec<[f32; 4]>, std::time::Duration);
@@ -894,24 +913,27 @@ impl ImageWork for TiledWork {
             if self.y + h < height
                 && let Some(spare) = self.spare.take()
             {
-                let band = std::mem::replace(&mut self.band, spare);
-                let mut output = std::mem::take(&mut self.output);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(BandOutput, Vec<[f32; 4]>)>(1);
                 let cancel = self.cancel.clone();
                 let display = self.display;
                 let diagnostic = self.perf.is_some();
                 let y = self.y;
-                self.pending = Some(
-                    std::thread::Builder::new()
-                        .spawn(move || {
-                            let start = std::time::Instant::now();
-                            for i in 0..h {
-                                cancel.check()?;
-                                output.row(&band, y, i, h, width, display, &cancel, diagnostic)?;
-                            }
-                            Ok((output, band, start.elapsed()))
-                        })
-                        .map_err(|_| JobError::new(ErrorCode::Internal, "cannot start display worker"))?,
-                );
+                let worker = std::thread::Builder::new().spawn(move || {
+                    let (mut output, band) = rx.recv().map_err(|_| JobError::new(ErrorCode::Internal, "missing display band"))?;
+                    let start = std::time::Instant::now();
+                    for i in 0..h {
+                        cancel.check()?;
+                        output.row(&band, y, i, h, width, display, &cancel, diagnostic)?;
+                    }
+                    Ok((output, band, start.elapsed()))
+                });
+                let Ok(worker) = worker else {
+                    self.band_row = Some(0);
+                    return Ok(self.trace_progress(0));
+                };
+                self.pending = Some(worker);
+                let band = std::mem::replace(&mut self.band, spare);
+                tx.send((std::mem::take(&mut self.output), band)).map_err(|_| JobError::new(ErrorCode::Internal, "display worker disconnected"))?;
                 if diagnostic && y == 0 {
                     eprintln!("PERF_ROUTE,overlap");
                 }
