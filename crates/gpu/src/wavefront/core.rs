@@ -915,6 +915,7 @@ pub(super) struct Run {
     timestamp_profile: Option<gpu_timestamps::Profile>,
     sparse_tail: Option<sparse_tail::SparseTail>,
     opaque_trace: bool,
+    analytic_trace: bool,
     pub(super) sample: u32,
 }
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
@@ -948,6 +949,10 @@ impl Run {
         gpu.ensure_available()?;
         let device = &gpu.device;
         let triangle_count = geometry.len();
+        let analytic_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_ANALYTIC_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && caustic_data.is_none()
+            && traversal_specialization::analytic_camera(&camera)
+            && geometry.iter().all(|t| t.optics_or_coat[3] <= 0.0 || t.brush[0] <= 0.0);
         let opaque_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OPAQUE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
             && caustic_data.is_none()
             && traversal_specialization::opaque_camera(&camera)
@@ -1063,6 +1068,19 @@ impl Run {
             gpu.threaded_conversions.fetch_add(1, Ordering::Relaxed);
             log::debug!("Penumbra canonical threaded BVH active");
             std::borrow::Cow::Owned(rewritten)
+        } else {
+            source
+        };
+        let mut analytic_trace = false;
+        let source = if threaded_active
+            && analytic_requested
+            && let Some(s) = traversal_specialization::analytic_shader(&source)
+        {
+            analytic_trace = true;
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,analytic_trace");
+            }
+            std::borrow::Cow::Owned(s)
         } else {
             source
         };
@@ -1182,6 +1200,7 @@ impl Run {
             timestamp_profile,
             sparse_tail,
             opaque_trace,
+            analytic_trace,
             sample: 0,
         })
     }
@@ -1214,6 +1233,9 @@ impl Run {
         self.gpu.ensure_available()?;
         if self.adaptive.is_some() || pixels == 0 || u64::from(pixels) * 16 > self.film_bytes || camera.len() as u64 != self.params.size() {
             return Err("invalid wavefront tile reset".into());
+        }
+        if self.analytic_trace && !traversal_specialization::analytic_camera(camera) {
+            return Err("incompatible camera for analytic traversal".into());
         }
         if self.opaque_trace && !traversal_specialization::opaque_camera(camera) {
             return Err("optical camera cannot reuse an opaque-specialized pipeline".into());

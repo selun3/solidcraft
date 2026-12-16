@@ -119,3 +119,33 @@ mod tests {
         assert!(unrolled_slabs(&format!("{src}{src}")).is_none());
     }
 }
+
+// A non-empty optical table with zero mesh slots. The caller also checks
+// every glass primitive for the non-positive plane tag before packing.
+pub(super) fn analytic_camera(camera: &[u8]) -> bool {
+    camera.len() == CAMERA_BYTES && matches!(u32::from_le_bytes(camera[128..132].try_into().unwrap()), 1..=50) && camera[136..140] == [0; 4]
+}
+
+pub(super) fn analytic_shader(source: &str) -> Option<String> {
+    // Keep analytic boundary tests, contacts, opaque exclusions and the full
+    // shading / shadow code. Analytic glass triangles always fail brush.x<=0.
+    let src = replace_once(source, "let mesh_scene=camera.optical_meta.z>0u;", "let mesh_scene=false;")?;
+    replace_once(&src, "let shell=camera.optical_meta.x>0u && t.glass.w>0.0;", "if t.glass.w>0.0 {continue;}\n                let shell=false;")
+}
+
+#[cfg(test)]
+#[test]
+fn analytic_only() {
+    let mut camera = vec![0; CAMERA_BYTES];
+    assert!(!analytic_camera(&camera));
+    camera[128] = 1;
+    assert!(analytic_camera(&camera));
+    camera[136] = 1;
+    assert!(!analytic_camera(&camera));
+    assert!(!analytic_camera(&camera[..140]));
+    let src = include_str!("wavefront.wgsl");
+    let result = analytic_shader(src).unwrap();
+    assert!(result.contains("let hit=glass_boundary("));
+    assert!(analytic_shader(&result).is_none());
+    assert!(analytic_shader(&format!("{src}{src}")).is_none());
+}
