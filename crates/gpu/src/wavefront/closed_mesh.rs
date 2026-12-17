@@ -270,17 +270,32 @@ fn axis_lattice_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Opt
 }
 
 fn robust_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Vec<f32>> {
+    bounded_plane_ids(input, cancel, usize::MAX)
+}
+
+fn bounded_plane_ids(input: &[[V3; 3]], cancel: &CancelToken, mut budget: usize) -> Result<Vec<f32>> {
     let point = |p: V3| Coord3D { x: f64::from(p[0]), y: f64::from(p[1]), z: f64::from(p[2]) };
     let mut planes: Vec<[Coord3D<f64>; 3]> = Vec::new();
     let mut ids = Vec::with_capacity(input.len());
     for vertices in input {
         cancel.check()?;
         let v = vertices.map(point);
-        let id = planes.iter().position(|&[a, b, c]| v.iter().all(|&p| orient3d(a, b, c, p) == 0.0)).unwrap_or_else(|| {
-            let i = planes.len();
+        let mut id = planes.len();
+        for (i, &[a, b, c]) in planes.iter().enumerate() {
+            if i % 1024 == 0 {
+                cancel.check()?;
+            }
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra placed mesh requires bounded exact interface-plane keys"))?;
+            if v.iter().all(|&p| orient3d(a, b, c, p) == 0.0) {
+                id = i;
+                break;
+            }
+        }
+        if id == planes.len() {
             planes.push(v);
-            i
-        });
+        }
         ids.push((id + 1) as f32);
     }
     Ok(ids)
@@ -380,8 +395,12 @@ fn certify_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, extent: f32, ca
     if let Some(ids) = lattice_plane_ids(input, cancel)? {
         return Ok(ids);
     }
-    axis_lattice_plane_ids(input, cancel)?
-        .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra placed mesh requires bounded exact interface-plane keys"))
+    if let Some(ids) = axis_lattice_plane_ids(input, cancel)? {
+        return Ok(ids);
+    }
+    // Same worst-case plane comparison budget as the 3000-face audit.
+    // Repeated planes cost only the comparisons actually needed.
+    bounded_plane_ids(input, cancel, 4_498_500)
 }
 
 fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, cancel: &CancelToken) -> Result<(f64, ContactResult)> {
@@ -569,6 +588,10 @@ mod tests {
         let mut beyond = t;
         beyond[0][0][2] = f32::from_bits(1);
         assert!(axis_lattice_plane_ids(&beyond, &c).unwrap().is_none());
+        assert_eq!(bounded_plane_ids(&beyond, &c, 6).unwrap(), robust_plane_ids(&beyond, &c).unwrap());
+        assert_eq!(bounded_plane_ids(&beyond, &c, 0).unwrap_err().code, ErrorCode::LimitExceeded);
+        let repeated = vec![a; 4096];
+        assert_eq!(bounded_plane_ids(&repeated, &c, 4095).unwrap(), vec![1.; 4096]);
     }
     #[test]
     fn exact_closed_positive_shell() {
