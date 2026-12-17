@@ -93,6 +93,7 @@ impl Automatic {
         let nested_meshes = self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| nested_mesh_material(b)).take(2).count() == 2;
         if scene.has_transmission()
             && (nested_meshes
+                || request.camera.fov <= 0.0
                 || scene_uses_subsurface(scene)
                 || scene
                     .meshes
