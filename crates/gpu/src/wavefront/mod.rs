@@ -1,4 +1,4 @@
-//! Opt-in Render v2 image executor. Not registered by any app or used as a fallback.
+//! Penumbra GPU image executor with explicit request selection.
 mod bond_probe;
 mod bonded_support;
 mod caustic_receiver;
@@ -17,7 +17,7 @@ pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod automatic;
 mod core;
 mod film;
-pub use automatic::{automatic_host, strict_automatic_host};
+pub use automatic::{automatic_host, final_host, final_host_on_adapter, strict_automatic_host};
 mod hdr_environment;
 mod light_tree;
 mod surface_emission;

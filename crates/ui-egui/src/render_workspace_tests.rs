@@ -1846,7 +1846,7 @@ fn progressive_image_controls_route_to_the_registered_host() {
 
     let host = solidcraft_gpu::env::policy()
         .and_then(|policy| solidcraft_viewport_gpu::select::pick(policy).ok_or_else(|| "no qualifying adapter".to_string()))
-        .and_then(|(adapter, _)| solidcraft_gpu::path::host_on_adapter(&adapter).map_err(|e| e.to_string()));
+        .and_then(|(adapter, _)| solidcraft_gpu::wavefront::final_host_on_adapter(&adapter).map_err(|e| e.to_string()));
     let host = match host {
         Ok(host) => host,
         Err(e) => {
@@ -1927,7 +1927,7 @@ fn progressive_image_controls_route_to_the_registered_host() {
         h.frames(1);
     }
     let status = h.app.session.execute("render.status", &json!({"job":job})).unwrap();
-    assert_eq!(status["frame"]["executor"], "gpu-path", "{status}");
+    assert_eq!(status["frame"]["executor"], "wavefront-v2-experimental", "{status}");
     assert_eq!(status["options"]["samples"], 4);
     assert_eq!(status["options"]["max_depth"], 3);
     assert_eq!(status["options"]["seed"], 7);

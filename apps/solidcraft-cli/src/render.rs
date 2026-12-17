@@ -135,18 +135,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     // Resolve saved intent before opening a GPU or explicitly settling geometry.
     // Width/height/exposure only change this validated inline settings clone.
-    let (params, needs_gpu) = runtime.request(&session, settings)?;
+    let (mut params, needs_gpu) = runtime.request(&session, settings)?;
     // The machine admission policy may accompany any saved setup; it does not
     // replace the setup's image-quality options or alter the saved document.
-    let cpu_host = CpuHost::for_platform().map_err(|e| e.to_string())?;
-    cpu_host.set_native_memory_policy(memory_policy);
-    session.set_render_job_host(Some(cpu_host)).map_err(|e| e.to_string())?;
     let gpu_host = if needs_gpu {
-        let gpu_host = solidcraft_gpu::path::host().map_err(|e| e.to_string())?;
+        params["experimental_executor"] = json!("wavefront_v2");
+        let gpu_host = solidcraft_gpu::wavefront::final_host().map_err(|e| e.to_string())?;
         gpu_host.set_native_memory_policy(memory_policy);
         session.register_render_job_host(gpu_host.clone()).map_err(|e| e.to_string())?;
         Some(gpu_host)
     } else {
+        let cpu_host = CpuHost::for_platform().map_err(|e| e.to_string())?;
+        cpu_host.set_native_memory_policy(memory_policy);
+        session.set_render_job_host(Some(cpu_host)).map_err(|e| e.to_string())?;
         None
     };
     let rendered = render(&mut session, params, setup.is_none(), &out, overwrite, timeout);
@@ -176,6 +177,9 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
         params["settings"]["camera"] = json!(camera);
     }
     let preflight = session.execute("render.preflight", &params).map_err(|e| e.to_string())?;
+    if params["experimental_executor"] == "wavefront_v2" && preflight["resolved"]["executor"] != solidcraft_gpu::wavefront::EXECUTOR_ID {
+        return Err("Penumbra preflight resolved a different executor".into());
+    }
     let started = session.execute("render.start", &params).map_err(|e| e.to_string())?;
     let id: JobId = serde_json::from_value(started["job"].clone()).map_err(|e| e.to_string())?;
     let handle = session.render_job_handle(id).map_err(|e| e.to_string())?;
@@ -188,6 +192,12 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
     };
     if status.progress.phase != Phase::Completed {
         return Err(status.error.map_or_else(|| "render cancelled".into(), |e| e.to_string()));
+    }
+    if params["experimental_executor"] == "wavefront_v2" {
+        let frame = handle.frame().map_err(|e| e.to_string())?.ok_or("Penumbra returned no frame")?;
+        if frame.info.executor.as_str() != solidcraft_gpu::wavefront::EXECUTOR_ID {
+            return Err("Refusing to export a frame produced outside Penumbra".into());
+        }
     }
     let exported = session.execute("render.export", &json!({"job":id,"path":out,"overwrite":overwrite})).map_err(|e| e.to_string())?;
     println!("{}", crate::pretty(&json!({"preflight":preflight,"export":exported})));

@@ -1980,7 +1980,8 @@ impl SolveApp {
             self.render_workspace.watch_setup(marker);
             // Safe graphics mode never sets up the GPU path tracer.
             if safe_graphics::path_tracer(self) {
-                self.render_workspace.defer_path_host(key, move || solidcraft_gpu::path::host_on_adapter(&adapter).map_err(|e| e.to_string()));
+                self.render_workspace
+                    .defer_path_host(key, move || solidcraft_gpu::wavefront::final_host_on_adapter(&adapter).map_err(|e| e.to_string()));
             }
         }
         render_workspace::sync_backend(self);

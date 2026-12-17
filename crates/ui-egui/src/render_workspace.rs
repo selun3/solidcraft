@@ -1560,7 +1560,14 @@ fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
 
 /// Pure request construction is shared with offline setup editing; host checks stay above.
 fn image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
-    light::filter_request(app, raw_image_request(app)?)
+    let request = light::filter_request(app, raw_image_request(app)?)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.render_workspace.view.method == ImageMethod::GpuRaytrace {
+        let mut request = request;
+        request["experimental_executor"] = json!("wavefront_v2");
+        return Ok(request);
+    }
+    Ok(request)
 }
 
 fn raw_image_request(app: &SolveApp) -> Result<serde_json::Value, String> {

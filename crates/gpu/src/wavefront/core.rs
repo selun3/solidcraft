@@ -434,6 +434,9 @@ impl Device {
         let policy = crate::env::policy()?;
         let (adapter, _) =
             solidcraft_viewport_gpu::select::pick_path(policy, |_| true).ok_or("no Vulkan or Metal device satisfies SOLIDCRAFT_GPU policy")?;
+        Self::open_adapter(&adapter, preferred, minimum, tiled_final)
+    }
+    pub(super) fn open_adapter(adapter: &wgpu::Adapter, preferred: u32, minimum: u32, tiled_final: bool) -> Result<Self> {
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
         if tiled_final {
