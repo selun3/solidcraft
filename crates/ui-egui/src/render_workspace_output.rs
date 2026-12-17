@@ -1604,7 +1604,7 @@ fn apply_cpu_quality(app: &mut SolveApp, plan: &Value) -> Result<(), String> {
     Ok(())
 }
 fn diagnostics(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let request = super::image_request(app);
+    let request = super::execution_request(app);
     let job = app
         .render_workspace
         .view

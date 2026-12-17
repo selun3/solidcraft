@@ -1555,12 +1555,17 @@ fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     if app.session.model.is_stale() {
         return Err(tr!(app, "render.image_scene_stale").to_string());
     }
-    image_request(app)
+    execution_request(app)
 }
 
-/// Pure request construction is shared with offline setup editing; host checks stay above.
+/// Offline editing and persistence never acquire an executor override.
 fn image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
-    let request = light::filter_request(app, raw_image_request(app)?)?;
+    light::filter_request(app, raw_image_request(app)?)
+}
+
+/// Only tag the transient copy after all authored settings are resolved.
+fn execution_request(app: &SolveApp) -> Result<serde_json::Value, String> {
+    let request = image_request(app)?;
     #[cfg(not(target_arch = "wasm32"))]
     if app.render_workspace.view.method == ImageMethod::GpuRaytrace {
         let mut request = request;

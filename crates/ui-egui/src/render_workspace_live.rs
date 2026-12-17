@@ -319,7 +319,7 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
             reflections.samples = 1;
         }
     }
-    let result = super::image_request(app);
+    let result = super::execution_request(app);
     app.render_workspace.view.draft.width = old_size[0];
     app.render_workspace.view.draft.height = old_size[1];
     app.render_workspace.view.raytrace.progressive = old_sampling;

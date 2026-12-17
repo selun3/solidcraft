@@ -4358,6 +4358,8 @@ fn clicked_setup_save_reload_and_switch_keep_gpu_numeric_intent_without_a_host()
     assert!(!h.app.render_workspace.view.dirty);
     assert!(image_params(&h.app).is_err(), "offline editing must not claim an executable GPU");
     assert_eq!(image_request(&h.app).unwrap(), json!({"settings":expected}));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(execution_request(&h.app).unwrap(), json!({"settings":expected, "experimental_executor":"wavefront_v2"}));
     h.app.render_workspace.view.name = "GPU copy".into();
     h.app.render_workspace.view.dirty = true;
     assert_eq!(h.app.render_workspace.view.name, "GPU copy");
