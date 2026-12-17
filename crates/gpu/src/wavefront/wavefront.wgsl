@@ -1255,6 +1255,26 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
     return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
 }
 
+// The geometric normal owns orientation, ray placement and medium state.
+// Vertex normals describe the optical surface within a tessellated patch.
+fn surface_normal(t:Triangle,point:vec3<f32>,ng:vec3<f32>,incident:vec3<f32>,back:bool)->vec3<f32> {
+    if dot(t.na.xyz,t.na.xyz)==0.0 {return ng;}
+    let a=t.b.xyz-t.a.xyz;
+    let b=t.c.xyz-t.a.xyz;
+    let q=point-t.a.xyz;
+    let plane=cross(a,b);
+    let ia=dot(cross(q,b),plane)/dot(plane,plane);
+    let ib=dot(cross(a,q),plane)/dot(plane,plane);
+    let w=max(vec3(1.0-ia-ib,ia,ib),vec3(0.0));
+    let m=t.na.xyz*w.x+t.nb.xyz*w.y+t.nc.xyz*w.z;
+    if dot(m,m)>1e-12 {
+        let normal=normalize(m);
+        let ns=select(normal,-normal,back);
+        if dot(ns,-incident)>0.0 && dot(ns,ng)>0.0 {return ns;}
+    }
+    return ng;
+}
+
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
@@ -1465,7 +1485,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             weight=rough.weight;
             crosses=rough.crosses;
         } else {
-            let polished_glass=smooth_interface(ray.d.xyz,n,ni,nt,random(&rng));
+            var optical_n=n;
+            if mesh_boundary {
+                let t=triangles[ray.state.y];
+                if dot(t.na.xyz,t.na.xyz)>0.0 {
+                    let ns=surface_normal(t,ray.hit.xyz,n,ray.d.xyz,!entering);
+                    // Decide before sampling Fresnel. Both possible directions
+                    // must stay on their geometric sides, including TIR.
+                    let test=smooth_interface(ray.d.xyz,ns,ni,nt,1.0);
+                    if dot(reflect(ray.d.xyz,ns),n)>0.0 && (!test.transmitted || dot(test.direction,n)<0.0) {
+                        optical_n=ns;
+                    }
+                }
+            }
+            let polished_glass=smooth_interface(ray.d.xyz,optical_n,ni,nt,random(&rng));
             direction=polished_glass.direction;
             weight=polished_glass.weight;
             crosses=polished_glass.transmitted;
@@ -1570,23 +1603,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;
     }
-    var n=ng;
-    var use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
-    if use_normals {
-        let a=t.b.xyz-t.a.xyz;
-        let b=t.c.xyz-t.a.xyz;
-        let q=ray.hit.xyz-t.a.xyz;
-        let plane=cross(a,b);
-        let ia=dot(cross(q,b),plane)/dot(plane,plane);
-        let ib=dot(cross(a,q),plane)/dot(plane,plane);
-        let w=max(vec3(1.0-ia-ib,ia,ib),vec3(0.0));
-        let m=t.na.xyz*w.x+t.nb.xyz*w.y+t.nc.xyz*w.z;
-        if dot(m,m)>1e-12 {
-            let normal=normalize(m);
-            let ns=select(normal,-normal,back);
-            if dot(ns,-ray.d.xyz)>0.0 && dot(ns,ng)>0.0 { n=ns; }
-        }
-    }
+    let use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
+    var n=surface_normal(t,ray.hit.xyz,ng,ray.d.xyz,back);
     let incoming_weight=ray.weight.xyz;
     var ggx=t.b.w;
     let dielectric_f0=t.na.w;

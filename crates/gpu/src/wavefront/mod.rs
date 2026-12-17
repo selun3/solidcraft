@@ -1465,7 +1465,7 @@ fn lower_scene_profile(
                 }
                 let (finish, sheet) = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or((base, base_sheet));
                 let mut shading = [[0.0; 3]; 3];
-                if finish.ggx_alpha > 0.0 {
+                if finish.ggx_alpha > 0.0 || glass_here.is_some_and(|g| g.alpha == 0.0) {
                     let ng = n.map(|x| x / dot(n, n).sqrt());
                     let authored =
                         corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(UnitVec3::new).map(|normal| vec(normal.vec())));
