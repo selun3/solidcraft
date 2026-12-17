@@ -67,6 +67,10 @@ impl Automatic {
         if scene.has_transmission()
             && (nested_meshes
                 || scene_uses_subsurface(scene)
+                || scene
+                    .meshes
+                    .iter()
+                    .any(|b| b.mesh.triangle_count() > 12 && b.transmission.and_then(|t| t.model()).is_some_and(|m| m.roughness > 0.0))
                 || (self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| b.transmission.is_some()).count() > NORMAL_OPTICAL_VOLUME_CAP))
         {
             return self.tiled.admit(scene, request, options).map(|admission| (Film::Tiled, admission));

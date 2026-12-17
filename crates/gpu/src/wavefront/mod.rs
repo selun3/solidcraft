@@ -1203,6 +1203,12 @@ fn nested_mesh_pair(a: &OpticalVolume, b: &OpticalVolume) -> bool {
     eligible(a) && eligible(b) && (nested_contains(a.lo, a.hi, b.lo, b.hi) || nested_contains(b.lo, b.hi, a.lo, a.hi))
 }
 
+// TiledFinal already transports GGX at both closed interfaces. Keep
+// dispersion, topology and camera admission independent of roughness.
+fn supports_rough_shell(workload: Workload) -> bool {
+    matches!(workload, Workload::TiledFinal | Workload::RoughClosedMesh)
+}
+
 fn optical_volume(
     scene: &ProductScene,
     index: usize,
@@ -1252,10 +1258,9 @@ fn optical_volume(
     let scattering_final = workload == Workload::TiledFinal && scattering.is_some();
     if mesh
         && !scattering_final
-        && ((model.roughness != 0.0 && workload != Workload::RoughClosedMesh)
-            || (indices[0] != indices[2] && workload != Workload::DispersiveClosedMesh))
+        && ((model.roughness != 0.0 && !supports_rough_shell(workload)) || (indices[0] != indices[2] && workload != Workload::DispersiveClosedMesh))
     {
-        return Err(scene_error("Penumbra closed mesh currently requires polished nondispersive glass"));
+        return Err(scene_error("Penumbra closed mesh roughness or dispersion unsupported by this profile"));
     }
     let finite_slab = workload == Workload::FiniteSlabTransmission;
     let mut subsurface = [0.0; 2];
@@ -2774,6 +2779,14 @@ impl ImageWork for Work {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rough_shell_final_keeps_qualification_boundaries() {
+        assert!(supports_rough_shell(Workload::TiledFinal));
+        assert!(supports_rough_shell(Workload::RoughClosedMesh));
+        assert!(!supports_rough_shell(Workload::Standard));
+        assert!(!supports_rough_shell(Workload::DispersiveClosedMesh));
+    }
+
     #[test]
     fn orthographic_optical_origin_guard_rejects_an_overlapping_plane() {
         let lo = [-4.0, -512.0, -4.0];
