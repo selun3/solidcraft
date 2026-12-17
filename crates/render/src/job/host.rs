@@ -2188,8 +2188,11 @@ impl ImageHost {
             if options.caustics.is_some() && !executor.supports_caustics() {
                 return Err(JobError::new(ErrorCode::InvalidRequest, "registered executor does not implement caustic photons"));
             }
-            if request.raytrace.is_some() {
-                return Err(JobError::new(ErrorCode::InvalidRequest, "registered executors do not accept CPU raytrace options"));
+            if let Some(rt) = request.raytrace.as_ref() {
+                if !executor.supports_surface_emission() || !rt.surface_emissions_only() {
+                    return Err(JobError::new(ErrorCode::InvalidRequest, "registered executors do not accept CPU raytrace options"));
+                }
+                rt.validate()?;
             }
             if options.aging.active() && !executor.supports_aging() {
                 return Err(JobError::new(ErrorCode::InvalidRequest, "this executor cannot evaluate ordered surface aging"));

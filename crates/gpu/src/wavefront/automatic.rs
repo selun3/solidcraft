@@ -6,7 +6,25 @@ pub(super) fn tiled_executor(gpu: Arc<Device>) -> film::TiledExecutor {
 }
 
 pub fn automatic_host() -> Result<ImageHost> {
-    let gpu = Arc::new(Device::open_tiled_final().or_else(|_| Device::open_normal()).map_err(device_error)?);
+    open_automatic_host(false, true)
+}
+
+/// Strict automatic-layout qualification retains the original refusal contract.
+#[doc(hidden)]
+pub fn strict_automatic_host() -> Result<ImageHost> {
+    open_automatic_host(false, false)
+}
+
+/// Explicit native finite-light qualification; the ordinary sampler stays unchanged.
+#[doc(hidden)]
+pub fn light_tree_qualification_host() -> Result<ImageHost> {
+    open_automatic_host(true, false)
+}
+
+fn open_automatic_host(light_tree: bool, recover: bool) -> Result<ImageHost> {
+    let gpu = Device::open_tiled_final().or_else(|_| Device::open_normal()).map_err(device_error)?;
+    let gpu = if light_tree { gpu.with_light_tree() } else { gpu };
+    let gpu = Arc::new(if recover { gpu.with_scene_recovery() } else { gpu });
     let whole = Executor {
         gpu: gpu.clone(),
         caustic: None,
@@ -43,6 +61,16 @@ fn select<T>(scale: u32, whole: impl FnOnce() -> Result<T>, tiled: impl FnOnce()
 
 impl Automatic {
     fn plan(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(Film, Admission)> {
+        // The whole-film profile only admits one retained optical mesh.
+        // Route potentially nested meshes to the existing bounded tiled proof.
+        let nested_meshes = self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| nested_mesh_material(b)).take(2).count() == 2;
+        if scene.has_transmission()
+            && (nested_meshes
+                || scene_uses_subsurface(scene)
+                || (self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| b.transmission.is_some()).count() > NORMAL_OPTICAL_VOLUME_CAP))
+        {
+            return self.tiled.admit(scene, request, options).map(|admission| (Film::Tiled, admission));
+        }
         select(options.supersampling, || self.whole.admit(scene, request, options), || self.tiled.admit(scene, request, options))
     }
 }
@@ -63,6 +91,9 @@ impl ImageExecutor for Automatic {
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         Ok(automatic_descriptor(self.tiled.descriptor()?, self.whole.descriptor()?))
     }
+    fn supports_surface_emission(&self) -> bool {
+        true
+    }
     fn supports_aging(&self) -> bool {
         true
     }
@@ -73,6 +104,9 @@ impl ImageExecutor for Automatic {
         true
     }
     fn supports_glass_models(&self) -> bool {
+        true
+    }
+    fn supports_subsurface(&self) -> bool {
         true
     }
     fn memory_limit_bytes(&self) -> u64 {

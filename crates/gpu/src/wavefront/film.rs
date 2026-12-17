@@ -122,30 +122,39 @@ fn prepare_run(
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
     let limits = executor.admit(scene, tile_request, options)?;
-    if let Some(maps) = request.textures.as_deref() {
-        textured::certify_dielectric_metallic(maps, scene, cancel)?;
-    }
+
     let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &executor.gpu)?;
-    let mut glass = optical_volumes(scene, tile_request, options, executor.workload)?;
-    let geometry = lower_scene_profile(
+    let [fw, fh] = plan.sampled_size();
+    let (geometry, glass) = prepare_scene_geometry(
         scene,
-        request.camera.target,
+        tile_request,
+        options,
+        executor.workload,
         limits.triangle_count() as usize,
-        options.metal_energy_compensation,
-        &mut glass,
         cancel,
-        executor.workload.recover_opaque_triangle(),
+        executor.gpu.recovers_scene(),
+        |glass| camera_window(tile_request, options, &studio, sun, rgb, glass, [fw, fh, 0, 0]).map(|_| ()),
     )?;
-    if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-        retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
-    }
-    let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+    let lights = executor.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(|e| invalid(e.to_string()))?;
     let textures = request
         .textures
         .as_deref()
-        .map(|maps| textured::pack(&executor.gpu, maps, scene.meshes.len(), request.camera.target, cancel, executor.workload.atlas_for(maps)))
-        .transpose()?;
-    let [fw, fh] = plan.sampled_size();
+        .map(|maps| {
+            let policy = executor.workload.atlas_for(maps);
+            let selected = textured::select_maps(
+                &executor.gpu,
+                maps,
+                scene,
+                request.camera.target,
+                options,
+                policy,
+                executor.gpu.recovers_scene(),
+                Some(cancel),
+            )?;
+            selected.as_ref().map(|m| textured::pack(&executor.gpu, m, scene.meshes.len(), request.camera.target, cancel, policy)).transpose()
+        })
+        .transpose()?
+        .flatten();
     let camera = camera_window(tile_request, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
     cancel.check()?;
     let run = Run::new(
@@ -176,7 +185,18 @@ const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 /// registered interactive executor or the document's renderer selection.
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
-    let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
+    open_tiled_host(false)
+}
+
+/// Desktop Final should preserve recoverable work regardless of film layout.
+/// Keep the qualification entry point strict for optical diagnostics.
+pub fn desktop_tiled_final_host() -> Result<ImageHost> {
+    open_tiled_host(true)
+}
+
+fn open_tiled_host(recover: bool) -> Result<ImageHost> {
+    let gpu = Device::open_tiled_final().map_err(device_error)?;
+    let gpu = Arc::new(if recover { gpu.with_scene_recovery() } else { gpu });
     let base = Executor { gpu, caustic: None, workload: Workload::TiledFinal, brush: Vec::new(), layout: None };
     ImageHost::with_executor(Arc::new(TiledExecutor { base }))
 }
@@ -198,6 +218,9 @@ impl TiledExecutor {
     }
 }
 impl ImageExecutor for TiledExecutor {
+    fn supports_surface_emission(&self) -> bool {
+        true
+    }
     fn supports_aging(&self) -> bool {
         true
     }
@@ -208,6 +231,9 @@ impl ImageExecutor for TiledExecutor {
         true
     }
     fn supports_glass_models(&self) -> bool {
+        true
+    }
+    fn supports_subsurface(&self) -> bool {
         true
     }
     fn memory_limit_bytes(&self) -> u64 {
@@ -244,25 +270,30 @@ impl ImageExecutor for TiledExecutor {
         // sensor coverage for camera validation, not the tile aspect.
         let limits = self.base.admit(scene, &tile, options)?;
         if let Some(maps) = request.textures.as_deref() {
-            textured::certify_dielectric_metallic(maps, scene, cancel)?;
+            let _ = textured::select_maps(
+                &self.base.gpu,
+                maps,
+                scene,
+                request.camera.target,
+                options,
+                self.base.workload.atlas_for(maps),
+                self.base.gpu.recovers_scene(),
+                Some(cancel),
+            )?;
         }
         let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &self.base.gpu)?;
-        let mut glass = optical_volumes(scene, &tile, options, self.base.workload)?;
-        let geometry = lower_scene_profile(
-            scene,
-            request.camera.target,
-            limits.triangle_count() as usize,
-            options.metal_energy_compensation,
-            &mut glass,
-            cancel,
-            self.base.workload.recover_opaque_triangle(),
-        )?;
-        if self.base.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-            retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
-        }
-        let _ = core::pack_lights(Some(&studio)).map_err(device_error)?;
         let [fw, fh] = plan.sampled_size();
-        let _ = camera_window(&tile, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
+        let _ = prepare_scene_geometry(
+            scene,
+            &tile,
+            options,
+            self.base.workload,
+            limits.triangle_count() as usize,
+            cancel,
+            self.base.gpu.recovers_scene(),
+            |glass| camera_window(&tile, options, &studio, sun, rgb, glass, [fw, fh, 0, 0]).map(|_| ()),
+        )?;
+        let _ = self.base.gpu.pack_studio(&studio, &surface_emission::resolve(scene, request)?).map_err(device_error)?;
         if let Some(hdr) = request.environment.as_deref() {
             let _ = hdr_environment::pack(hdr, cancel)?;
         }

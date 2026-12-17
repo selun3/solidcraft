@@ -270,17 +270,80 @@ fn axis_lattice_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Opt
 }
 
 fn robust_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Vec<f32>> {
+    bounded_plane_ids(input, cancel, usize::MAX)
+}
+
+/// Project the integer lattice 2^149 * f32 into the prime field mod 2^31-1.
+/// Proportional integer plane rows have zero pairwise minors, including
+/// after reduction. Nonzero reductions thus normalize to the same bucket.
+/// If any row vanishes we must use a single bucket for the entire mesh.
+/// Collisions only select candidates: orient3d still decides membership.
+fn plane_bucket(vertices: [V3; 3]) -> Option<[u32; 4]> {
+    const P: i128 = (1 << 31) - 1;
+    let mut points = [[0; 3]; 3];
+    for (dst, x) in points.iter_mut().flatten().zip(vertices.into_iter().flatten()) {
+        let (m, e) = dyadic(x)?;
+        *dst = (m << ((e + 149) % 31)).rem_euclid(P);
+    }
+    // Reduced coordinates have at most 31 bits. Removing the gcd here
+    // would lose the scale if it was divisible by P, so form raw minors.
+    let [a, b, c] = points;
+    let u: [i128; 3] = std::array::from_fn(|i| b[i] - a[i]);
+    let v: [i128; 3] = std::array::from_fn(|i| c[i] - a[i]);
+    let mut n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0], 0];
+    n[3] = -(n[0] * a[0] + n[1] * a[1] + n[2] * a[2]);
+    let row = n.map(|x| x.rem_euclid(P));
+    let mut base = *row.iter().find(|&&x| x != 0)?;
+    let mut inverse = 1;
+    let mut power = P - 2;
+    while power != 0 {
+        if power & 1 != 0 {
+            inverse = inverse * base % P;
+        }
+        base = base * base % P;
+        power >>= 1;
+    }
+    Some(row.map(|x| (x * inverse % P) as u32))
+}
+
+fn bounded_plane_ids(input: &[[V3; 3]], cancel: &CancelToken, mut budget: usize) -> Result<Vec<f32>> {
     let point = |p: V3| Coord3D { x: f64::from(p[0]), y: f64::from(p[1]), z: f64::from(p[2]) };
     let mut planes: Vec<[Coord3D<f64>; 3]> = Vec::new();
     let mut ids = Vec::with_capacity(input.len());
-    for vertices in input {
+    let mut keys = Vec::with_capacity(input.len());
+    if input.len() > 128 {
+        for &face in input {
+            cancel.check()?;
+            let Some(key) = plane_bucket(face) else {
+                keys.clear();
+                break;
+            };
+            keys.push(key);
+        }
+    }
+    let mut buckets = BTreeMap::<[u32; 4], Vec<usize>>::new();
+    for (index, vertices) in input.iter().enumerate() {
+        let candidates = buckets.entry(keys.get(index).copied().unwrap_or_default()).or_default();
         cancel.check()?;
         let v = vertices.map(point);
-        let id = planes.iter().position(|&[a, b, c]| v.iter().all(|&p| orient3d(a, b, c, p) == 0.0)).unwrap_or_else(|| {
-            let i = planes.len();
+        let mut id = planes.len();
+        for (step, &i) in candidates.iter().enumerate() {
+            let [a, b, c] = planes[i];
+            if step % 1024 == 0 {
+                cancel.check()?;
+            }
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra placed mesh requires bounded exact interface-plane keys"))?;
+            if v.iter().all(|&p| orient3d(a, b, c, p) == 0.0) {
+                id = i;
+                break;
+            }
+        }
+        if id == planes.len() {
+            candidates.push(id);
             planes.push(v);
-            i
-        });
+        }
         ids.push((id + 1) as f32);
     }
     Ok(ids)
@@ -380,8 +443,12 @@ fn certify_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, extent: f32, ca
     if let Some(ids) = lattice_plane_ids(input, cancel)? {
         return Ok(ids);
     }
-    axis_lattice_plane_ids(input, cancel)?
-        .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra placed mesh requires bounded exact interface-plane keys"))
+    if let Some(ids) = axis_lattice_plane_ids(input, cancel)? {
+        return Ok(ids);
+    }
+    // Same worst-case plane comparison budget as the 3000-face audit.
+    // Repeated planes cost only the comparisons actually needed.
+    bounded_plane_ids(input, cancel, 4_498_500)
 }
 
 fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, cancel: &CancelToken) -> Result<(f64, ContactResult)> {
@@ -569,6 +636,17 @@ mod tests {
         let mut beyond = t;
         beyond[0][0][2] = f32::from_bits(1);
         assert!(axis_lattice_plane_ids(&beyond, &c).unwrap().is_none());
+        assert_eq!(bounded_plane_ids(&beyond, &c, 6).unwrap(), robust_plane_ids(&beyond, &c).unwrap());
+        assert_eq!(bounded_plane_ids(&beyond, &c, 0).unwrap_err().code, ErrorCode::LimitExceeded);
+        let unique: Vec<_> = (1..=4096).map(|i| [[0., 0., i as f32], [1., 0., i as f32], [0., 1., i as f32]]).collect();
+        assert_eq!(bounded_plane_ids(&unique, &c, 0).unwrap()[4095], 4096.);
+        let mut collision = vec![a; 130];
+        collision[0] = [[0., 0., 1.], [1., 0., 1.], [0., 1., 1.]];
+        collision[1] = collision[0].map(|[x, y, _]| [x, y, 2147483648.]);
+        assert_eq!(plane_bucket(collision[0]), plane_bucket(collision[1]));
+        assert_eq!(bounded_plane_ids(&collision, &c, 512).unwrap(), robust_plane_ids(&collision, &c).unwrap());
+        let repeated = vec![a; 4096];
+        assert_eq!(bounded_plane_ids(&repeated, &c, 4095).unwrap(), vec![1.; 4096]);
     }
     #[test]
     fn exact_closed_positive_shell() {

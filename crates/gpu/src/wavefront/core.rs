@@ -282,6 +282,13 @@ impl LayoutCache {
 }
 
 pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
+    pack_studio(studio, &[])
+}
+
+pub(super) fn pack_studio(studio: Option<&Studio>, emissions: &[super::surface_emission::Packed]) -> Result<Vec<u8>> {
+    if emissions.len() > super::surface_emission::CAP {
+        return Err("studio surface emission binding overflow".into());
+    }
     let mut data = Vec::new();
     if let Some(studio) = studio {
         let bounded = |v: V3| v.into_iter().all(|v| v.is_finite() && v.abs() <= 10_000.0);
@@ -337,6 +344,13 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
     }
     data.resize(64 * LIGHT_CAP, 0);
     data.extend_from_slice(include_bytes!("ggx-energy.bin"));
+    let end = data.len() + 16 * super::surface_emission::CAP;
+    for emission in emissions {
+        vec4(&mut data, emission.rgb, emission.signed_occurrence);
+    }
+    data.resize(end, 0);
+    data.extend_from_slice(&(emissions.len() as u32).to_le_bytes());
+    data.extend_from_slice(&[0; 12]);
     Ok(data)
 }
 
@@ -350,6 +364,8 @@ pub(super) struct BondDiagnosticHit {
 pub(super) struct Device {
     importance_lights: bool,
     occlusion_hint: bool,
+    light_tree: bool,
+    scene_recovery: bool,
     pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
     pub(super) info: wgpu::AdapterInfo,
     healthy: Arc<AtomicBool>,
@@ -371,12 +387,42 @@ impl Device {
         engine.importance_lights = true;
         Ok(engine)
     }
-    pub(super) fn open_panel_benchmark(panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool) -> Result<Self> {
+    pub(super) fn open_panel_benchmark(
+        panels: Box<[solidcraft_render::job::AreaLight]>,
+        weighted: bool,
+        occlusion_hint: bool,
+        light_tree: bool,
+    ) -> Result<Self> {
         let mut engine = Self::open_normal()?;
         engine.importance_lights = weighted;
         engine.occlusion_hint = weighted && occlusion_hint;
+        engine.light_tree = light_tree;
         engine.benchmark_panels = Some(panels);
         Ok(engine)
+    }
+    pub(super) fn uses_finite_tree(&self) -> bool {
+        self.light_tree && !self.importance_lights
+    }
+    pub(super) fn pack_studio(&self, studio: &Studio, emissions: &[super::surface_emission::Packed]) -> Result<Vec<u8>> {
+        let mut bytes = pack_studio(Some(studio), emissions)?;
+        if self.uses_finite_tree() {
+            super::light_tree::write(&studio.lights, &mut bytes);
+            if bytes.len() as u64 > u64::from(self.device.limits().max_uniform_buffer_binding_size) {
+                return Err("finite light tree exceeds the uniform binding envelope".into());
+            }
+        }
+        Ok(bytes)
+    }
+    pub(super) fn recovers_scene(&self) -> bool {
+        self.scene_recovery
+    }
+    pub(super) fn with_scene_recovery(mut self) -> Self {
+        self.scene_recovery = true;
+        self
+    }
+    pub(super) fn with_light_tree(mut self) -> Self {
+        self.light_tree = true;
+        self
     }
     pub(super) fn open_optical_fixture() -> Result<Self> {
         Self::open_with_storage_buffers(7)
@@ -414,7 +460,17 @@ impl Device {
             lost.store(false, Ordering::Release);
             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
         });
-        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+        Ok(Self {
+            info: adapter.get_info(),
+            device,
+            queue,
+            healthy,
+            importance_lights: false,
+            occlusion_hint: false,
+            light_tree: false,
+            scene_recovery: false,
+            benchmark_panels: None,
+        })
     }
     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
@@ -533,9 +589,26 @@ impl Device {
         geometry: Vec<Triangle>,
         pixels: u32,
     ) -> Result<Vec<solidcraft_render::denoise_guard::GuidePixel>> {
+        self.capture_guide_catalog(camera, geometry, pixels, false)
+    }
+
+    pub(super) fn capture_guide_catalog(
+        &self,
+        camera: &[u8],
+        geometry: Vec<Triangle>,
+        pixels: u32,
+        stable_scene_catalog: bool,
+    ) -> Result<Vec<solidcraft_render::denoise_guard::GuidePixel>> {
         self.ensure_available()?;
         use solidcraft_render::denoise_guard::GuidePixel;
         use wgpu::BufferUsages as B;
+        // The paired camera pilot shares one immutable capture. A fixed
+        // catalogue from all lowered triangles cannot renumber on occlusion.
+        let mut exact: Vec<[u32; 4]> = Vec::new();
+        if stable_scene_catalog {
+            exact.try_reserve_exact(geometry.len())?;
+            exact.extend(geometry.iter().map(|t| [t.occurrence, t.color[0].to_bits(), t.color[1].to_bits(), t.color[2].to_bits()]));
+        }
         let (geometry, nodes) = pack(geometry)?;
         let bytes = u64::from(pixels) * 32;
         let device = &self.device;
@@ -595,13 +668,14 @@ impl Device {
         output.try_reserve_exact(pixels as usize)?;
         // Collision-free capture-local IDs: compact the exact tuple, never hash
         // truncation or names. A foreign job may not reuse this as an ID map.
-        let mut exact: Vec<[u32; 4]> = Vec::new();
-        exact.try_reserve_exact(pixels as usize)?;
-        for p in records {
-            let words = p.as_chunks::<4>().0;
-            let tuple = [words[4], words[5], words[6], words[7]].map(u32::from_le_bytes);
-            if tuple[0] != 0 {
-                exact.push(tuple)
+        if !stable_scene_catalog {
+            exact.try_reserve_exact(pixels as usize)?;
+            for p in records {
+                let words = p.as_chunks::<4>().0;
+                let tuple = [words[4], words[5], words[6], words[7]].map(u32::from_le_bytes);
+                if tuple[0] != 0 {
+                    exact.push(tuple)
+                }
             }
         }
         exact.sort_unstable();
@@ -684,6 +758,7 @@ impl Run {
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
+        let recovery_sheets = gpu.recovers_scene() && geometry.iter().any(|t| t.optics_or_coat[3] < 0.0);
         let (geo, node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
@@ -731,6 +806,11 @@ impl Run {
         } else {
             source
         };
+        let source = if gpu.uses_finite_tree() {
+            std::borrow::Cow::Owned(super::light_tree::compose(source.as_ref()).ok_or("missing finite light tree shader anchors")?)
+        } else {
+            source
+        };
         let source = if adaptive.is_some() {
             let src = source.into_owned();
             let limit = "    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
@@ -768,7 +848,7 @@ impl Run {
         } else {
             source
         };
-        let source = if aging {
+        let source: std::borrow::Cow<'_, str> = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
             if !source.contains(switch) {
                 return Err("missing aging support switch".into());
@@ -785,6 +865,24 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
+        let source = if gpu.recovers_scene() {
+            let from = "const RECOVER_OPTICAL_PATHS: bool = false;";
+            if !source.contains(from) {
+                return Err("missing optical path recovery switch".into());
+            }
+            std::borrow::Cow::Owned(source.replace(from, "const RECOVER_OPTICAL_PATHS: bool = true;"))
+        } else {
+            source
+        };
+        let source = if recovery_sheets {
+            let switch = "const RECOVERY_SHEETS: bool = false;";
+            if !source.contains(switch) {
+                return Err("missing recovery sheets switch".into());
+            }
+            std::borrow::Cow::Owned(source.replace(switch, "const RECOVERY_SHEETS: bool = true;"))
+        } else {
+            source
+        };
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
@@ -798,7 +896,7 @@ impl Run {
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
-        let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
+        let film_bytes = u64::from(pixels) * if selected == 0 && !gpu.recovers_scene() { 16 } else { 32 };
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
@@ -876,7 +974,11 @@ impl Run {
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
         self.gpu.ensure_available()?;
-        if self.adaptive.is_some() || pixels == 0 || u64::from(pixels) * 16 > self.film_bytes || camera.len() as u64 != self.params.size() {
+        if self.adaptive.is_some()
+            || pixels == 0
+            || u64::from(pixels) * if self.gpu.recovers_scene() { 32 } else { 16 } > self.film_bytes
+            || camera.len() as u64 != self.params.size()
+        {
             return Err("invalid wavefront tile reset".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
@@ -933,7 +1035,8 @@ impl Run {
             return Err("wavefront film contains no completed pass".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let read_bytes = u64::from(self.pixels) * 16;
+        let image_bytes = self.pixels as usize * 16;
+        let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
         encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, read_bytes);
         let index = self.gpu.queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..read_bytes);
@@ -946,7 +1049,7 @@ impl Run {
         let mapped = slice.get_mapped_range()?;
         let mut image = Vec::new();
         image.try_reserve_exact(self.pixels as usize)?;
-        for (i, pixel) in mapped.as_chunks::<16>().0.iter().enumerate() {
+        for (i, pixel) in mapped[..image_bytes].as_chunks::<16>().0.iter().enumerate() {
             let mut v = [0.0; 4];
             let denom = self.adaptive.as_ref().map_or(self.sample, |a| self.sample.min(u32::from(a[i]))) as f32;
             for (value, bytes) in v.iter_mut().zip(pixel.as_chunks::<4>().0) {
@@ -965,6 +1068,29 @@ impl Run {
             }
             debug_assert!(i < self.pixels as usize);
             image.push(v);
+        }
+        if self.gpu.recovers_scene() {
+            // Only inspect the existing diagnostic plane. No extra GPU
+            // readback or per-pixel allocation on a clean film.
+            let mut first = None;
+            let mut affected = 0usize;
+            let mut recovered = 0.0f64;
+            for (i, record) in mapped[image_bytes..].as_chunks::<16>().0.iter().enumerate() {
+                let [a, b, c, d, ..] = *record;
+                let count = f32::from_le_bytes([a, b, c, d]);
+                if count > 0.0 {
+                    first.get_or_insert(i);
+                    affected += 1;
+                    recovered += f64::from(count);
+                }
+            }
+            if let Some(i) = first {
+                let location = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
+                log::warn!(
+                    "Penumbra retained finite contributions from {recovered:.0} ambiguous optical paths across {affected} pixels after {} passes, first at {location}",
+                    self.sample
+                );
+            }
         }
         drop(mapped);
         self.readback.unmap();

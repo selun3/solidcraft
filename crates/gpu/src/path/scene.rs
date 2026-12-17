@@ -371,6 +371,18 @@ pub(super) struct Upload {
     pub photon_bounds: Option<[f32; 6]>,
 }
 
+// A backend can flush f32 subnormals to zero. Do not silently turn an
+// explicitly authored scattering material into clear glass during upload.
+fn check_subsurface_precision(rate: f64, relative_scale: f64) -> Result<()> {
+    if !(rate as f32).is_normal() {
+        return Err(invalid("authored subsurface scattering rate is outside GPU precision"));
+    }
+    if rate.recip() < relative_scale / 1_048_576.0 {
+        return Err(invalid("subsurface mean free path falls below camera-relative GPU position precision"));
+    }
+    Ok(())
+}
+
 fn invalid(message: &str) -> JobError {
     JobError::new(ErrorCode::InvalidScene, message)
 }
@@ -623,11 +635,9 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
         let parent = parents.iter().find(|(id, _)| *id == t.medium).map_or(0, |(_, id)| *id);
         let parent_triangle =
             if parent == 0 { 0 } else { *representatives.get(&parent).ok_or_else(|| invalid("missing certified parent material"))? };
-        if scatter.is_some_and(|m| m.active()) {
+        if let Some(scatter) = scatter.filter(|m| m.active()) {
             let scale = t.p.iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(1.0, f64::max);
-            if scatter.is_some_and(|m| m.scattering_per_mm.recip() < scale / 1_048_576.0) {
-                return Err(invalid("subsurface mean free path falls below camera-relative GPU position precision"));
-            }
+            check_subsurface_precision(scatter.scattering_per_mm, scale)?;
         }
         vector(
             &mut materials,

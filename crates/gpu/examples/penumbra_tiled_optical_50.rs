@@ -108,10 +108,53 @@ fn refuse(h: &ImageHost, scene: ProductScene, r: &ImageRequest, o: JobOptions, m
     assert!(error.to_string().contains(msg), "{error:?}");
     Ok(())
 }
+fn subsurface_comparison(out: &Path) -> R<()> {
+    use solidcraft_render::transmission::subsurface::Subsurface;
+    let host = wavefront::strict_automatic_host()?;
+    let request: ImageRequest = serde_json::from_value(json!({
+        "width": 96, "height": 96, "transparent_background": false, "background": [18,20,22],
+        "camera": {"target": [-63,-28,0], "yaw": 0.2, "pitch": 1.07, "distance": 28.0, "fov": 0.52},
+    }))?;
+    let options: JobOptions = serde_json::from_value(json!({
+        "samples": 32, "seed": 37, "max_depth": 16, "linear_exr": true,
+        "lighting": {"environment": [0.18,0.18,0.18], "area_lights": [
+            {"center": [-78,-17,13], "u": [0,5,0], "v": [0,0,6], "radiance": [4.0,3.8,3.6]}
+        ]}
+    }))?;
+    for (mesh, shape) in [(false, "box"), (true, "mesh")] {
+        let baseline = scene(1, mesh, false, false, false, false)?;
+        let make = |rate| -> R<ProductScene> {
+            let mut s = baseline.clone();
+            let t = s.meshes[0].transmission.ok_or("fixture has no dielectric")?;
+            s.meshes[0].transmission = Some(t.with_subsurface(Subsurface { scattering_per_mm: rate, anisotropy: 0.35 })?);
+            Ok(s)
+        };
+        let id = if mesh { 20 } else { 10 };
+        render(&host, out, &format!("{shape}-clear"), id, baseline.clone(), &request, options)?;
+        render(&host, out, &format!("{shape}-zero"), id + 1, make(0.0)?, &request, options)?;
+        render(&host, out, &format!("{shape}-scatter"), id + 2, make(0.24)?, &request, options)?;
+        for ext in ["png", "exr"] {
+            let a = fs::read(out.join(format!("{shape}-clear.{ext}")))?;
+            let zero = fs::read(out.join(format!("{shape}-zero.{ext}")))?;
+            let scattered = fs::read(out.join(format!("{shape}-scatter.{ext}")))?;
+            assert_eq!(a, zero, "zero scattering must preserve {shape} {ext}");
+            assert_ne!(a, scattered, "positive scattering has no effect in {shape} {ext}");
+        }
+        let mut unsupported = make(0.24)?;
+        let t = unsupported.meshes[0].transmission.ok_or("fixture has no dielectric")?;
+        unsupported.meshes[0].transmission = Some(t.with_shadow_transmission(true));
+        refuse(&host, unsupported, &request, options, "subsurface scattering requires")?;
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
     let arg = std::env::args_os().nth(1).ok_or("usage: penumbra_tiled_optical_50 OUT_DIR")?;
     let out = Path::new(&arg);
     fs::create_dir(out)?;
+    if std::env::args_os().nth(2).is_some_and(|mode| mode == "--subsurface") {
+        return subsurface_comparison(out);
+    }
     let host = wavefront::tiled_final_host()?;
     let standard = wavefront::host()?;
     let r: ImageRequest = serde_json::from_value(json!({
