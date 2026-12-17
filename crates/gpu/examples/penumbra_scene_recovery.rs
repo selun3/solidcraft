@@ -363,8 +363,12 @@ fn texture_witness(host: &ImageHost, strict: &ImageHost, serial: &mut u64, req: 
 }
 
 fn main() -> R<()> {
-    let host = wavefront::automatic_host()?;
-    let strict = wavefront::strict_automatic_host()?;
+    let tiled = std::env::args().any(|arg| arg == "--desktop-tiled");
+    let (host, strict) = if tiled {
+        (wavefront::desktop_tiled_final_host()?, wavefront::tiled_final_host()?)
+    } else {
+        (wavefront::automatic_host()?, wavefront::strict_automatic_host()?)
+    };
     let req: ImageRequest = serde_json::from_value(json!({
         "width":96,"height":64,"background":[18,20,22],"transparent_background":false,
         "camera":{"target":[0,0,0],"yaw":0.2,"pitch":1.07,"distance":40.0,"fov":0.62}
@@ -407,6 +411,19 @@ fn main() -> R<()> {
         let background = render(&host, serial, empty.clone(), &req, options)?;
         assert!(background != good, "empty geometry did not yield a separate film");
         println!("scale {scale}: strict refusal, exact clean/dirty PNG+EXR, crossed glass, empty film passed");
+        if tiled {
+            contact_sequence(&host, &mut serial, &req, options)?;
+            let mut damaged = scene(vec![receiver(), cube("Broken A", -10.), cube("Broken B", 0.), cube("Intact", 10.)]);
+            for body in &mut damaged.meshes[1..3] {
+                Arc::make_mut(&mut body.mesh).triangles[11] = [0, 0, 0];
+            }
+            assert!(strict.prepare_submission(damaged.clone(), req.clone(), options, None, CancelToken::default()).is_err());
+            serial += 1;
+            let repaired = render(&host, serial, damaged, &req, options)?;
+            assert!(repaired != good, "all glass disappeared during local recovery");
+            println!("scale {scale}: two damaged bodies with an intact neighbor completed");
+            continue;
+        }
         shadow_witness(&host, &mut serial, scale)?;
         nested_witness(&host, &strict, &mut serial, scale)?;
         nested_ior_witness(&host, &mut serial, scale, false, false)?;

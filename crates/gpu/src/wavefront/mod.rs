@@ -23,7 +23,7 @@ mod light_tree;
 mod surface_emission;
 #[doc(hidden)]
 pub use automatic::light_tree_qualification_host;
-pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
+pub use film::{FilmPlan, desktop_tiled_final_host, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
 mod textured;
@@ -1362,7 +1362,7 @@ fn lower_scene(
     optical: &mut [OpticalVolume],
     cancel: &CancelToken,
 ) -> Result<Vec<Triangle>> {
-    lower_scene_profile(scene, origin, n, compensation, optical, cancel, false, false, &mut None)
+    lower_scene_profile(scene, origin, n, compensation, optical, cancel, false, false, &mut Vec::new())
 }
 
 fn lower_scene_profile(
@@ -1374,7 +1374,7 @@ fn lower_scene_profile(
     cancel: &CancelToken,
     extended_opaque_narrow_triangles: bool,
     recover: bool,
-    failed_optical: &mut Option<usize>,
+    failed_optical: &mut Vec<usize>,
 ) -> Result<Vec<Triangle>> {
     let mut triangles = Vec::new();
     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
@@ -1384,153 +1384,169 @@ fn lower_scene_profile(
             continue;
         }
         let glass_slot = optical.iter().position(|entry| entry.body == index);
-        let glass_here = glass_slot.map(|slot| optical[slot]);
-        *failed_optical = glass_here.map(|_| index);
-        let recover_opaque = recover && glass_here.is_none();
-        let base = if glass_here.is_some() {
-            Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] }
-        } else {
-            recover_appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some(), recover_opaque)?
-        };
-        let start = triangles.len();
-
-        let mut faces = BTreeMap::new();
-        if !body.faces.is_empty() && body.mesh.tri_face.len() != body.mesh.triangle_count() {
-            if !recover_opaque {
-                return Err(scene_error("experimental Render v2 requires complete native face identity for overrides"));
-            }
-            log::warn!("Penumbra incomplete face identities on {}; using body appearance for missing faces", body.name);
-        }
-        for f in body.faces.iter().filter(|_| glass_here.is_none()) {
-            let item = recover_appearance(&body.name, f.color, f.opacity, f.surface, f.transmission.is_some(), recover_opaque)?;
-            let sheet = if recover_opaque { recovery_sheet(f.transmission, f.surface) } else { None };
-            if faces.contains_key(&f.face) {
-                if !recover_opaque {
-                    return Err(scene_error("duplicate captured face appearance"));
-                }
-                log::warn!("Penumbra duplicate face appearance on {}; retaining first", body.name);
-                continue;
-            }
-            faces.insert(f.face, (item, sheet));
-        }
-        let base_sheet = if recover_opaque { recovery_sheet(body.transmission, body.surface) } else { None };
-        let occurrence = u32::try_from(index + 1).map_err(|_| scene_error("invalid occurrence index"))?;
-        let mut skipped = 0usize;
-        'triangles: for (i, t) in body.mesh.triangle_indices().iter().enumerate() {
-            if i % 1024 == 0 {
-                cancel.check()?;
-            }
-            let mut p = [[0.0; 3]; 3];
-            let mut captured = [Vec3::ZERO; 3];
-            for ((dst, src), id) in p.iter_mut().zip(captured.iter_mut()).zip(t) {
-                let Some(position) = body.mesh.positions.get(*id as usize) else {
-                    if recover_opaque {
-                        skipped += 1;
-                        continue 'triangles;
-                    }
-                    return Err(scene_error("invalid triangle vertex"));
-                };
-                *src = *position;
-                match bounded(*src - origin) {
-                    Ok(value) => *dst = value,
-                    Err(error) if recover_opaque && error.code == ErrorCode::InvalidScene => {
-                        skipped += 1;
-                        continue 'triangles;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let mut corner_indices = *t;
-            let mut n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-            if dot(n, n) <= 1e-20 {
-                let restored = if (extended_opaque_narrow_triangles || recover_opaque) && glass_here.is_none() {
-                    stable_narrow_triangle(p, captured, corner_indices)
-                } else {
-                    None
-                };
-                let Some((q, ids, normal)) = restored else {
-                    if recover_opaque {
-                        skipped += 1;
-                        continue;
-                    }
-                    return Err(scene_error(format!("degenerate triangle in experimental Render v2 capture: {} triangle {i}", body.name)));
-                };
-                (p, corner_indices, n) = (q, ids, normal);
-            }
-            let (finish, sheet) = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or((base, base_sheet));
-            let mut shading = [[0.0; 3]; 3];
-            if finish.ggx_alpha > 0.0 {
-                let ng = n.map(|x| x / dot(n, n).sqrt());
-                let authored =
-                    corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(UnitVec3::new).map(|normal| vec(normal.vec())));
-                if let [Some(a), Some(b), Some(c)] = authored {
-                    let normals = [a, b, c];
-                    // Missing, inward or planar normals retain the existing
-                    // geometric fallback rather than reject an opaque job.
-                    if normals.into_iter().all(|v| dot(v, ng) > 0.0) && normals.into_iter().any(|v| dot(v, ng) < 1.0 - 1e-6) {
-                        shading = normals;
-                    }
-                }
-            }
-            triangles.push(Triangle {
-                capture_index: 0,
-                caustic_receiver_front: false,
-                occurrence,
-                ggx_alpha: finish.ggx_alpha,
-                dielectric_f0: finish.dielectric_f0,
-                passive_stage: body.name.starts_with("__render_stage__/"),
-                brush: [0.0; 4],
-                multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
-                vertices: p,
-                normals: shading,
-                // The fourth word discriminates glasses from opaque layer
-                // records. Checked optical surfaces never share a coat.
-                optics_or_coat: glass_here
-                    .map_or_else(|| sheet.unwrap_or([finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0]), |g| g.attenuation_ior),
-                color: [finish.color[0], finish.color[1], finish.color[2], 0.0],
-            });
-        }
-        if skipped > 0 {
-            log::warn!("Penumbra omitted {skipped} unrepresentable triangles from {}", body.name);
-        }
-        if let Some((slot, glass)) = glass_slot.zip(glass_here) {
-            let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
-            if glass.mesh {
-                let plane_ids = if glass.tiled_placement {
-                    closed_mesh::certify_tiled_placement(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
-                } else if glass.extended_placement {
-                    closed_mesh::certify_extended_placement(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
-                } else if glass.authored_large {
-                    closed_mesh::certify_authored_large_mesh(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
-                } else if vertices.len() > closed_mesh::MAX_FACES {
-                    closed_mesh::certify_large(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
-                } else {
-                    closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
-                    closed_mesh::plane_ids(&vertices, cancel)?
-                };
-                for (t, id) in triangles[start..].iter_mut().zip(plane_ids) {
-                    t.brush[0] = id; // disjoint from the opaque GGX brush lane
-                }
-            } else if vertices.len() == 8 {
-                let mesh: Vec<_> = vertices.iter().map(|t| t.map(|p| p.map(f64::from))).collect();
-                let planes = prism::certify_prism_triangles(&mesh)
-                    .and_then(|prism| prism.gpu_planes(glass.eye))
-                    .ok_or_else(|| scene_error("Penumbra requires a certified outward triangular prism with camera outside"))?;
-                optical[slot].prism_planes = Some(planes);
+        let checkpoint = triangles.len();
+        let mut lower_body = |glass_slot: Option<usize>, triangles: &mut Vec<Triangle>| -> Result<()> {
+            let glass_here = glass_slot.map(|slot| optical[slot]);
+            let recover_opaque = recover && glass_here.is_none();
+            let base = if glass_here.is_some() {
+                Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] }
             } else {
-                let extent = if glass.tiled_placement { closed_mesh::TILED_PLACEMENT_EXTENT_MM } else { 256.0 };
-                certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi, extent)?;
+                recover_appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some(), recover_opaque)?
+            };
+            let start = triangles.len();
+
+            let mut faces = BTreeMap::new();
+            if !body.faces.is_empty() && body.mesh.tri_face.len() != body.mesh.triangle_count() {
+                if !recover_opaque {
+                    return Err(scene_error("experimental Render v2 requires complete native face identity for overrides"));
+                }
+                log::warn!("Penumbra incomplete face identities on {}; using body appearance for missing faces", body.name);
             }
+            for f in body.faces.iter().filter(|_| glass_here.is_none()) {
+                let item = recover_appearance(&body.name, f.color, f.opacity, f.surface, f.transmission.is_some(), recover_opaque)?;
+                let sheet = if recover_opaque { recovery_sheet(f.transmission, f.surface) } else { None };
+                if faces.contains_key(&f.face) {
+                    if !recover_opaque {
+                        return Err(scene_error("duplicate captured face appearance"));
+                    }
+                    log::warn!("Penumbra duplicate face appearance on {}; retaining first", body.name);
+                    continue;
+                }
+                faces.insert(f.face, (item, sheet));
+            }
+            let base_sheet = if recover_opaque { recovery_sheet(body.transmission, body.surface) } else { None };
+            let occurrence = u32::try_from(index + 1).map_err(|_| scene_error("invalid occurrence index"))?;
+            let mut skipped = 0usize;
+            'triangles: for (i, t) in body.mesh.triangle_indices().iter().enumerate() {
+                if i % 1024 == 0 {
+                    cancel.check()?;
+                }
+                let mut p = [[0.0; 3]; 3];
+                let mut captured = [Vec3::ZERO; 3];
+                for ((dst, src), id) in p.iter_mut().zip(captured.iter_mut()).zip(t) {
+                    let Some(position) = body.mesh.positions.get(*id as usize) else {
+                        if recover_opaque {
+                            skipped += 1;
+                            continue 'triangles;
+                        }
+                        return Err(scene_error("invalid triangle vertex"));
+                    };
+                    *src = *position;
+                    match bounded(*src - origin) {
+                        Ok(value) => *dst = value,
+                        Err(error) if recover_opaque && error.code == ErrorCode::InvalidScene => {
+                            skipped += 1;
+                            continue 'triangles;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                let mut corner_indices = *t;
+                let mut n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                if dot(n, n) <= 1e-20 {
+                    let restored = if (extended_opaque_narrow_triangles || recover_opaque) && glass_here.is_none() {
+                        stable_narrow_triangle(p, captured, corner_indices)
+                    } else {
+                        None
+                    };
+                    let Some((q, ids, normal)) = restored else {
+                        if recover_opaque {
+                            skipped += 1;
+                            continue;
+                        }
+                        return Err(scene_error(format!("degenerate triangle in experimental Render v2 capture: {} triangle {i}", body.name)));
+                    };
+                    (p, corner_indices, n) = (q, ids, normal);
+                }
+                let (finish, sheet) = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or((base, base_sheet));
+                let mut shading = [[0.0; 3]; 3];
+                if finish.ggx_alpha > 0.0 {
+                    let ng = n.map(|x| x / dot(n, n).sqrt());
+                    let authored =
+                        corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(UnitVec3::new).map(|normal| vec(normal.vec())));
+                    if let [Some(a), Some(b), Some(c)] = authored {
+                        let normals = [a, b, c];
+                        // Missing, inward or planar normals retain the existing
+                        // geometric fallback rather than reject an opaque job.
+                        if normals.into_iter().all(|v| dot(v, ng) > 0.0) && normals.into_iter().any(|v| dot(v, ng) < 1.0 - 1e-6) {
+                            shading = normals;
+                        }
+                    }
+                }
+                triangles.push(Triangle {
+                    capture_index: 0,
+                    caustic_receiver_front: false,
+                    occurrence,
+                    ggx_alpha: finish.ggx_alpha,
+                    dielectric_f0: finish.dielectric_f0,
+                    passive_stage: body.name.starts_with("__render_stage__/"),
+                    brush: [0.0; 4],
+                    multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
+                    vertices: p,
+                    normals: shading,
+                    // The fourth word discriminates glasses from opaque layer
+                    // records. Checked optical surfaces never share a coat.
+                    optics_or_coat: glass_here.map_or_else(
+                        || sheet.unwrap_or([finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0]),
+                        |g| g.attenuation_ior,
+                    ),
+                    color: [finish.color[0], finish.color[1], finish.color[2], 0.0],
+                });
+            }
+            if skipped > 0 {
+                log::warn!("Penumbra omitted {skipped} unrepresentable triangles from {}", body.name);
+            }
+            if let Some((slot, glass)) = glass_slot.zip(glass_here) {
+                let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
+                if glass.mesh {
+                    let plane_ids = if glass.tiled_placement {
+                        closed_mesh::certify_tiled_placement(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
+                    } else if glass.extended_placement {
+                        closed_mesh::certify_extended_placement(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
+                    } else if glass.authored_large {
+                        closed_mesh::certify_authored_large_mesh(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
+                    } else if vertices.len() > closed_mesh::MAX_FACES {
+                        closed_mesh::certify_large(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
+                    } else {
+                        closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
+                        closed_mesh::plane_ids(&vertices, cancel)?
+                    };
+                    for (t, id) in triangles[start..].iter_mut().zip(plane_ids) {
+                        t.brush[0] = id; // disjoint from the opaque GGX brush lane
+                    }
+                } else if vertices.len() == 8 {
+                    let mesh: Vec<_> = vertices.iter().map(|t| t.map(|p| p.map(f64::from))).collect();
+                    let planes = prism::certify_prism_triangles(&mesh)
+                        .and_then(|prism| prism.gpu_planes(glass.eye))
+                        .ok_or_else(|| scene_error("Penumbra requires a certified outward triangular prism with camera outside"))?;
+                    optical[slot].prism_planes = Some(planes);
+                } else {
+                    let extent = if glass.tiled_placement { closed_mesh::TILED_PLACEMENT_EXTENT_MM } else { 256.0 };
+                    certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi, extent)?;
+                }
+            }
+            Ok(())
+        };
+        match lower_body(glass_slot, &mut triangles) {
+            Err(error) if recover && glass_slot.is_some() && retained_separation::recoverable_optical_proof(&error) => {
+                cancel.check()?;
+                // Discard only this occurrence. Its failed certificate may
+                // have left a partial prefix of triangles in the output.
+                triangles.truncate(checkpoint);
+                log::warn!("Penumbra optical certificate fallback for {}: {}", body.name, error.message);
+                lower_body(None, &mut triangles)?;
+                failed_optical.push(index);
+            }
+            result => result?,
         }
     }
-    *failed_optical = None;
     Ok(triangles)
 }
 
 // One recovery policy is shared by whole-film and tiled preflight/execution.
 // Do not change the document, occurrence IDs, or certified transport. Optical
 // bodies whose proof fails are approximated as independent sheets; no unsafe medium stack
-// is uploaded. At most two full retries, regardless of scene size.
+// is uploaded. Retry each failed body once. Only composition errors may require a full retry.
 fn prepare_scene_geometry(
     scene: &ProductScene,
     request: &ImageRequest,
@@ -1570,13 +1586,12 @@ fn prepare_scene_geometry(
     } else {
         optical_volumes(scene, request, options, workload)?
     };
-    let mut retries = 0;
     loop {
         for g in &mut glass {
             g.certified_mesh_parent = None;
         }
-        let mut failed_optical = None;
-        let result = lower_scene_profile(
+        let mut failed_optical = Vec::new();
+        let mut geometry = lower_scene_profile(
             scene,
             request.camera.target,
             count,
@@ -1586,8 +1601,11 @@ fn prepare_scene_geometry(
             workload.recover_opaque_triangle(),
             recover,
             &mut failed_optical,
-        )
-        .and_then(|mut geometry| {
+        )?;
+        if !failed_optical.is_empty() {
+            glass.retain(|g| failed_optical.binary_search(&g.body).is_err());
+        }
+        let result = (|| {
             let mut mesh_contains = Vec::new();
             if workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
                 if recover {
@@ -1725,7 +1743,7 @@ fn prepare_scene_geometry(
                 });
             }
             Ok(geometry)
-        });
+        })();
         match result {
             Ok(geometry) => return Ok((geometry, glass)),
             Err(error)
@@ -1734,14 +1752,8 @@ fn prepare_scene_geometry(
                     && (retained_separation::recoverable_optical_proof(&error)
                         || (error.code == ErrorCode::InvalidRequest && glass.iter().any(|g| g.straight_shadow))) =>
             {
-                retries += 1;
-                if let Some(body) = failed_optical.filter(|_| retries == 1) {
-                    log::warn!("Penumbra optical certificate fallback for {}: {}", scene.meshes[body].name, error.message);
-                    glass.retain(|g| g.body != body);
-                } else {
-                    log::warn!("Penumbra optical composition fallback ({} remaining bodies): {}", glass.len(), error.message);
-                    glass.clear();
-                }
+                log::warn!("Penumbra optical composition fallback ({} remaining bodies): {}", glass.len(), error.message);
+                glass.clear();
             }
             Err(error) => return Err(error),
         }
@@ -2942,6 +2954,21 @@ mod tests {
                 assert_eq!(triangle.brush, [0.0; 4]);
             }
         }
+        // A late defect in each of two independent shells must not
+        // duplicate earlier faces or downgrade the third certified body.
+        let mut damaged = ProductScene { meshes: vec![shell(-18.0), shell(0.0), shell(18.0)], bounds: Aabb3::EMPTY };
+        for body in &mut damaged.meshes[..2] {
+            let mesh = Arc::make_mut(&mut body.mesh);
+            mesh.triangles[47] = [0, 0, 0];
+        }
+        assert!(prepare_scene_geometry(&damaged, &request, options, Workload::TiledFinal, 144, &cancel, false, |_| Ok(())).is_err());
+        let (repaired, retained) = prepare_scene_geometry(&damaged, &request, options, Workload::TiledFinal, 144, &cancel, true, |_| Ok(()))?;
+        assert_eq!(retained.iter().map(|g| g.body).collect::<Vec<_>>(), [2]);
+        assert_eq!(repaired.len(), 142);
+        for id in [1, 2] {
+            assert_eq!(repaired.iter().filter(|t| t.occurrence == id && t.optics_or_coat[3] < 0.0).count(), 47);
+        }
+        assert_eq!(repaired.iter().filter(|t| t.occurrence == 3 && t.brush[0] > 0.0).count(), 48);
         // The same mesh profile admits actual containment, with an explicit
         // parent occurrence in both the CPU descriptor and packed triangle.
         let mut outer = shell(0.0);

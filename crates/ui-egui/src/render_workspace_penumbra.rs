@@ -14,7 +14,7 @@ pub(super) fn enabled() -> bool {
 
 fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
     let host = if opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_TILED_FINAL") {
-        solidcraft_gpu::wavefront::tiled_final_host()
+        solidcraft_gpu::wavefront::desktop_tiled_final_host()
     } else {
         solidcraft_gpu::wavefront::automatic_host()
     };

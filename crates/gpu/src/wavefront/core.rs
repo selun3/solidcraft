@@ -1070,10 +1070,26 @@ impl Run {
             image.push(v);
         }
         if self.gpu.recovers_scene() {
-            let recovered: f64 =
-                mapped[image_bytes..].as_chunks::<16>().0.iter().map(|p| f32::from_le_bytes(p[..4].try_into().unwrap()) as f64).sum();
-            if recovered > 0.0 {
-                log::warn!("Penumbra terminated {recovered:.0} ambiguous optical paths after {} passes; retained finite contributions", self.sample);
+            // Only inspect the existing diagnostic plane. No extra GPU
+            // readback or per-pixel allocation on a clean film.
+            let mut first = None;
+            let mut affected = 0usize;
+            let mut recovered = 0.0f64;
+            for (i, record) in mapped[image_bytes..].as_chunks::<16>().0.iter().enumerate() {
+                let [a, b, c, d, ..] = *record;
+                let count = f32::from_le_bytes([a, b, c, d]);
+                if count > 0.0 {
+                    first.get_or_insert(i);
+                    affected += 1;
+                    recovered += f64::from(count);
+                }
+            }
+            if let Some(i) = first {
+                let location = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
+                log::warn!(
+                    "Penumbra retained finite contributions from {recovered:.0} ambiguous optical paths across {affected} pixels after {} passes, first at {location}",
+                    self.sample
+                );
             }
         }
         drop(mapped);

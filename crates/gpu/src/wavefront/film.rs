@@ -185,7 +185,18 @@ const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 /// registered interactive executor or the document's renderer selection.
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
-    let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
+    open_tiled_host(false)
+}
+
+/// Desktop Final should preserve recoverable work regardless of film layout.
+/// Keep the qualification entry point strict for optical diagnostics.
+pub fn desktop_tiled_final_host() -> Result<ImageHost> {
+    open_tiled_host(true)
+}
+
+fn open_tiled_host(recover: bool) -> Result<ImageHost> {
+    let gpu = Device::open_tiled_final().map_err(device_error)?;
+    let gpu = Arc::new(if recover { gpu.with_scene_recovery() } else { gpu });
     let base = Executor { gpu, caustic: None, workload: Workload::TiledFinal, brush: Vec::new(), layout: None };
     ImageHost::with_executor(Arc::new(TiledExecutor { base }))
 }
