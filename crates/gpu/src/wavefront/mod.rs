@@ -1281,7 +1281,7 @@ fn optical_volume(
     }
     if request.transparent_background
         || (request.camera.fov <= 0.0 && !extended_placement)
-        || o.lens.is_some()
+        || o.lens.is_some_and(|lens| lens.aperture_radius_mm != 0.0)
         || o.max_depth < 3
         || dielectric.thin_wall_thickness_mm().is_some()
         || (dielectric.shadow_transmission()
