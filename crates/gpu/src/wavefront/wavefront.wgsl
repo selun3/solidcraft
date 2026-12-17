@@ -1152,7 +1152,10 @@ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,s
     // rule out adjacent-facet self-intersection at F32 precision.
     let near_edge=3.2e-5*dot(face,face);
     let nearest_edge=min(sides.x,min(sides.y,sides.z));
-    if abs(nearest_edge)>near_edge {
+    // At grazing incidence a unit normal error can be amplified more
+    // than 16 times along the ray. Preserve low bits for such hits,
+    // uncertain edges and every incident origin carrying a residual.
+    if nearest_edge>near_edge && abs(dot(d,face))>0.0625*length(face) && all(origin_low==vec3(0.0)) {
         return ShellPoint(shell_refine_origin(t,o,d,distance,snapped),vec3(0.0));
     }
     var ab:array<vec2<f32>,3>;
