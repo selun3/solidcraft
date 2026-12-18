@@ -712,7 +712,7 @@ impl Device {
     }
 }
 pub(super) struct Run {
-    triangles: wgpu::Buffer,
+    primitive_buffer: wgpu::Buffer,
     bvh: wgpu::Buffer,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
@@ -958,7 +958,7 @@ impl Run {
         Ok(Self {
             gpu,
             params,
-            triangles,
+            primitive_buffer: triangles,
             bvh,
             q0,
             q1,

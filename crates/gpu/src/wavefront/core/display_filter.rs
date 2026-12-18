@@ -64,7 +64,7 @@ impl Run {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
         };
-        dispatch(&pipes.guide, &[(0, &cam), (1, &self.triangles), (2, &self.bvh), (8, &guides), (9, &flag)]);
+        dispatch(&pipes.guide, &[(0, &cam), (1, &self.primitive_buffer), (2, &self.bvh), (8, &guides), (9, &flag)]);
         for (step, a, b) in [(1, &src, &tmp), (2, &tmp, &mid), (4, &mid, &tmp)] {
             let params = [width, count / width, step, 0, count, 1, 1f32.to_bits(), 0, 0, count, 0, 0];
             let data: Vec<_> = params.into_iter().flat_map(u32::to_le_bytes).collect();

@@ -742,14 +742,19 @@ impl Camera {
     }
     /// Signed axial depth in world units, measured from the camera eye.
     pub fn axial_depth(&self, point: Vec3) -> f64 {
-        (self.eye() - point).dot(self.back())
+        // Transform eye-relative coordinates to avoid cancellation at large offsets.
+        let mut rotation = self.view();
+        rotation.0[3] = [0.0, 0.0, 0.0, 1.0];
+        -rotation.apply(point - self.eye())[2]
     }
 
     /// Recover a position from a linear depth guide. The orthographic picking
     /// ray starts behind the eye plane, so account for its initial depth.
     pub fn at_axial_depth(&self, x: f64, y: f64, w: f64, h: f64, depth: f64) -> Option<Vec3> {
         let (origin, dir) = self.ray(x, y, w, h);
-        let cosine = -dir.dot(self.back());
+        let mut rotation = self.view();
+        rotation.0[3] = [0.0, 0.0, 0.0, 1.0];
+        let cosine = -rotation.apply(dir)[2];
         (depth.is_finite() && depth > 0.0 && cosine > 0.0).then(|| origin + dir * ((depth - self.axial_depth(origin)) / cosine))
     }
 
