@@ -46,10 +46,11 @@ impl RuntimeOptions {
             let needs_gpu = matches!(job, RenderJob::GpuPath { .. });
             return Ok((json!({"settings":settings}), needs_gpu));
         }
-        // Legacy setups and unnamed requests retain their runtime wire contract.
+        // A missing method selects Penumbra. Keep --progressive as a compatible
+        // spelling, and never write an executor selection back to a document.
         settings.validate().map_err(|e| e.to_string())?;
         let mut params = json!({"settings":settings,"transparent_background":self.transparent,
-            "progressive":self.progressive,"samples":self.samples,"max_depth":self.max_depth,"seed":self.seed});
+            "progressive":true,"samples":self.samples,"max_depth":self.max_depth,"seed":self.seed});
         if let Some(path) = &self.lighting {
             let text = solidcraft_engine::io::vfs::read_to_string(path, 65536).map_err(|e| format!("could not read lighting: {e}"))?;
             let lighting: solidcraft_engine::render::job::StudioLighting = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -62,7 +63,7 @@ impl RuntimeOptions {
             let text = solidcraft_engine::io::vfs::read_to_string(path, 65536).map_err(|e| format!("could not read environment: {e}"))?;
             params["environment"] = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         }
-        Ok((params, self.progressive))
+        Ok((params, true))
     }
 }
 
@@ -145,6 +146,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         session.register_render_job_host(gpu_host.clone()).map_err(|e| e.to_string())?;
         Some(gpu_host)
     } else {
+        solidcraft_engine::note!("explicit legacy CPU setup selected, output is not a Penumbra render");
         let cpu_host = CpuHost::for_platform().map_err(|e| e.to_string())?;
         cpu_host.set_native_memory_policy(memory_policy);
         session.set_render_job_host(Some(cpu_host)).map_err(|e| e.to_string())?;
@@ -182,7 +184,14 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
     }
     let started = session.execute("render.start", &params).map_err(|e| e.to_string())?;
     let id: JobId = serde_json::from_value(started["job"].clone()).map_err(|e| e.to_string())?;
-    let handle = session.render_job_handle(id).map_err(|e| e.to_string())?;
+    let handle = match session.render_job_handle(id) {
+        Ok(handle) => handle,
+        Err(error) => {
+            // A fast preparation failure may already have moved to history.
+            let status = session.execute("render.status", &json!({"job":id})).map_err(|_| error.to_string())?;
+            return Err(status["error"]["message"].as_str().map_or_else(|| error.to_string(), str::to_owned));
+        }
+    };
     let status = match handle.wait_timeout(std::time::Duration::from_secs(timeout)) {
         Ok(status) => status,
         Err(e) => {
@@ -202,4 +211,14 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
     let exported = session.execute("render.export", &json!({"job":id,"path":out,"overwrite":overwrite})).map_err(|e| e.to_string())?;
     println!("{}", crate::pretty(&json!({"preflight":preflight,"export":exported})));
     Ok(())
+}
+
+#[test]
+fn unnamed_render_uses_the_same_gpu_request_with_or_without_progressive() {
+    let session = Session::default();
+    let default = RuntimeOptions::default().request(&session, RenderSetup::default()).unwrap();
+    let explicit = RuntimeOptions { progressive: true, ..Default::default() }.request(&session, RenderSetup::default()).unwrap();
+    assert_eq!(default, explicit);
+    assert!(default.1);
+    assert_eq!(default.0["progressive"], true);
 }
