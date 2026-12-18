@@ -286,7 +286,7 @@ pub(crate) fn projection_rect(app: &SolveApp, rect: Rect) -> Rect {
 /// Build a separate, labelled live-size request. Final size, AA and saved intent are restored
 /// before returning, including on refusal. Effects are never removed to obtain a preview.
 fn request(app: &mut SolveApp) -> Result<Value, String> {
-    super::image_host(app, app.render_workspace.view.method)?;
+    super::image_host(app, super::final_method(app.render_workspace.view.method))?;
     if app.session.model.is_stale() {
         return Err(tr!(app, "render.image_scene_stale").into());
     }

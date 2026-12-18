@@ -1013,7 +1013,7 @@ pub fn host_executor(max_dimension: u32, depth: bool, samples: u32) -> Result<Ex
 /// so Render with the Raster or CPU method never starts it (#9041).
 #[cfg(not(target_arch = "wasm32"))]
 fn wants_path_host(app: &SolveApp) -> bool {
-    active(app) && app.render_workspace.view.method == ImageMethod::GpuRaytrace
+    active(app)
 }
 
 /// Apply this computer's admission preference without replacing hosts or leases.
@@ -1551,7 +1551,7 @@ fn image_host(app: &SolveApp, method: ImageMethod) -> Result<&ImageHost, String>
 /// temporarily installed only inside shared navigation; app.cam remains the product camera.
 fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     let view = &app.render_workspace.view;
-    image_host(app, view.method)?;
+    image_host(app, final_method(view.method))?;
     if app.session.model.is_stale() {
         return Err(tr!(app, "render.image_scene_stale").to_string());
     }
@@ -1563,16 +1563,31 @@ fn image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
     light::filter_request(app, raw_image_request(app)?)
 }
 
+fn final_method(method: ImageMethod) -> ImageMethod {
+    if cfg!(target_arch = "wasm32") { method } else { ImageMethod::GpuRaytrace }
+}
+
 /// Only tag the transient copy after all authored settings are resolved.
 fn execution_request(app: &SolveApp) -> Result<serde_json::Value, String> {
     let request = image_request(app)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    if app.render_workspace.view.method == ImageMethod::GpuRaytrace {
-        let mut request = request;
-        request["experimental_executor"] = json!("wavefront_v2");
-        return Ok(request);
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(request)
     }
-    Ok(request)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut request = request;
+        if app.render_workspace.view.method != ImageMethod::GpuRaytrace {
+            if request["settings"]["job"].is_null() {
+                return Err("Penumbra cannot translate temporary CPU or raster bindings. Save an embedded setup or choose GPU path tracing.".into());
+            }
+            let setup: RenderSetup = serde_json::from_value(request["settings"].take()).map_err(|e| e.to_string())?;
+            let converted = solidcraft_engine::render_lights::penumbra_setup(setup)?;
+            request["settings"] = json!(converted);
+        }
+        request["experimental_executor"] = json!("wavefront_v2");
+        Ok(request)
+    }
 }
 
 fn raw_image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
