@@ -36,3 +36,27 @@ in decoded 8-bit RGB against the original gallery reference, which is a
 visual baseline, not a physical oracle. On 57e27f60124b06abecea306474ee5c005dd25883
 the mean changed from 3.996 to 2.553 and the 99th percentile from 66 to 13.
 These are observations for this image only.
+
+### Opaque display reconstruction
+
+![Reference on the left, Penumbra on the right](polymer-comparison.png)
+
+The three-pass GPU a-trous kernel is shared source. Penumbra supplies its own
+camera, scene BVH and first-hit guides. Display bands span the sensor width
+and include 14 halo rows on each side for the 2 + 4 + 8 tap radii. Write the
+raw EXR scanlines before display filtering. Keep unavailable guide modes
+explicit at admission. This port covers default, opaque, untextured pinhole
+jobs at 1x. It does not reconstruct reflected or refracted endpoints.
+
+On 99cfbed8174c11c177d72b6b971d2ea3e8227263 the unchanged polymer setup
+completed in 111.703 s wall time, RX 9070 XT, Vulkan compute, 3200 × 2000,
+256 spp, depth 12. Mean absolute RGB8 difference from the original gallery
+reference was 1.270, p99 3, max 113. This is a cross-renderer comparison,
+not an isolated denoise benchmark. Check the exported executor as well as
+preflight. The reference is not a pass from Penumbra.
+
+    solidcraft-cli render polymer.sc --setup 'Optics | Penumbra' --out new.png
+    solidcraft-cli render polymer.sc --width 320 --height 200 --samples 4 --max-depth 4 --seed 91 --out default.png
+
+The second command exercises the default CLI route, not the saved camera.
+Explicit typed CPU jobs are still legacy requests and remain a retirement blocker.
