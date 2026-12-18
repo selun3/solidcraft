@@ -407,7 +407,7 @@ impl Device {
         let mut bytes = pack_studio(Some(studio), emissions)?;
         if self.uses_finite_tree() {
             super::light_tree::write(&studio.lights, &mut bytes);
-            if bytes.len() as u64 > u64::from(self.device.limits().max_uniform_buffer_binding_size) {
+            if bytes.len() as u64 > self.device.limits().max_uniform_buffer_binding_size {
                 return Err("finite light tree exceeds the uniform binding envelope".into());
             }
         }

@@ -164,7 +164,7 @@ pub(super) fn select_maps(
         match validate(gpu, &trial, scene, origin, options, policy) {
             Ok(_) => {}
             Err(e) if acceptable(&e) => {
-                let dropped = retained.pop().unwrap();
+                let dropped = retained.pop().ok_or_else(|| invalid("missing pending map binding"))?;
                 log::warn!("Penumbra omitted map atlas entry for {}", dropped.body_name);
             }
             Err(e) => return Err(e),

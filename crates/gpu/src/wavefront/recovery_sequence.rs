@@ -115,7 +115,7 @@ impl SequencePlanner {
             match o.mode {
                 Mode::Sheet => self.needs_sheet[i] = true,
                 Mode::Certified { parent: Some(key) } => {
-                    let p = self.catalog.binary_search(&key).expect("validated parent");
+                    let p = self.catalog.binary_search(&key).map_err(|_| PlanError::Parent)?;
                     let (a, b) = (self.root(i), self.root(p));
                     self.groups[a.max(b)] = a.min(b);
                 }

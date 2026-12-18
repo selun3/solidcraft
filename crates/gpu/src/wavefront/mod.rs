@@ -1717,7 +1717,7 @@ fn prepare_scene_geometry(
                 }
                 let parents = retained_separation::containment_parents(ids.len(), &relations)?;
                 for (i, parent) in parents.into_iter().enumerate() {
-                    let g = glass.iter_mut().find(|g| g.body == ids[i]).expect("certified mesh identity");
+                    let g = glass.iter_mut().find(|g| g.body == ids[i]).ok_or_else(|| scene_error("missing certified mesh identity"))?;
                     g.certified_mesh_parent = parent.map(|p| ids[p]);
                 }
                 for t in &mut geometry {
