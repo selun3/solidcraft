@@ -112,7 +112,21 @@ fn mixed_regression(out: &Path) -> R<()> {
     for (v, target) in combined.into_iter().zip([a[0], 0.25, b[2]]) {
         assert!((v - target).abs() <= 0.01 * target, "{combined:?}");
     }
-    fs::write(out.join("solar.json"), serde_json::to_vec_pretty(&json!({"solar":solar,"combined":combined}))?)?;
+    // A disk centred on the horizon still illuminates the receiver.
+    // Integrate the positive cosine on half the cap, divided by pi.
+    let mut horizon = disk.clone();
+    horizon["direction"] = json!([1., 0., 0.]);
+    let grazing = sample("sun-grazing", 9, json!({"sun":horizon}))?;
+    let expected = (std::f64::consts::FRAC_PI_6 - 3.0_f64.sqrt() / 4.0) / std::f64::consts::PI;
+    assert!((grazing[1] - expected).abs() < 0.01 * expected, "{grazing:?} vs {expected}");
+    // Smallest legal radius. A million units of radiance should yield
+    // almost exactly one, even when 1-cos(r) loses precision in f32.
+    let mut tiny = disk;
+    tiny["angular_radius_rad"] = json!(0.001);
+    tiny["radiance"] = json!([0., 1.0e6, 0.]);
+    let narrow = sample("sun-narrow", 10, json!({"sun":tiny}))?;
+    assert!((narrow[1] - 1.).abs() < 0.00001, "{narrow:?}");
+    fs::write(out.join("solar.json"), serde_json::to_vec_pretty(&json!({"solar":solar,"combined":combined,"grazing":grazing,"narrow":narrow}))?)?;
     fs::write(out.join("directions.json"), serde_json::to_vec_pretty(&json!({"pair":pair,"all":all,"eight":full,"reference":reference}))?)?;
     fs::write(out.join("mixed.json"), serde_json::to_vec_pretty(&json!({"directional":a,"panel":b,"mixed":both}))?)?;
     Ok(())
