@@ -740,6 +740,19 @@ impl Camera {
         let (x, y, z) = (c[0] / c[3], c[1] / c[3], c[2] / c[3]);
         (c[3] > 0.0).then_some(((x + 1.0) * 0.5 * w, (1.0 - y) * 0.5 * h, z))
     }
+    /// Signed axial depth in world units, measured from the camera eye.
+    pub fn axial_depth(&self, point: Vec3) -> f64 {
+        (self.eye() - point).dot(self.back())
+    }
+
+    /// Recover a position from a linear depth guide. The orthographic picking
+    /// ray starts behind the eye plane, so account for its initial depth.
+    pub fn at_axial_depth(&self, x: f64, y: f64, w: f64, h: f64, depth: f64) -> Option<Vec3> {
+        let (origin, dir) = self.ray(x, y, w, h);
+        let cosine = -dir.dot(self.back());
+        (depth.is_finite() && depth > 0.0 && cosine > 0.0).then(|| origin + dir * ((depth - self.axial_depth(origin)) / cosine))
+    }
+
     /// Picking ray through pixel (x, y): origin and unit direction.
     pub fn ray(&self, x: f64, y: f64, w: f64, h: f64) -> (Vec3, Vec3) {
         let (r, u, b) = self.basis();
@@ -1558,6 +1571,17 @@ mod tests {
             previous = remaining;
         }
         assert_eq!(reverse.sample(0.35 + reverse.duration), (from, true));
+    }
+
+    #[test]
+    fn linear_depth_round_trips_both_camera_projections() {
+        for fov in [0.0, 0.8] {
+            let c = Camera { target: Vec3::new(1.0, 2.0, 3.0), distance: 50.0, fov, ..Default::default() };
+            let p = c.at_axial_depth(135.5, 270.5, 800.0, 600.0, 42.0).unwrap();
+            let (x, y, _) = c.to_screen(p, 800.0, 600.0, 10.0).unwrap();
+            assert!((x - 135.5).abs() < 1e-6 && (y - 270.5).abs() < 1e-6);
+            assert!((c.axial_depth(p) - 42.0).abs() < 1e-6);
+        }
     }
 
     #[test]
