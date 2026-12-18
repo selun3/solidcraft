@@ -14,7 +14,8 @@ struct Camera {
     optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
-    optical_upper: vec4<u32>, // high straight-shadow slots; remaining reserved
+    optical_upper: vec4<u32>, // high shadow slots, placement, nesting, extra directional count
+    extra_suns: array<vec4<f32>,14>, // direction and RGB pairs
 
 };
 const HDR_ENABLED: bool = false;
@@ -1644,7 +1645,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     ray.o=vec4(to_scene,ray.o.w);
     let count=u32(camera.back.w);
     let hdr_diffuse=HDR_ENABLED && ggx==0.0;
-    let directional=any(camera.sun_rgb.xyz>vec3<f32>(0));
+    let directional=camera.optical_upper.w>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
     let analytic=count>0u || directional;
     // One shadow slot per vertex. Split analytic proposals evenly only
     // when both families exist. Keep panel selection and BSDF streams intact.
@@ -1741,23 +1742,38 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     } else {
-        let cos_sun=max(0.0,dot(n,camera.sun.xyz));
-        if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
-            ray.shadow_segment=vec4(camera.sun.xyz,FAR);
+        var sun_dir=camera.sun.xyz;
+        var sun_power=camera.sun_rgb.xyz;
+        if camera.optical_upper.w>0u {
+            // Independent selection within the directional family. Its
+            // reciprocal PMF is separate from the finite and HDR choices.
+            let sources=camera.optical_upper.w+1u;
+            let u=f32(hash32(ray.state.x ^ 0x53554e53u)>>8u)/16777216.0;
+            let slot=min(u32(u*f32(sources)),sources-1u);
+            if slot>0u {
+                let base=2u*(slot-1u);
+                sun_dir=camera.extra_suns[base].xyz;
+                sun_power=camera.extra_suns[base+1u].xyz;
+            }
+            sun_power*=f32(sources);
+        }
+        let cos_sun=max(0.0,dot(n,sun_dir));
+        if cos_sun>0.0 && (!use_normals || dot(ng,sun_dir)>0.0) && any(sun_power>vec3<f32>(0)) {
+            ray.shadow_segment=vec4(sun_dir,FAR);
             if aged {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*evaluate_weathered(ggx_frame,v,camera.sun.xyz,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
+                ray.shadow=vec4(incoming_weight*sun_power*evaluate_weathered(ggx_frame,v,sun_dir,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
             } else if opaque_coat {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_coated_opaque(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,t.glass.xyz,ms_blend),0);
+                ray.shadow=vec4(incoming_weight*sun_power*eval_coated_opaque(ggx_frame,v,sun_dir,albedo,dielectric_f0,t.glass.xyz,ms_blend),0);
             } else if opaque_dielectric {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_opaque_dielectric(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0),0);
+                ray.shadow=vec4(incoming_weight*sun_power*eval_opaque_dielectric(ggx_frame,v,sun_dir,albedo,dielectric_f0),0);
             } else if mixed_metal {
                 let diffuse=albedo*(cos_sun/PI);
-                let specular=eval_conductor(ggx_frame,v,camera.sun.xyz,albedo)+ggx_multiple(ggx_frame,v,camera.sun.xyz,albedo,ms_blend);
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*mix(diffuse,specular,metallic),0);
+                let specular=eval_conductor(ggx_frame,v,sun_dir,albedo)+ggx_multiple(ggx_frame,v,sun_dir,albedo,ms_blend);
+                ray.shadow=vec4(incoming_weight*sun_power*mix(diffuse,specular,metallic),0);
             } else if ggx>0.0 {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*(eval_conductor(ggx_frame,v,camera.sun.xyz,albedo)+ggx_multiple(ggx_frame,v,camera.sun.xyz,albedo,ms_blend)),0);
+                ray.shadow=vec4(incoming_weight*sun_power*(eval_conductor(ggx_frame,v,sun_dir,albedo)+ggx_multiple(ggx_frame,v,sun_dir,albedo,ms_blend)),0);
             } else {
-                ray.shadow=vec4(ray.weight.xyz*camera.sun_rgb.xyz*(cos_sun/PI),0);
+                ray.shadow=vec4(ray.weight.xyz*sun_power*(cos_sun/PI),0);
             }
             ray.state.z=1u;
         }

@@ -89,6 +89,21 @@ fn mixed_regression(out: &Path) -> R<()> {
         let expected = a[c] + b[c];
         assert!((both[c] - expected).abs() < 0.01 * expected, "{a:?} + {b:?} vs {both:?}");
     }
+    let green = json!({"direction":[0.,3.,4.],"color":[0.,1.,0.],"intensity":1.0});
+    let dual = json!([red[0], green]);
+    let pair = sample("pair", 4, json!({"directional_lights":dual}))?;
+    let all = sample("all", 5, json!({"directional_lights":dual,"area_lights":blue}))?;
+    let mut eight = vec![red[0].clone(); 8];
+    eight[0]["intensity"] = json!(0.0);
+    eight[7] = green;
+    let full = sample("eight", 6, json!({"directional_lights":eight}))?;
+    let reference = [a[0], 0.8 * a[0], b[2]];
+    for (actual, expected) in [(pair, [reference[0], reference[1], 0.]), (all, reference), (full, [6. * a[0], reference[1], 0.])] {
+        for (v, target) in actual.into_iter().zip(expected) {
+            assert!((v - target).abs() <= 0.01 * target, "{actual:?} vs {expected:?}");
+        }
+    }
+    fs::write(out.join("directions.json"), serde_json::to_vec_pretty(&json!({"pair":pair,"all":all,"eight":full,"reference":reference}))?)?;
     fs::write(out.join("mixed.json"), serde_json::to_vec_pretty(&json!({"directional":a,"panel":b,"mixed":both}))?)?;
     Ok(())
 }
@@ -132,12 +147,7 @@ fn main() -> R<()> {
     render(&host, out, "mixed-directional", 8, &plane, &r, bad.clone(), n)?;
     let extra = bad["directional_lights"][0].clone();
     bad["directional_lights"] = json!([extra, extra]);
-    let cfg: JobOptions = serde_json::from_value(json!({"samples":8,"lighting":bad}))?;
-    let e = host
-        .prepare_submission(plane.clone(), r.clone(), cfg, None, CancelToken::default())
-        .err()
-        .ok_or("second hard directional silently ignored")?;
-    assert!(e.to_string().contains("at most one hard directional light"));
+    render(&host, out, "two-directionals", 9, &plane, &r, bad, n)?;
     let (target, camera) = fixture([0., 0., 90.], 180.)?;
     let mut both = rig.clone();
     both["environment"] = json!([0, 0, 0]);
@@ -151,7 +161,7 @@ fn main() -> R<()> {
     fs::write(
         out.join("proof.json"),
         serde_json::to_vec_pretty(&json!({"exact_original_lights":11,"receiver_fixture_only":true,
-    "samples_for_combined":n,"second_directional_refused":true}))?,
+    "samples_for_combined":n,"two_directionals_rendered":true}))?,
     )?;
     Ok(())
 }

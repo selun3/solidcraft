@@ -1942,8 +1942,8 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     let Some(s) = o.lighting else {
         return Ok((Studio { environment: [0.08; 3], lights: Vec::new(), glossy_direct_mis: false }, [0.0, 0.6, 0.8], [1.4; 3]));
     };
-    if s.sun.is_some() || s.directional_lights.iter().count() > 1 {
-        return Err(invalid("Penumbra supports at most one hard directional light alongside finite emitters and no sun disk"));
+    if s.sun.is_some() || s.directional_lights.iter().count() > 8 {
+        return Err(invalid("Penumbra supports at most eight hard directional lights alongside finite emitters and no sun disk"));
     }
     let mut lights = s
         .area_lights
@@ -2161,14 +2161,28 @@ fn camera_window_aspect(
     for value in aging.into_iter().flatten() {
         b.extend_from_slice(&value.to_le_bytes());
     }
+    // Keep the first directional in the original fast path. Extra slots
+    // are always present so tiled camera updates retain the same layout.
+    let rig = o.lighting.unwrap_or_default();
+    let extra = rig.directional_lights.iter().count().saturating_sub(1);
+    if extra > 7 {
+        return Err(invalid("Penumbra supports at most eight directional lights"));
+    }
     for value in [
         shadow_slots[1],
         u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),
         u32::from(glass.iter().any(|g| nested_parent(glass, g).is_some())),
-        0,
+        extra as u32,
     ] {
         b.extend_from_slice(&value.to_le_bytes());
     }
+    for light in rig.directional_lights.iter().skip(1) {
+        let [x, y, z] = light.direction;
+        let d = UnitVec3::new(Vec3::new(x, y, z)).ok_or_else(|| invalid("invalid directional light"))?;
+        vec4(&mut b, vec(d.vec()), 0.0);
+        vec4(&mut b, light.color.map(|c| (c * light.intensity) as f32), 0.0);
+    }
+    b.resize(b.len() + (7 - extra) * 32, 0);
     Ok(b)
 }
 
