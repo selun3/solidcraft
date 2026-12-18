@@ -1,6 +1,7 @@
 //! CPU-only witness: single traversal through a plane-parallel Cauchy dielectric.
 //! The fixed ray angle receives flat spectral power per nm; no radiance transport,
 //! coatings, reflected orders, or CIE color conversion are implied.
+use cad_geom::det::DetMath;
 const LO: f64 = 400.;
 const HI: f64 = 700.;
 const SENSOR: [(f64, f64); 3] = [(610., 65.), (540., 58.), (460., 58.)];
@@ -16,7 +17,7 @@ struct Slab {
 
 impl Slab {
     fn index(self, nm: f64) -> f64 {
-        self.a + self.b_um2 / (nm * 1e-3).powi(2)
+        self.a + self.b_um2 / (nm * 1e-3).det_powi(2)
     }
     fn valid(self) -> bool {
         [self.a, self.b_um2, self.depth, self.exterior_sin, self.absorption].into_iter().all(f64::is_finite)
@@ -40,9 +41,9 @@ impl Slab {
         let ci = k / n;
         let rs = (co - k) / (co + k);
         let rp = (n * co - ci) / (n * co + ci);
-        let unpolarized = 0.5 * ((1. - rs * rs).powi(2) + (1. - rp * rp).powi(2));
+        let unpolarized = 0.5 * ((1. - rs * rs).det_powi(2) + (1. - rp * rp).det_powi(2));
         let shift = self.depth * (s / k);
-        let power = unpolarized * (-self.absorption * (self.depth / ci)).exp();
+        let power = unpolarized * (-self.absorption * (self.depth / ci)).det_exp();
         (shift.is_finite() && (0. ..=1.).contains(&power)).then_some((shift, power))
     }
     /// Analytic preimage of a slit in the emitter-parallel sensor plane, clipped
@@ -62,7 +63,7 @@ impl Slab {
             return None;
         }
         let invert = |x: f64| {
-            let n = (self.depth * self.exterior_sin / x).hypot(self.exterior_sin);
+            let n = (self.depth * self.exterior_sin / x).det_hypot(self.exterior_sin);
             let d = n - self.a;
             (1e3 * (self.b_um2 / d).sqrt()).clamp(LO, HI)
         };
@@ -76,7 +77,7 @@ fn tent(nm: f64, center: f64, half: f64) -> f64 {
 }
 fn primitive(x: f64, c: f64, h: f64) -> f64 {
     let v = ((x - c) / h).clamp(-1., 1.);
-    if v < 0. { 0.5 * h * (1. + v).powi(2) } else { h * (1. - 0.5 * (1. - v).powi(2)) }
+    if v < 0. { 0.5 * h * (1. + v).det_powi(2) } else { h * (1. - 0.5 * (1. - v).det_powi(2)) }
 }
 fn hash(mut k: u64) -> u64 {
     k = k.wrapping_add(0x9e3779b97f4a7c15);
@@ -85,7 +86,7 @@ fn hash(mut k: u64) -> u64 {
     k ^ (k >> 31)
 }
 fn unit(k: u64) -> f64 {
-    (hash(k) >> 11) as f64 * 2f64.powi(-53)
+    (hash(k) >> 11) as f64 * 2f64.det_powi(-53)
 }
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
@@ -114,11 +115,12 @@ fn estimate(slab: Slab, slit: [f64; 2], n: u32, seed: u64) -> [f64; 3] {
     let mut sum = [0.; 3];
     for i in 0..n {
         let (nm, pdf) = wavelength(seed, 0, 0, i, n);
-        if let Some((x, power)) = slab.shift_and_power(nm) {
-            if slit[0] <= x && x <= slit[1] {
-                for (acc, (c, h)) in sum.iter_mut().zip(SENSOR) {
-                    *acc += power * tent(nm, c, h) / pdf;
-                }
+        if let Some((x, power)) = slab.shift_and_power(nm)
+            && slit[0] <= x
+            && x <= slit[1]
+        {
+            for (acc, (c, h)) in sum.iter_mut().zip(SENSOR) {
+                *acc += power * tent(nm, c, h) / pdf;
             }
         }
     }
@@ -160,7 +162,7 @@ fn oracle(slab: Slab, slit: [f64; 2], steps: u32) -> [f64; 3] {
         integral
     })
 }
-const DISC: Slab = Slab { a: 1.49, b_um2: 0.006, depth: 20., exterior_sin: 0.707_106_781_186_547_6, absorption: 0.007 };
+const DISC: Slab = Slab { a: 1.49, b_um2: 0.006, depth: 20., exterior_sin: std::f64::consts::FRAC_1_SQRT_2, absorption: 0.007 };
 fn slit_for(s: Slab, band: [f64; 2]) -> [f64; 2] {
     band.map(|w| s.shift_and_power(w).unwrap().0)
 }
@@ -168,7 +170,8 @@ fn fixture(band: [f64; 2], n: u32) -> ([f64; 3], f64) {
     let aperture = slit_for(DISC, band);
     let ref_ = oracle(DISC, aperture, 512);
     let energy = ref_.iter().map(|x| x * x).sum::<f64>();
-    let error = (0..128).map(|seed| estimate(DISC, aperture, n, seed).into_iter().zip(ref_).map(|(x, y)| (x - y).powi(2)).sum::<f64>()).sum::<f64>();
+    let error =
+        (0..128).map(|seed| estimate(DISC, aperture, n, seed).into_iter().zip(ref_).map(|(x, y)| (x - y).det_powi(2)).sum::<f64>()).sum::<f64>();
     (ref_, (error / (128. * energy)).sqrt())
 }
 #[cfg(test)]
@@ -191,7 +194,7 @@ mod tests {
     #[test]
     fn constant_normal_incidence_matches_fresnel_beer_and_sensor_area() {
         let s = Slab { a: 1.5, b_um2: 0., depth: 2., exterior_sin: 0., absorption: 0.1 };
-        let power = 0.96_f64.powi(2) * (-0.2_f64).exp();
+        let power = 0.96_f64.det_powi(2) * (-0.2_f64).det_exp();
         assert!((s.shift_and_power(550.).unwrap().1 - power).abs() < 2e-15);
         let expected = SENSOR.map(|(_, h)| power * h);
         for (x, y) in oracle(s, [-0.1, 0.1], 64).into_iter().zip(expected) {
