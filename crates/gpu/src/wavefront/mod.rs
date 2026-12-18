@@ -1942,11 +1942,8 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     let Some(s) = o.lighting else {
         return Ok((Studio { environment: [0.08; 3], lights: Vec::new(), glossy_direct_mis: false }, [0.0, 0.6, 0.8], [1.4; 3]));
     };
-    if s.sun.is_some()
-        || s.directional_lights.iter().count() > 1
-        || (s.directional_lights.iter().next().is_some() && (s.area_lights.iter().next().is_some() || !s.punctual_lights.is_empty()))
-    {
-        return Err(invalid("Penumbra supports mixed rectangle/point/spot light rigs or one separate hard directional light; no sun disk"));
+    if s.sun.is_some() || s.directional_lights.iter().count() > 1 {
+        return Err(invalid("Penumbra supports at most one hard directional light alongside finite emitters and no sun disk"));
     }
     let mut lights = s
         .area_lights

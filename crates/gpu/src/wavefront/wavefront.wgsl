@@ -1644,7 +1644,12 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     ray.o=vec4(to_scene,ray.o.w);
     let count=u32(camera.back.w);
     let hdr_diffuse=HDR_ENABLED && ggx==0.0;
-    let analytic=count>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
+    let directional=any(camera.sun_rgb.xyz>vec3<f32>(0));
+    let analytic=count>0u || directional;
+    // One shadow slot per vertex. Split analytic proposals evenly only
+    // when both families exist. Keep panel selection and BSDF streams intact.
+    let mixed_sources=count>0u && directional;
+    let choose_finite=count>0u && (!directional || (hash32(ray.state.x ^ 0x4d495845u) & 1u)==0u);
     var hdri_rng=hash32(ray.state.x ^ 0x48445249u);
     let sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
     let inv_source=select(1.0,2.0,hdr_diffuse && analytic);
@@ -1656,7 +1661,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.shadow=vec4(ray.weight.xyz*pick.radiance*(inv_source*c/(PI*pick.pdf)),0);
             ray.state.z=1u;
         }
-    } else if count>0u {
+    } else if choose_finite {
         // Independent PCG stream; transport dimensions and the legacy branch are unchanged.
         var direct_rng=hash32(ray.state.x ^ 0x4c494748u);
         let draw=random(&direct_rng);
@@ -1757,7 +1762,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.state.z=1u;
         }
     }
-    if hdr_diffuse && !sample_map && ray.state.z==1u {ray.shadow=vec4(ray.shadow.xyz*inv_source,0);}
+    if (hdr_diffuse || mixed_sources) && !sample_map && ray.state.z==1u {
+        ray.shadow=vec4(ray.shadow.xyz*(inv_source*select(1.0,2.0,mixed_sources)),0);
+    }
     var rng=ray.state.x;
     var sample_conductor=select(ggx>0.0,metallic==1.0,aged);
     if mixed_metal {

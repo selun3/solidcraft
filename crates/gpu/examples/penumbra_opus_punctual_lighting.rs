@@ -96,12 +96,15 @@ fn main() -> R<()> {
     render(&host, out, "near-cutoff", 4, &plane, &r, directs(point(10., 20., none)), 8)?;
     let mut bad = rig.clone();
     bad["directional_lights"] = json!([{"direction":[0.0,0.6,0.8],"color":[1.,1.,1.],"intensity":1.0}]);
+    render(&host, out, "mixed-directional", 8, &plane, &r, bad.clone(), n)?;
+    let extra = bad["directional_lights"][0].clone();
+    bad["directional_lights"] = json!([extra, extra]);
     let cfg: JobOptions = serde_json::from_value(json!({"samples":8,"lighting":bad}))?;
     let e = host
         .prepare_submission(plane.clone(), r.clone(), cfg, None, CancelToken::default())
         .err()
-        .ok_or("mixed hard directional silently ignored")?;
-    assert!(e.to_string().contains("one separate hard directional light"));
+        .ok_or("second hard directional silently ignored")?;
+    assert!(e.to_string().contains("at most one hard directional light"));
     let (target, camera) = fixture([0., 0., 90.], 180.)?;
     let mut both = rig.clone();
     both["environment"] = json!([0, 0, 0]);
@@ -115,7 +118,7 @@ fn main() -> R<()> {
     fs::write(
         out.join("proof.json"),
         serde_json::to_vec_pretty(&json!({"exact_original_lights":11,"receiver_fixture_only":true,
-    "samples_for_combined":n,"unmixed_directional_refused":true}))?,
+    "samples_for_combined":n,"second_directional_refused":true}))?,
     )?;
     Ok(())
 }
