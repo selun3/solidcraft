@@ -63,9 +63,42 @@ fn full_preflight(input: &Path, shot: &str, out: &Path, tiled: bool) -> R<()> {
     std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(&result)?)?;
     Ok(())
 }
+#[path = "support/penumbra_linear.rs"]
+mod linear;
+
+// The two isolated controls carry disjoint spectra. Compare scene-linear
+// radiance before exposure, so choosing only one branch or forgetting its
+// inverse probability cannot pass by producing a bright but biased image.
+fn mixed_regression(out: &Path) -> R<()> {
+    fs::create_dir(out)?;
+    let host = wavefront::strict_automatic_host()?;
+    let (scene, camera) = fixture([0.; 3], 36.)?;
+    let red = json!([{"direction":[0.,0.,1.],"color":[1.,0.,0.],"intensity":1.0}]);
+    let blue = json!([{"center":[0.,0.,35.],"u":[12.,0.,0.],"v":[0.,-12.,0.],"radiance":[0.,0.,3.]}]);
+    let sample = |name: &str, id: u64, rig: Value| -> R<[f64; 3]> {
+        render(&host, out, name, id, &scene, &camera, rig, 128)?;
+        let rgb = linear::mean_rgb(&fs::read(out.join(format!("{name}.exr")))?, 96, 96);
+        assert!(rgb.iter().all(|v| v.is_finite() && *v >= 0.0));
+        Ok(rgb)
+    };
+    let a = sample("directional", 1, json!({"directional_lights":red}))?;
+    let b = sample("panel", 2, json!({"area_lights":blue}))?;
+    let both = sample("mixed", 3, json!({"directional_lights":red,"area_lights":blue}))?;
+    assert!(a[0] > 0.0 && b[2] > 0.0 && a[2] == 0.0 && b[0] == 0.0 && both[1] == 0.0);
+    for c in [0, 2] {
+        let expected = a[c] + b[c];
+        assert!((both[c] - expected).abs() < 0.01 * expected, "{a:?} + {b:?} vs {both:?}");
+    }
+    fs::write(out.join("mixed.json"), serde_json::to_vec_pretty(&json!({"directional":a,"panel":b,"mixed":both}))?)?;
+    Ok(())
+}
+
 fn main() -> R<()> {
     solidcraft_engine_app::install();
     let a = std::env::args_os().collect::<Vec<_>>();
+    if a.len() == 3 && a[1] == "--mixed-regression" {
+        return mixed_regression(Path::new(&a[2]));
+    }
     if a.len() == 5 && (a[1] == "--full-preflight" || a[1] == "--full-preflight-tiled") {
         return full_preflight(Path::new(&a[2]), a[3].to_str().ok_or("invalid shot name")?, Path::new(&a[4]), a[1] == "--full-preflight-tiled");
     }
