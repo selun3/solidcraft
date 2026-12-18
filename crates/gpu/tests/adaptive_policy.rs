@@ -2,6 +2,7 @@
 mod adaptive_policy;
 
 use adaptive_policy::{Pilot, Policy, PolicyError, Region, Risk};
+use cad_geom::det::DetMath;
 
 fn policy() -> Policy {
     Policy::new(4, 8, 1024, 0.1, 0.01, 0.05, 0.01, 0.01).unwrap()
@@ -28,8 +29,8 @@ fn rare_floor_and_unknown_do_not_need_a_pilot_hit() {
     let b = p.freeze([5, 3], region(0, 0, 5, 3), &summaries).unwrap();
     let counts = b.counts();
     assert_eq!(counts, &[459, 459, 459, 1020, 1020, 459, 459, 459, 1020, 1020, 459, 459, 459, 1020, 1020]);
-    assert!(0.99_f64.powi(459) <= 0.01);
-    assert!(0.99_f64.powi(458) > 0.01);
+    assert!(0.99_f64.det_powi(459) <= 0.01);
+    assert!(0.99_f64.det_powi(458) > 0.01);
     assert!(Policy::new(4, 8, 462, 0.1, 0.01, 0.05, 0.01, 0.01).is_err());
 }
 

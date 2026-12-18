@@ -1,4 +1,5 @@
 //! Native desktop recovery witness. Strict controls remain independent.
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_geom::{Aabb3, Mesh, MeshGeom};
 use solidcraft_gpu::wavefront;
@@ -100,7 +101,7 @@ fn shadow_witness(host: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
     let tinted = center(&tinted, 32, 32);
     for ((a, b), tau) in clear.into_iter().zip(tinted).zip([1.0_f32, 0.4, 0.2]) {
         assert!(a > 0.0 && b > 0.0, "unexpected black receiver: {a} {b}");
-        let expected = (1.0 - 0.04) / (1.0 + 0.04) * (-tau).exp();
+        let expected = (1.0 - 0.04) / (1.0 + 0.04) * (-tau).det_exp();
         assert!((b / a - expected).abs() < 2e-5, "sheet shadow factor {} != {expected}", b / a);
     }
     println!("scale {scale}: colored sheet shadow matches analytic Fresnel/Beer factor");
@@ -109,7 +110,7 @@ fn shadow_witness(host: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
 fn nested_witness(host: &ImageHost, strict: &ImageHost, serial: &mut u64, scale: u32) -> R<()> {
     let req: ImageRequest = serde_json::from_value(json!({
         "width":32,"height":32,"background":[0,0,0],"transparent_background":false,
-        "camera":{"target":[0,0,0],"yaw":0.0,"pitch":1.5707963267948966,"distance":40.0,"fov":0.05}
+        "camera":{"target":[0,0,0],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,"distance":40.0,"fov":0.05}
     }))?;
     let opt: JobOptions = serde_json::from_value(json!({
         "samples":8,"seed":37,"max_depth":8,"linear_exr":true,
@@ -135,8 +136,8 @@ fn nested_witness(host: &ImageHost, strict: &ImageHost, serial: &mut u64, scale:
     let (_, both) = render(host, *serial, nested, &req, opt)?;
     let (a, b) = (center(&only_outer, 32, 32), center(&both, 32, 32));
     for k in 0..3 {
-        let expected_outer = (-8.0 * tau_outer[k]).exp() as f32;
-        let expected_nested = (-4.0 * (tau_outer[k] + tau_inner[k])).exp() as f32;
+        let expected_outer = (-8.0 * tau_outer[k]).det_exp() as f32;
+        let expected_nested = (-4.0 * (tau_outer[k] + tau_inner[k])).det_exp() as f32;
         assert!((a[k] - expected_outer).abs() < 2e-4, "outer channel {}: {} != {}", k, a[k], expected_outer);
         assert!((b[k] - expected_nested).abs() < 2e-4, "nested channel {}: {} != {}", k, b[k], expected_nested);
     }
@@ -157,19 +158,19 @@ fn layered_reference(indices: [f64; 5], extinction: [f64; 5], momentum: f64, lay
     let next = (layer as i32 + direction) as usize;
     let ni = indices[layer];
     let nt = indices[next];
-    let ci = (1.0 - (momentum / ni).powi(2)).sqrt();
+    let ci = (1.0 - (momentum / ni).det_powi(2)).sqrt();
     let distance = [0.0, 2.0, 4.0, 2.0, 0.0][layer] / ci;
-    let attenuation = (-distance * extinction[layer]).exp();
+    let attenuation = (-distance * extinction[layer]).det_exp();
     if momentum >= nt {
         return attenuation * layered_reference(indices, extinction, momentum, layer, -direction, depth - 1);
     }
-    let ct = (1.0 - (momentum / nt).powi(2)).sqrt();
+    let ct = (1.0 - (momentum / nt).det_powi(2)).sqrt();
     let rs = (ni * ci - nt * ct) / (ni * ci + nt * ct);
     let rp = (nt * ci - ni * ct) / (nt * ci + ni * ct);
     let reflectance = 0.5 * (rs * rs + rp * rp);
     attenuation
         * (reflectance * layered_reference(indices, extinction, momentum, layer, -direction, depth - 1)
-            + (1.0 - reflectance) * (ni / nt).powi(2) * layered_reference(indices, extinction, momentum, next, direction, depth - 1))
+            + (1.0 - reflectance) * (ni / nt).det_powi(2) * layered_reference(indices, extinction, momentum, next, direction, depth - 1))
 }
 
 #[test]
@@ -178,7 +179,7 @@ fn normal_oblique_and_tir_reference() {
     let tau = [0.0, 0.07, 0.2, 0.07, 0.0];
     let normal = layered_reference(n, tau, 0.0, 0, 1, 15);
     assert!((normal - 0.3691305815762256).abs() < 1e-12);
-    let oblique = layered_reference(n, tau, 0.35_f64.sin(), 0, 1, 15);
+    let oblique = layered_reference(n, tau, 0.35_f64.det_sin(), 0, 1, 15);
     assert!((oblique - 0.3642474170713081).abs() < 1e-12);
     // A ray starting inside the central layer with tangential momentum
     // above both adjacent IORs remains trapped in this reference model.
@@ -264,7 +265,7 @@ fn nested_ior_witness(host: &ImageHost, serial: &mut u64, scale: u32, retained: 
     let (_, exr) = render(host, *serial, scene(vec![outer, inner]), &req, JobOptions { supersampling: scale, ..opt })?;
     let got = mean_rgb(&exr, 32, 32);
     let expected = std::array::from_fn::<_, 3, _>(|k| {
-        layered_reference([1.0, 1.5, 2.4, 1.5, 1.0], [0.0, outer_tau[k], inner_tau[k], outer_tau[k], 0.0], angle.sin(), 0, 1, 15)
+        layered_reference([1.0, 1.5, 2.4, 1.5, 1.0], [0.0, outer_tau[k], inner_tau[k], outer_tau[k], 0.0], angle.det_sin(), 0, 1, 15)
     });
     println!("scale {scale}: unequal-IOR nested retained={retained} oblique={oblique} mean {got:?}, path enumeration {expected:?}");
     for k in 0..3 {
@@ -282,7 +283,7 @@ fn contact_sequence(host: &ImageHost, serial: &mut u64, req: &ImageRequest, opt:
     for z in offsets {
         let mut glass = cube("Moving glass", 0.0);
         for p in &mut Arc::make_mut(&mut glass.mesh).positions {
-            *p = *p + Vec3::new(0.0, 0.0, z);
+            *p += Vec3::new(0.0, 0.0, z);
         }
         *serial += 1;
         frames.push(render(host, *serial, scene(vec![metal.clone(), glass]), req, opt)?);
