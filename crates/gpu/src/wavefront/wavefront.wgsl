@@ -1603,7 +1603,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;
     }
-    let use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
+    var use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
     var n=surface_normal(t,ray.hit.xyz,ng,ray.d.xyz,back);
     let incoming_weight=ray.weight.xyz;
     var ggx=t.b.w;

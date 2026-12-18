@@ -1906,7 +1906,10 @@ fn progressive_image_controls_route_to_the_registered_host() {
 
     h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
     let job = h.app.render_workspace.view.job.unwrap();
-    let handle = h.app.session.render_job_handle(job).unwrap();
+    let handle = h.app.session.render_job_handle(job).unwrap_or_else(|err| {
+        let status = h.app.session.execute("render.status", &json!({"job":job})).map(|s| s["error"].clone());
+        panic!("Render handle unavailable: {err:?}, terminal status: {status:?}");
+    });
     // The first mapped render compiles a separate pipeline on a cold Vulkan cache.
     // Allow the GPU host's setup budget, then keep the short deadline after preparation.
     let submitted = Instant::now();
