@@ -46,7 +46,7 @@ impl Run {
         let d = &self.gpu.device;
         let allocation = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
-        let init = |contents, usage| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage });
+        let init = |contents: &[u8], usage| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage });
         let empty = |size, usage| d.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
         let cam = init(camera, B::UNIFORM);
         let guides = empty(bytes * 6, B::STORAGE);
