@@ -1501,7 +1501,18 @@ fn prepare_progressive(
         refraction,
         dielectric_boundaries,
         coats: (!coats.is_empty()).then(|| retyped(command, &coats)).transpose()?,
-        denoising: options.denoise.then(|| denoising_reply(command, &options.denoise_settings, options.denoise_diagnostics, false)).transpose()?,
+        denoising: if options.denoise {
+            let mut report = denoising_reply(command, &options.denoise_settings, options.denoise_diagnostics, false)?;
+            if resolved.executor.as_str() == v2 {
+                report.backend = Some("penumbra_gpu");
+                report.optical_policy = "opaque primary surfaces only, no reflected or transmitted endpoint guides";
+                report.bypass = "background and partial coverage";
+                report.limitation = "default pinhole denoise only, no texture maps, transmission or subsurface transport";
+            }
+            Some(report)
+        } else {
+            None
+        },
         param_warnings: Vec::new(),
     };
     let indirect_clamp = options.clamp_indirect.map(|limit| IndirectClamp {
