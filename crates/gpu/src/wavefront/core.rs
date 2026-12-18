@@ -1246,3 +1246,14 @@ mod tiled_diagnostic_tests {
         assert!(p.contains("output pixel (781, 386)"));
     }
 }
+
+#[test]
+fn penumbra_final_shader_variants_validate_without_a_device() {
+    let textured = super::textured::shader(SHADER).unwrap();
+    assert_ne!(textured, SHADER);
+    for source in [SHADER, textured.as_str()] {
+        let source = &[source, "\n", aging_program().unwrap(), include_str!("aging_wavefront.wgsl")].concat();
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+    }
+}
