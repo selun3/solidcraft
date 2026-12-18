@@ -701,7 +701,7 @@ pub fn penumbra_setup(mut setup: RenderSetup) -> Result<RenderSetup, String> {
             denoise_diagnostics: c.denoise_diagnostics,
             supersampling: c.supersampling,
             lens: c.lens,
-            environment: c.sky.clone(),
+            environment: c.sky,
             lighting: Some(StudioLighting { environment: c.environment.map_or([0.; 3], |e| e.color.map(|v| v * e.intensity)), ..Default::default() }),
             finishing: output.finishing,
             backdrop: output.backdrop,
