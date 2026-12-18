@@ -8,7 +8,7 @@ Audit bases: quality #18 at 37c073c91cb991f10c9f560b188d2ba20e4903c2 and install
 | Native GPU still, GPU shots and GPU batch on #18 | image_request built typed or runtime settings for gpu-path. | Pin the request to wavefront_v2 after lighting filters. Keep the viewport adapter, use a separate compute device. No RT feature required. |
 | Animate MP4 in installed Selune | animation_video.rs registers the shared host on a pose scratch session, sets wavefront_v2, waits for completion and encodes. | Source inspection only. Confirm executor per frame and verify motion before release. Not present on isolated #18. |
 | CLI render | Typed gpu_path and --progressive opened the old tracer. CPU and raster setups used a CPU host. | GPU branch registers Penumbra only. Verify resolution and completed executor before writing. Legacy CPU and raster jobs still explicit compatibility work. No standalone MP4 entry found in the inspected CLI. |
-| Headless MCP and direct JSON | --render-gpu installs gpu-path, bridge uses the running session. Engine filters out Wavefront without an explicit request. | Separate compatibility migration still needed. |
+| Headless MCP and direct JSON | --render-gpu installs gpu-path, bridge uses the running session. Engine filters out Wavefront without an explicit request. | Headless --render-gpu now registers Penumbra. Direct progressive requests pin it when registered. A bridged app still depends on its installed host. |
 | Export of completed still | render.export writes an existing result. Regrade uses the retained master. | Preserve previous output and provenance. Do not count regrade as a new Penumbra render. |
 
 ### Retirement gates
