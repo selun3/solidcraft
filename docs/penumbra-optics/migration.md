@@ -19,3 +19,20 @@ Audit bases: quality #18 at 37c073c91cb991f10c9f560b188d2ba20e4903c2 and install
 * Penumbra is wavefront-v2-experimental. Whole and tiled are internal layouts. An unsupported request is a failure, even when another executor could produce a PNG.
 
 Do not remove the legacy implementations, promote the installed build or treat an untested consumer as covered by this slice.
+
+### Polished glass regression
+
+![Geometric shading on the left and guarded CAD normals on the right](polished-cad.png)
+
+Use the unchanged private glass setup at 3200 × 2000, 320 spp, depth 12.
+Keep the saved camera, lights, seed and output transform. Run the entire image.
+The first failure observed at (2414,588), sample index 116, was followed
+by another at (836,426) when smooth refraction used only incident grazing
+to select the origin correction. Check both pixels and inspect transmitted
+edges across both spheres. A successful export alone missed visible bands
+in 06bae846fa66e60d50fbb5856a919870aea53d55. Require the wavefront executor
+in the receipt and finite linear RGB in EXR. Compare absolute differences
+in decoded 8-bit RGB against the original gallery reference, which is a
+visual baseline, not a physical oracle. On 57e27f60124b06abecea306474ee5c005dd25883
+the mean changed from 3.996 to 2.553 and the 99th percentile from 66 to 13.
+These are observations for this image only.
