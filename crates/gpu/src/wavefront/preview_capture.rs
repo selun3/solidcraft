@@ -184,7 +184,6 @@ pub fn capture_temporal_matte_pair(
     mut options: JobOptions,
     cancel: &CancelToken,
 ) -> Result<MatchedTemporalMattePair> {
-    use solidcraft_geom::Vec3Geom;
     use solidcraft_render::denoise_guard::temporal::{PreviousProjection, TemporalFrame, TemporalGuide, reconstruct};
     if current.width != previous.width
         || current.height != previous.height
