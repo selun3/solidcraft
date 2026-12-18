@@ -103,6 +103,16 @@ fn mixed_regression(out: &Path) -> R<()> {
             assert!((v - target).abs() <= 0.01 * target, "{actual:?} vs {expected:?}");
         }
     }
+    // A normal-facing Lambert receiver under a uniform solar disk
+    // integrates to radiance * sin(radius)^2. At pi/6 this is exactly 1/4.
+    let disk = json!({"direction":[0.,0.,1.],"radiance":[0.,1.,0.],"angular_radius_rad":std::f64::consts::FRAC_PI_6});
+    let solar = sample("sun", 7, json!({"sun":disk}))?;
+    let combined = sample("sun-mixed", 8, json!({"sun":disk,"directional_lights":red,"area_lights":blue}))?;
+    assert!(solar[0] == 0. && solar[2] == 0. && (solar[1] - 0.25).abs() < 0.0025, "{solar:?}");
+    for (v, target) in combined.into_iter().zip([a[0], 0.25, b[2]]) {
+        assert!((v - target).abs() <= 0.01 * target, "{combined:?}");
+    }
+    fs::write(out.join("solar.json"), serde_json::to_vec_pretty(&json!({"solar":solar,"combined":combined}))?)?;
     fs::write(out.join("directions.json"), serde_json::to_vec_pretty(&json!({"pair":pair,"all":all,"eight":full,"reference":reference}))?)?;
     fs::write(out.join("mixed.json"), serde_json::to_vec_pretty(&json!({"directional":a,"panel":b,"mixed":both}))?)?;
     Ok(())

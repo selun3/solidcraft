@@ -1942,9 +1942,7 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     let Some(s) = o.lighting else {
         return Ok((Studio { environment: [0.08; 3], lights: Vec::new(), glossy_direct_mis: false }, [0.0, 0.6, 0.8], [1.4; 3]));
     };
-    if s.sun.is_some() || s.directional_lights.iter().count() > 8 {
-        return Err(invalid("Penumbra supports at most eight hard directional lights alongside finite emitters and no sun disk"));
-    }
+    s.validate()?;
     let mut lights = s
         .area_lights
         .iter()
@@ -1984,7 +1982,9 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     if lights.len() > core::LIGHT_CAP {
         return Err(invalid("Penumbra supports at most 16 finite emitters"));
     }
-    let (direction, rgb) = if let Some(l) = s.directional_lights.iter().next() {
+    let (direction, rgb) = if let Some(disk) = s.sun {
+        (vec(disk.direction()), disk.radiance.map(|v| v as f32))
+    } else if let Some(l) = s.directional_lights.iter().next() {
         let d = UnitVec3::new(Vec3::new(l.direction[0], l.direction[1], l.direction[2])).ok_or_else(|| invalid("invalid directional light"))?;
         (vec(d.vec()), l.color.map(|c| (c * l.intensity) as f32))
     } else {
@@ -2164,7 +2164,10 @@ fn camera_window_aspect(
     // Keep the first directional in the original fast path. Extra slots
     // are always present so tiled camera updates retain the same layout.
     let rig = o.lighting.unwrap_or_default();
-    let extra = rig.directional_lights.iter().count().saturating_sub(1);
+    // A disk occupies the first slot when present. Its radiance is
+    // integrated over solid angle only when sampling direct illumination.
+    let skip = usize::from(rig.sun.is_none());
+    let extra = rig.directional_lights.iter().count().saturating_sub(skip);
     if extra > 7 {
         return Err(invalid("Penumbra supports at most eight directional lights"));
     }
@@ -2176,13 +2179,15 @@ fn camera_window_aspect(
     ] {
         b.extend_from_slice(&value.to_le_bytes());
     }
-    for light in rig.directional_lights.iter().skip(1) {
+    for light in rig.directional_lights.iter().skip(skip) {
         let [x, y, z] = light.direction;
         let d = UnitVec3::new(Vec3::new(x, y, z)).ok_or_else(|| invalid("invalid directional light"))?;
         vec4(&mut b, vec(d.vec()), 0.0);
         vec4(&mut b, light.color.map(|c| (c * light.intensity) as f32), 0.0);
     }
     b.resize(b.len() + (7 - extra) * 32, 0);
+    let omega = rig.sun.map_or(0.0, |disk| disk.solid_angle());
+    vec4(&mut b, [omega as f32, (omega / std::f64::consts::TAU) as f32, 0.0], 0.0);
     Ok(b)
 }
 

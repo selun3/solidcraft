@@ -16,6 +16,7 @@ struct Camera {
     aging: array<vec4<f32>,40>,
     optical_upper: vec4<u32>, // high shadow slots, placement, nesting, extra directional count
     extra_suns: array<vec4<f32>,14>, // direction and RGB pairs
+    solar_disk: vec4<f32>, // solid angle and 1-cos(radius), evaluated in f64
 
 };
 const HDR_ENABLED: bool = false;
@@ -1315,6 +1316,14 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.state.y==MISS {
         if ray.medium.w>0.0 {ray.state.w|=4u;rays[i]=ray;return;}
         if ray.value.w>0.0 || camera.environment.w==0.0 {
+            // Directions without a direct-light proposal can see the disk
+            // on escape. Use chord distance to resolve small angular radii.
+            if camera.solar_disk.x>0.0 && ray.d.w>0.0 {
+                let chord=ray.d.xyz-camera.sun.xyz;
+                if dot(chord,chord)<=2.0*camera.solar_disk.y {
+                    ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.sun_rgb.xyz,ray.value.w);
+                }
+            }
             if HDR_ENABLED {
                 // Lambert already saw the entire HDR source through NEE; a
                 // continuation may still see geometry, but not count escape twice.
@@ -1744,6 +1753,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         var sun_dir=camera.sun.xyz;
         var sun_power=camera.sun_rgb.xyz;
+        var sample_disk=camera.solar_disk.x>0.0;
         if camera.optical_upper.w>0u {
             // Independent selection within the directional family. Its
             // reciprocal PMF is separate from the finite and HDR choices.
@@ -1751,11 +1761,21 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             let u=f32(hash32(ray.state.x ^ 0x53554e53u)>>8u)/16777216.0;
             let slot=min(u32(u*f32(sources)),sources-1u);
             if slot>0u {
+                sample_disk=false;
                 let base=2u*(slot-1u);
                 sun_dir=camera.extra_suns[base].xyz;
                 sun_power=camera.extra_suns[base+1u].xyz;
             }
             sun_power*=f32(sources);
+        }
+        if sample_disk {
+            var disk_rng=hash32(ray.state.x ^ 0x4449534bu);
+            let dz=random(&disk_rng)*camera.solar_disk.y;
+            let radius=sqrt(dz*(2.0-dz));
+            let phi=2.0*PI*random(&disk_rng);
+            let tangent=normalize(cross(select(vec3<f32>(0,1,0),vec3<f32>(0,0,1),abs(sun_dir.z)<0.8),sun_dir));
+            sun_dir=normalize(sun_dir*(1.0-dz)+radius*(tangent*cos(phi)+cross(sun_dir,tangent)*sin(phi)));
+            sun_power*=camera.solar_disk.x;
         }
         let cos_sun=max(0.0,dot(n,sun_dir));
         if cos_sun>0.0 && (!use_normals || dot(ng,sun_dir)>0.0) && any(sun_power>vec3<f32>(0)) {
