@@ -660,3 +660,57 @@ fn push(lights: &mut Vec<Light>, index: usize, implicit: bool, intensity: f64, c
     };
     lights.push(Light { id: format!("{}:{index}", geometry.kind()), name, name_key: name_key.into(), number, implicit, intensity, colour, geometry });
 }
+
+/// Translate only the execution copy. Keep the saved job available for editing.
+pub fn penumbra_setup(mut setup: RenderSetup) -> Result<RenderSetup, String> {
+    use solidcraft_doc::render_settings::GpuJob;
+    use solidcraft_render::job::StudioLighting;
+    setup.validate().map_err(|e| e.to_string())?;
+    let (transparent_background, cpu) = match &setup.job {
+        Some(RenderJob::Raster { transparent_background }) => (*transparent_background, None),
+        Some(RenderJob::CpuRaytrace { transparent_background, options }) => (*transparent_background, Some(options)),
+        _ => return Ok(setup),
+    };
+    let lights = inspect(&setup)?;
+    let mut gpu =
+        GpuJob { samples: 1, max_depth: 1, lighting: Some(StudioLighting { environment: [0.; 3], ..Default::default() }), ..Default::default() };
+    if let Some(c) = cpu {
+        let unsupported = [
+            (!c.shadows, "shadows=false"),
+            (c.hdr.is_some(), "CPU HDR sampling"),
+            (c.environment_importance_sampling, "environment_importance_sampling"),
+            (c.area_samples.is_some_and(|n| n != 1), "area_samples"),
+            (c.progressive.zip(c.seed).is_some_and(|(p, s)| p.seed != s), "independent area and progressive seeds"),
+        ];
+        if let Some((_, name)) = unsupported.into_iter().find(|(active, _)| *active) {
+            return Err(format!("Penumbra cannot preserve {name} in this saved CPU preset"));
+        }
+        let output = c.output.as_deref().copied().unwrap_or_default();
+        gpu = GpuJob {
+            samples: c.progressive.map_or(u32::from(c.primary_samples), |p| p.samples_per_pixel),
+            max_depth: c.path.map_or(1, |p| u32::from(p.max_depth)),
+            seed: c.progressive.map_or(c.seed.unwrap_or_default(), |p| p.seed),
+            texture_filtering: c.texture_filtering,
+            metal_energy_compensation: c.metal_energy_compensation,
+            caustics: c.caustics,
+            volume: c.volume,
+            aging: c.aging.clone(),
+            adaptive: c.adaptive,
+            denoise: c.denoise,
+            denoise_settings: c.denoise_settings,
+            denoise_diagnostics: c.denoise_diagnostics,
+            supersampling: c.supersampling,
+            lens: c.lens,
+            environment: c.sky.clone(),
+            lighting: Some(StudioLighting { environment: c.environment.map_or([0.; 3], |e| e.color.map(|v| v * e.intensity)), ..Default::default() }),
+            finishing: output.finishing,
+            backdrop: output.backdrop,
+            tone_map: output.tone_map,
+            linear_exr: output.linear_exr,
+            ..gpu
+        };
+    }
+    setup.job = Some(RenderJob::GpuPath { transparent_background, options: Box::new(gpu) });
+    write(&mut setup, &lights)?;
+    Ok(setup)
+}
