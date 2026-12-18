@@ -712,6 +712,8 @@ impl Device {
     }
 }
 pub(super) struct Run {
+    triangles: wgpu::Buffer,
+    bvh: wgpu::Buffer,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
     q0: wgpu::Buffer,
@@ -956,6 +958,8 @@ impl Run {
         Ok(Self {
             gpu,
             params,
+            triangles,
+            bvh,
             q0,
             q1,
             film,
@@ -1257,3 +1261,5 @@ fn penumbra_final_shader_variants_validate_without_a_device() {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
     }
 }
+mod display_filter;
+pub(super) use display_filter::DisplayFilter;

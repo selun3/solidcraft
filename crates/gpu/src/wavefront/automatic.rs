@@ -88,6 +88,9 @@ fn select<T>(scale: u32, whole: impl FnOnce() -> Result<T>, tiled: impl FnOnce()
 
 impl Automatic {
     fn plan(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(Film, Admission)> {
+        if options.denoise {
+            return self.tiled.admit(scene, request, options).map(|admission| (Film::Tiled, admission));
+        }
         // The whole-film profile only admits one retained optical mesh.
         // Route potentially nested meshes to the existing bounded tiled proof.
         let nested_meshes = self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| nested_mesh_material(b)).take(2).count() == 2;

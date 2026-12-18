@@ -1413,8 +1413,8 @@ fn prepare_progressive(
     if explicit_v2 && resolved.executor.as_str() != v2 {
         return Err(bad(command, "another executor cannot substitute for explicit Wavefront V2"));
     }
-    if options.denoise && resolved.executor.as_str() != "gpu-path" {
-        return Err(bad(command, "denoise requires the native gpu-path executor"));
+    if options.denoise && resolved.executor.as_str() != "gpu-path" && resolved.executor.as_str() != v2 {
+        return Err(bad(command, "denoise requires a compatible native GPU executor"));
     }
     if options.clamp_indirect.is_some() && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "clamp_indirect requires the native gpu-path executor"));
