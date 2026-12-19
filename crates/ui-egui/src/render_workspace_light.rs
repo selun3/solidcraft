@@ -1510,7 +1510,7 @@ fn surface_aim_edit_keeps_emitter_location_and_is_one_undo_step() {
     let next = rows(&h.app).unwrap().into_iter().find(|l| l.id == id).unwrap();
     let Geometry::Area { position_mm: next_pos, edge_u_mm, edge_v_mm } = next.geometry else { panic!("area geometry") };
     assert_eq!(next_pos, position_mm);
-    let vec = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let vec = |a: [f64; 3]| cad_values::Vec3::new(a[0], a[1], a[2]);
     let direction = vec(target) - vec(position_mm);
     let normal = vec(edge_u_mm).cross(vec(edge_v_mm));
     assert!(normal.dot(direction) > 0.0);
