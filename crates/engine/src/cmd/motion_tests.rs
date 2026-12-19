@@ -1436,6 +1436,56 @@ fn an_animation_is_drawn_from_the_camera_given() {
 }
 
 #[test]
+fn combined_export_frames_intermediate_joint_travel_and_preserves_explicit_cameras() {
+    use solidcraft_viewport::Camera;
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name":"Loose","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[50,0,0]}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    // B travels to x=200..210 at frame 1. Its endpoints and midpoint are x=20..30.
+    // The automatic explosion of Loose stays entirely inside that swept interval.
+    let study =
+        run(&mut s, "motion.study", json!({"steps":4,"keys":[{"joint":"Rail","points":[[0,10],[1,190],[2,10],[4,10]]}]}))["study"].as_u64().unwrap();
+    let revision = s.revision;
+    run(&mut s, "motion.study", json!({"study":study,"explode":{"revision":revision,"operation":{"op":"reassemble","at":0,"duration":4}}}));
+    let before = (s.doc.clone(), s.pending_moves.clone(), s.undo.len());
+    let dir = out_dir("combined-frame");
+    let path = dir.join("combined.gif");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = {
+        let seen = seen.clone();
+        move |scene: &solidcraft_viewport::Scene, cam: &Camera, w: u32, h: u32| {
+            let right = scene.meshes.iter().map(|m| m.mesh.bounds().max.x as f64).fold(f64::NEG_INFINITY, f64::max);
+            seen.lock().unwrap().push((*cam, right));
+            cpu(scene, cam, w, h)
+        }
+    };
+    let export = |source: &Session, extra: Value| {
+        let mut p = json!({"study":study,"samples":5,"path":path.to_string_lossy(),"width":32,"height":64,"grid":false,"axes":false});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        super::animation::export_with(source, &p, Some(&record)).unwrap();
+        std::mem::take(&mut *seen.lock().unwrap())
+    };
+    let auto = export(&s, json!({}));
+    assert_eq!(auto.len(), 5);
+    assert!((auto[1].1 - 210.0).abs() < 1e-5 && auto[0].1 < 100.0 && auto[4].1 < 100.0, "{auto:?}");
+    let mut expected = Camera::default();
+    let swept = solidcraft_geom::Aabb3 { min: Vec3::ZERO, max: Vec3::new(210.0, 10.0, 10.0) };
+    assert!(expected.fit_aspect(&solidcraft_render::view_bounds(&swept), 0.5));
+    assert!(auto.iter().all(|(c, _)| c.target.dist(expected.target) < 1e-5 && (c.distance - expected.distance).abs() < 1e-4), "{auto:?}");
+    let fixed = Camera { distance: 45.0, yaw: 0.5, pitch: 0.25, target: Vec3::new(3.0, 4.0, 5.0), ..Camera::default() };
+    assert!(export(&s, json!({"camera":fixed})).iter().all(|(c, _)| *c == fixed));
+    assert_eq!((s.doc.clone(), s.pending_moves.clone(), s.undo.len()), before);
+    s.camera = Some(fixed);
+    assert!(export(&s, json!({})).iter().all(|(c, _)| *c == fixed));
+    s.camera = None;
+    let keys = json!([{"at":0.0,"camera":fixed},{"at":1.0,"camera":fixed}]);
+    run(&mut s, "motion.study", json!({"study":study,"camera_keys":keys}));
+    assert!(export(&s, json!({})).iter().all(|(c, _)| *c == fixed));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     let mut s = rail();
     run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
