@@ -2357,7 +2357,10 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         (None, Some(path)) => {
             let mut headless = solidcraft_mcp::Headless::new(load_checked(path, param_check)?);
             if render_gpu {
-                headless.session.register_render_job_host(solidcraft_gpu::path::host().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                headless
+                    .session
+                    .register_render_job_host(solidcraft_gpu::wavefront::final_host().map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
             }
             Box::new(headless)
         }
@@ -2373,7 +2376,10 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 let mut headless = solidcraft_mcp::Headless::default();
                 headless.session.param_check = param_check;
                 if render_gpu {
-                    headless.session.register_render_job_host(solidcraft_gpu::path::host().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    headless
+                        .session
+                        .register_render_job_host(solidcraft_gpu::wavefront::final_host().map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
                 }
                 if auto {
                     // The app may start after the agent: look for it again until there is work here.

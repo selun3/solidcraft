@@ -1846,7 +1846,7 @@ fn progressive_image_controls_route_to_the_registered_host() {
 
     let host = solidcraft_gpu::env::policy()
         .and_then(|policy| solidcraft_viewport_gpu::select::pick(policy).ok_or_else(|| "no qualifying adapter".to_string()))
-        .and_then(|(adapter, _)| solidcraft_gpu::path::host_on_adapter(&adapter).map_err(|e| e.to_string()));
+        .and_then(|(adapter, _)| solidcraft_gpu::wavefront::final_host_on_adapter(&adapter).map_err(|e| e.to_string()));
     let host = match host {
         Ok(host) => host,
         Err(e) => {
@@ -1906,7 +1906,10 @@ fn progressive_image_controls_route_to_the_registered_host() {
 
     h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
     let job = h.app.render_workspace.view.job.unwrap();
-    let handle = h.app.session.render_job_handle(job).unwrap();
+    let handle = h.app.session.render_job_handle(job).unwrap_or_else(|err| {
+        let status = h.app.session.execute("render.status", &json!({"job":job})).map(|s| s["error"].clone());
+        panic!("Render handle unavailable: {err:?}, terminal status: {status:?}");
+    });
     // The first mapped render compiles a separate pipeline on a cold Vulkan cache.
     // Allow the GPU host's setup budget, then keep the short deadline after preparation.
     let submitted = Instant::now();
@@ -1927,7 +1930,7 @@ fn progressive_image_controls_route_to_the_registered_host() {
         h.frames(1);
     }
     let status = h.app.session.execute("render.status", &json!({"job":job})).unwrap();
-    assert_eq!(status["frame"]["executor"], "gpu-path", "{status}");
+    assert_eq!(status["frame"]["executor"], "wavefront-v2-experimental", "{status}");
     assert_eq!(status["options"]["samples"], 4);
     assert_eq!(status["options"]["max_depth"], 3);
     assert_eq!(status["options"]["seed"], 7);
@@ -2853,7 +2856,12 @@ fn image_method_requests_never_fall_back_or_mix_cpu_and_gpu_options() {
     h.app.render_workspace.view.studio.lens_enabled = true;
     h.app.render_workspace.view.cpu.environment = cpu::Environment::Hdr;
     h.app.render_workspace.view.cpu.hdr = hdr::Input::FilePending { path: "never-opened-cpu.hdr".into() };
-    let params = image_params(&h.app).unwrap();
+    assert!(image_params(&h.app).is_err(), "native raster final requires Penumbra");
+    let params = image_request(&h.app).unwrap();
+    let migrated = execution_request(&h.app).unwrap();
+    assert_eq!(migrated["settings"]["job"]["method"], "gpu_path");
+    assert_eq!(migrated["experimental_executor"], "wavefront_v2");
+    assert_eq!(params["settings"]["job"]["method"], "raster");
     assert_eq!(params["settings"]["camera"], json!(h.app.cam));
     assert_eq!(params["settings"]["exposure_ev"], 0.0);
     for key in ["progressive", "samples", "max_depth", "seed", "integrator", "raytrace", "environment", "lighting", "tone_map", "lens", "denoise"] {
@@ -4358,6 +4366,8 @@ fn clicked_setup_save_reload_and_switch_keep_gpu_numeric_intent_without_a_host()
     assert!(!h.app.render_workspace.view.dirty);
     assert!(image_params(&h.app).is_err(), "offline editing must not claim an executable GPU");
     assert_eq!(image_request(&h.app).unwrap(), json!({"settings":expected}));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(execution_request(&h.app).unwrap(), json!({"settings":expected, "experimental_executor":"wavefront_v2"}));
     h.app.render_workspace.view.name = "GPU copy".into();
     h.app.render_workspace.view.dirty = true;
     assert_eq!(h.app.render_workspace.view.name, "GPU copy");
@@ -17042,4 +17052,40 @@ fn the_frame_size_chip_stays_below_the_step_bar() {
             assert!(chip.top() >= bar.bottom(), "{mode:?} {width}x{height}: chip {chip:?} over bar {bar:?}");
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "requires a queued hardware GPU"]
+fn penumbra_saved_legacy_controls() {
+    let host = solidcraft_gpu::wavefront::final_host().unwrap();
+    for method in [ImageMethod::Raster, ImageMethod::CpuRaytrace] {
+        let mut h = Harness::new();
+        h.app.render_workspace.path_host = PathHost::Ready(host.clone());
+        sync_backend(&mut h.app);
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":5})).unwrap();
+        h.app.session.mark_saved();
+        h.call("ui.resize", json!({"width":1600,"height":1600}));
+        enter(&mut h.app, true).unwrap();
+        inspector::select_editor(&mut h.app, inspector::Editor::Output);
+        select_image_method(&mut h.app, method);
+        h.app.render_workspace.view.draft.width = 64;
+        h.app.render_workspace.view.draft.height = 64;
+        h.frames(3);
+        let original = image_request(&h.app).unwrap();
+        let checked = image_params(&h.app).unwrap();
+        assert_eq!(checked["settings"]["job"]["method"], "gpu_path");
+        assert_eq!(original["settings"]["camera"], checked["settings"]["camera"]);
+        let doc = h.app.session.doc.clone();
+        h.app.run("render.preflight", checked).unwrap();
+        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        let job = h.app.render_workspace.view.job.unwrap();
+        let handle = h.app.session.render_job_handle(job).unwrap();
+        let status = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(status.progress.phase, solidcraft_engine::render::job::Phase::Completed, "{status:?}");
+        assert_eq!(handle.frame().unwrap().unwrap().info.executor.as_str(), solidcraft_gpu::wavefront::EXECUTOR_ID);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+        assert_eq!(image_request(&h.app).unwrap(), original);
+    }
+    assert!(host.close(std::time::Duration::from_secs(5)));
 }

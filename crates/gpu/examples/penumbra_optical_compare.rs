@@ -28,7 +28,7 @@ fn main() -> R<()> {
     solidcraft_engine_app::install();
     let mut s = Session::new(solidcraft_engine::io::read_design(&fs::read(input)?)?);
     s.register_render_job_host(if wave { solidcraft_gpu::wavefront::strict_automatic_host()? } else { solidcraft_gpu::path::host()? })?;
-    eprintln!("open {}", clock.elapsed().as_secs_f64());
+    solidcraft_engine::note!("open {}", clock.elapsed().as_secs_f64());
     let opened = clock.elapsed();
     s.execute("render.scene", &json!({}))?;
     let saved = s.execute("render.settings.get", &json!({"name":name}))?;
@@ -64,7 +64,7 @@ fn main() -> R<()> {
     fs::write(out.join("request.json"), serde_json::to_vec_pretty(&params)?)?;
     let pf = s.execute("render.preflight", &params)?;
     fs::write(out.join("preflight.json"), serde_json::to_vec_pretty(&pf)?)?;
-    eprintln!("preflight {} executor {}", clock.elapsed().as_secs_f64(), pf["resolved"]["executor"]);
+    solidcraft_engine::note!("preflight {} executor {}", clock.elapsed().as_secs_f64(), pf["resolved"]["executor"]);
 
     let expected = if wave { "wavefront-v2-experimental" } else { "gpu-path" };
     if pf["resolved"]["executor"] != expected {
@@ -74,7 +74,7 @@ fn main() -> R<()> {
     let start = s.execute("render.start", &params)?;
     let id: JobId = serde_json::from_value(start["job"].clone())?;
     let handle = s.render_job_handle(id)?;
-    eprintln!("submitted {}", clock.elapsed().as_secs_f64());
+    solidcraft_engine::note!("submitted {}", clock.elapsed().as_secs_f64());
     let submitted = clock.elapsed();
     let status = match handle.wait_timeout(Duration::from_secs(900)) {
         Ok(v) => v,
@@ -87,7 +87,7 @@ fn main() -> R<()> {
         let _ = handle.cancel();
         return Err(format!("job {:?}: {:?}", status.progress.phase, status.error).into());
     }
-    eprintln!("completed {}", clock.elapsed().as_secs_f64());
+    solidcraft_engine::note!("completed {}", clock.elapsed().as_secs_f64());
     let frame = handle.frame()?.ok_or("missing frame")?;
     assert_eq!(json!(frame.info.width), pf["request"]["width"]);
     assert_eq!(json!(frame.info.height), pf["request"]["height"]);

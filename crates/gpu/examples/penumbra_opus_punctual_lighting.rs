@@ -63,9 +63,81 @@ fn full_preflight(input: &Path, shot: &str, out: &Path, tiled: bool) -> R<()> {
     std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(&result)?)?;
     Ok(())
 }
+#[path = "support/penumbra_linear.rs"]
+mod linear;
+
+// The two isolated controls carry disjoint spectra. Compare scene-linear
+// radiance before exposure, so choosing only one branch or forgetting its
+// inverse probability cannot pass by producing a bright but biased image.
+fn mixed_regression(out: &Path) -> R<()> {
+    fs::create_dir(out)?;
+    let host = wavefront::strict_automatic_host()?;
+    let (scene, camera) = fixture([0.; 3], 36.)?;
+    let red = json!([{"direction":[0.,0.,1.],"color":[1.,0.,0.],"intensity":1.0}]);
+    let blue = json!([{"center":[0.,0.,35.],"u":[12.,0.,0.],"v":[0.,-12.,0.],"radiance":[0.,0.,3.]}]);
+    let sample = |name: &str, id: u64, rig: Value| -> R<[f64; 3]> {
+        render(&host, out, name, id, &scene, &camera, rig, 128)?;
+        let rgb = linear::mean_rgb(&fs::read(out.join(format!("{name}.exr")))?, 96, 96);
+        assert!(rgb.iter().all(|v| v.is_finite() && *v >= 0.0));
+        Ok(rgb)
+    };
+    let a = sample("directional", 1, json!({"directional_lights":red}))?;
+    let b = sample("panel", 2, json!({"area_lights":blue}))?;
+    let both = sample("mixed", 3, json!({"directional_lights":red,"area_lights":blue}))?;
+    assert!(a[0] > 0.0 && b[2] > 0.0 && a[2] == 0.0 && b[0] == 0.0 && both[1] == 0.0);
+    for c in [0, 2] {
+        let expected = a[c] + b[c];
+        assert!((both[c] - expected).abs() < 0.01 * expected, "{a:?} + {b:?} vs {both:?}");
+    }
+    let green = json!({"direction":[0.,3.,4.],"color":[0.,1.,0.],"intensity":1.0});
+    let dual = json!([red[0], green]);
+    let pair = sample("pair", 4, json!({"directional_lights":dual}))?;
+    let all = sample("all", 5, json!({"directional_lights":dual,"area_lights":blue}))?;
+    let mut eight = vec![red[0].clone(); 8];
+    eight[0]["intensity"] = json!(0.0);
+    eight[7] = green;
+    let full = sample("eight", 6, json!({"directional_lights":eight}))?;
+    let reference = [a[0], 0.8 * a[0], b[2]];
+    for (actual, expected) in [(pair, [reference[0], reference[1], 0.]), (all, reference), (full, [6. * a[0], reference[1], 0.])] {
+        for (v, target) in actual.into_iter().zip(expected) {
+            assert!((v - target).abs() <= 0.01 * target, "{actual:?} vs {expected:?}");
+        }
+    }
+    // A normal-facing Lambert receiver under a uniform solar disk
+    // integrates to radiance * sin(radius)^2. At pi/6 this is exactly 1/4.
+    let disk = json!({"direction":[0.,0.,1.],"radiance":[0.,1.,0.],"angular_radius_rad":std::f64::consts::FRAC_PI_6});
+    let solar = sample("sun", 7, json!({"sun":disk}))?;
+    let combined = sample("sun-mixed", 8, json!({"sun":disk,"directional_lights":red,"area_lights":blue}))?;
+    assert!(solar[0] == 0. && solar[2] == 0. && (solar[1] - 0.25).abs() < 0.0025, "{solar:?}");
+    for (v, target) in combined.into_iter().zip([a[0], 0.25, b[2]]) {
+        assert!((v - target).abs() <= 0.01 * target, "{combined:?}");
+    }
+    // A disk centred on the horizon still illuminates the receiver.
+    // Integrate the positive cosine on half the cap, divided by pi.
+    let mut horizon = disk.clone();
+    horizon["direction"] = json!([1., 0., 0.]);
+    let grazing = sample("sun-grazing", 9, json!({"sun":horizon}))?;
+    let expected = (std::f64::consts::FRAC_PI_6 - 3.0_f64.sqrt() / 4.0) / std::f64::consts::PI;
+    assert!((grazing[1] - expected).abs() < 0.01 * expected, "{grazing:?} vs {expected}");
+    // Smallest legal radius. A million units of radiance should yield
+    // almost exactly one, even when 1-cos(r) loses precision in f32.
+    let mut tiny = disk;
+    tiny["angular_radius_rad"] = json!(0.001);
+    tiny["radiance"] = json!([0., 1.0e6, 0.]);
+    let narrow = sample("sun-narrow", 10, json!({"sun":tiny}))?;
+    assert!((narrow[1] - 1.).abs() < 0.00001, "{narrow:?}");
+    fs::write(out.join("solar.json"), serde_json::to_vec_pretty(&json!({"solar":solar,"combined":combined,"grazing":grazing,"narrow":narrow}))?)?;
+    fs::write(out.join("directions.json"), serde_json::to_vec_pretty(&json!({"pair":pair,"all":all,"eight":full,"reference":reference}))?)?;
+    fs::write(out.join("mixed.json"), serde_json::to_vec_pretty(&json!({"directional":a,"panel":b,"mixed":both}))?)?;
+    Ok(())
+}
+
 fn main() -> R<()> {
     solidcraft_engine_app::install();
     let a = std::env::args_os().collect::<Vec<_>>();
+    if a.len() == 3 && a[1] == "--mixed-regression" {
+        return mixed_regression(Path::new(&a[2]));
+    }
     if a.len() == 5 && (a[1] == "--full-preflight" || a[1] == "--full-preflight-tiled") {
         return full_preflight(Path::new(&a[2]), a[3].to_str().ok_or("invalid shot name")?, Path::new(&a[4]), a[1] == "--full-preflight-tiled");
     }
@@ -96,12 +168,10 @@ fn main() -> R<()> {
     render(&host, out, "near-cutoff", 4, &plane, &r, directs(point(10., 20., none)), 8)?;
     let mut bad = rig.clone();
     bad["directional_lights"] = json!([{"direction":[0.0,0.6,0.8],"color":[1.,1.,1.],"intensity":1.0}]);
-    let cfg: JobOptions = serde_json::from_value(json!({"samples":8,"lighting":bad}))?;
-    let e = host
-        .prepare_submission(plane.clone(), r.clone(), cfg, None, CancelToken::default())
-        .err()
-        .ok_or("mixed hard directional silently ignored")?;
-    assert!(e.to_string().contains("one separate hard directional light"));
+    render(&host, out, "mixed-directional", 8, &plane, &r, bad.clone(), n)?;
+    let extra = bad["directional_lights"][0].clone();
+    bad["directional_lights"] = json!([extra, extra]);
+    render(&host, out, "two-directionals", 9, &plane, &r, bad, n)?;
     let (target, camera) = fixture([0., 0., 90.], 180.)?;
     let mut both = rig.clone();
     both["environment"] = json!([0, 0, 0]);
@@ -115,7 +185,7 @@ fn main() -> R<()> {
     fs::write(
         out.join("proof.json"),
         serde_json::to_vec_pretty(&json!({"exact_original_lights":11,"receiver_fixture_only":true,
-    "samples_for_combined":n,"unmixed_directional_refused":true}))?,
+    "samples_for_combined":n,"two_directionals_rendered":true}))?,
     )?;
     Ok(())
 }

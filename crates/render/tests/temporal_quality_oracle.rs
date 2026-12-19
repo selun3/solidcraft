@@ -1,5 +1,6 @@
 //! CPU-only deterministic audit. The temporal transform is production source;
 //! the input/reference is analytic and is not a GPU, motion, or glass claim.
+use cad_geom::det::DetMath;
 use solidcraft_render::denoise_guard::{
     GuardError,
     temporal::{PreviousProjection, TemporalFrame, TemporalGuide, reconstruct},
@@ -29,8 +30,8 @@ struct Buffers {
 impl Buffers {
     fn new(frame: usize, scene: Scene) -> Self {
         let signal = |x: f64| match scene {
-            Scene::Matte => 4.0 + 0.35 * (x * 0.29).cos(),
-            Scene::FineTexture => 4.0 + 0.55 * (x * PI).cos(),
+            Scene::Matte => 4.0 + 0.35 * (x * 0.29).det_cos(),
+            Scene::FineTexture => 4.0 + 0.55 * (x * PI).det_cos(),
         };
         let mut truth = Vec::new();
         let mut raw = Vec::new();
@@ -70,7 +71,7 @@ impl Buffers {
 fn noise(key: u64) -> f32 {
     let a = (key ^ 0x9E3779B97F4A7C15).wrapping_mul(0xBF58476D1CE4E5B9);
     let b = (a ^ (a >> 31)).wrapping_mul(0x94D049BB133111EB);
-    if b.count_ones() % 2 == 0 { -1.0 } else { 1.0 }
+    if b.count_ones().is_multiple_of(2) { -1.0 } else { 1.0 }
 }
 
 fn projections() -> Vec<Option<PreviousProjection>> {
@@ -99,19 +100,19 @@ impl Score {
         for y in 10..20 {
             for x in 3..W - 4 {
                 let i = y * W + x;
-                for c in 0..3 {
+                for (c, _) in images[frame][i][..3].iter().enumerate() {
                     let err = |f: usize, p: usize| f64::from(images[f][p][c]) - f64::from(frames[f].truth[p][c]);
-                    self.square += err(frame, i).powi(2);
+                    self.square += err(frame, i).det_powi(2);
                     self.samples += 1;
                     if frame > 1 {
                         // Compare residuals, not raw intensity changes. Both
                         // methods use the same reprojection of reference residuals.
                         let past = 0.5 * (err(frame - 1, i) + err(frame - 1, i + 1));
-                        self.flicker += (err(frame, i) - past).powi(2);
+                        self.flicker += (err(frame, i) - past).det_powi(2);
                         self.motion_pairs += 1;
                     }
                 }
-                if frame % 2 == 0 {
+                if frame.is_multiple_of(2) {
                     let expected = frames[frame].truth[i][0] - frames[frame].truth[i + 1][0];
                     let measured = images[frame][i][0] - images[frame][i + 1][0];
                     self.signed_contrast += f64::from(measured / expected);
@@ -207,7 +208,7 @@ fn two_x_upscale_is_separately_judged_against_pixel_integrated_truth() {
     let low: Vec<Pixel> = (0..32).map(|i| [4.0 + i as f32 * 0.125, 0.0, 0.0, 0.5]).collect();
     let mut error = [0.0; 4];
     let mut contrast = [0.0; 3];
-    for x in 2..62 {
+    for x in 2usize..62 {
         let v = (x as f32 + 0.5) * 0.5 - 0.5;
         let f = v.fract();
         let lo = v.floor() as usize;
@@ -218,14 +219,14 @@ fn two_x_upscale_is_separately_judged_against_pixel_integrated_truth() {
         let result = std::array::from_fn::<f32, 4, _>(|i| linear[i] + low[lo + 1][i] * f);
         let nearest = low[x / 2];
         let truth = 4.0 + v * 0.125;
-        let detail = truth + if x % 2 == 0 { 0.65 } else { -0.65 };
-        error[0] += f64::from((nearest[0] - truth).powi(2));
-        error[1] += f64::from((result[0] - truth).powi(2));
-        error[2] += f64::from((nearest[0] - detail).powi(2));
-        error[3] += f64::from((result[0] - detail).powi(2));
-        if x % 2 == 0 {
+        let detail = truth + if x.is_multiple_of(2) { 0.65 } else { -0.65 };
+        error[0] += f64::from((nearest[0] - truth).det_powi(2));
+        error[1] += f64::from((result[0] - truth).det_powi(2));
+        error[2] += f64::from((nearest[0] - detail).det_powi(2));
+        error[3] += f64::from((result[0] - detail).det_powi(2));
+        if x.is_multiple_of(2) {
             contrast[0] += f64::from(detail - (truth + 0.0625 - 0.65));
-            contrast[1] += f64::from(nearest[0] - low[(x + 1) / 2][0]);
+            contrast[1] += f64::from(nearest[0] - low[x.div_ceil(2)][0]);
             contrast[2] += f64::from(result[0] - (4.0 + (v + 0.5) * 0.125));
         }
         assert_eq!(result[3].to_bits(), 0.5f32.to_bits());
@@ -277,7 +278,7 @@ fn diagonal_uncertainty_never_leaks_into_diffuse_history() {
 #[test]
 fn fractionally_moving_near_nyquist_patterns_keep_contrast_on_unseen_grids() {
     for (axis, frequency, dx, dy) in [([1.0, 0.0], 0.82 * PI, 0.2, 0.35), ([0.0, 1.0], 0.90 * PI, 0.4, 0.65), ([1.0, 1.0], PI, 0.5, 0.5)] {
-        let signal = |x: f64, y: f64, t: f64| (frequency * (axis[0] * (x + t * dx) + axis[1] * (y + t * dy)) + 0.17).cos();
+        let signal = |x: f64, y: f64, t: f64| (frequency * (axis[0] * (x + t * dx) + axis[1] * (y + t * dy)) + 0.17).det_cos();
         let build = |t: usize| {
             let mut b = Buffers::new(t + 61, Scene::Matte);
             for (i, p) in b.raw.iter_mut().enumerate() {

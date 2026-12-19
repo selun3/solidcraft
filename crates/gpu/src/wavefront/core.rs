@@ -407,7 +407,7 @@ impl Device {
         let mut bytes = pack_studio(Some(studio), emissions)?;
         if self.uses_finite_tree() {
             super::light_tree::write(&studio.lights, &mut bytes);
-            if bytes.len() as u64 > u64::from(self.device.limits().max_uniform_buffer_binding_size) {
+            if bytes.len() as u64 > self.device.limits().max_uniform_buffer_binding_size {
                 return Err("finite light tree exceeds the uniform binding envelope".into());
             }
         }
@@ -434,6 +434,9 @@ impl Device {
         let policy = crate::env::policy()?;
         let (adapter, _) =
             solidcraft_viewport_gpu::select::pick_path(policy, |_| true).ok_or("no Vulkan or Metal device satisfies SOLIDCRAFT_GPU policy")?;
+        Self::open_adapter(&adapter, preferred, minimum, tiled_final)
+    }
+    pub(super) fn open_adapter(adapter: &wgpu::Adapter, preferred: u32, minimum: u32, tiled_final: bool) -> Result<Self> {
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
         if tiled_final {
@@ -709,6 +712,8 @@ impl Device {
     }
 }
 pub(super) struct Run {
+    primitive_buffer: wgpu::Buffer,
+    bvh: wgpu::Buffer,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
     q0: wgpu::Buffer,
@@ -953,6 +958,8 @@ impl Run {
         Ok(Self {
             gpu,
             params,
+            primitive_buffer: triangles,
+            bvh,
             q0,
             q1,
             film,
@@ -1243,3 +1250,16 @@ mod tiled_diagnostic_tests {
         assert!(p.contains("output pixel (781, 386)"));
     }
 }
+
+#[test]
+fn penumbra_final_shader_variants_validate_without_a_device() {
+    let textured = super::textured::shader(SHADER).unwrap();
+    assert_ne!(textured, SHADER);
+    for source in [SHADER, textured.as_str()] {
+        let source = &[source, "\n", aging_program().unwrap(), include_str!("aging_wavefront.wgsl")].concat();
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+    }
+}
+mod display_filter;
+pub(super) use display_filter::DisplayFilter;

@@ -1,6 +1,7 @@
 //! Detached CPU policy for a future two-stage adaptive camera dispatch.
 //! Pilot samples select final counts and are never included in the exported mean.
 //! The caller must implement independently randomized pilot and final streams.
+use cad_geom::det::DetMath;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Risk {
@@ -90,11 +91,11 @@ impl Policy {
         {
             return Err(PolicyError::Configuration);
         }
-        let floor = optical_miss_probability.ln() / (-optical_event_probability).ln_1p();
-        let rounds = |n: f64| n * (-optical_event_probability).ln_1p();
+        let floor = optical_miss_probability.det_ln() / (-optical_event_probability).det_ln_1p();
+        let rounds = |n: f64| n * (-optical_event_probability).det_ln_1p();
         let n = floor.ceil();
         // Round conservatively if division rounded down across the bound.
-        let n = if rounds(n) > optical_miss_probability.ln() { n + 1.0 } else { n };
+        let n = if rounds(n) > optical_miss_probability.det_ln() { n + 1.0 } else { n };
         // Do not silently run an optical policy whose stated probability bound
         // is unaffordable. The caller can keep fixed sampling in that case.
         if !n.is_finite() || n > f64::from(final_cap) {

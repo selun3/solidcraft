@@ -176,7 +176,7 @@ pub(super) fn containment_parents(count: usize, relations: &[(usize, usize, Shel
         }
     }
     let mut parents = vec![None; count];
-    for child in 0..count {
+    for (child, parent) in parents.iter_mut().enumerate() {
         let containers: Vec<_> = (0..count).filter(|&p| contains[p] & (1u64 << child) != 0).collect();
         for &a in &containers {
             for &b in &containers {
@@ -185,7 +185,7 @@ pub(super) fn containment_parents(count: usize, relations: &[(usize, usize, Shel
                 }
             }
         }
-        parents[child] = containers.into_iter().min_by_key(|&p| contains[p].count_ones());
+        *parent = containers.into_iter().min_by_key(|&p| contains[p].count_ones());
     }
     Ok(parents)
 }

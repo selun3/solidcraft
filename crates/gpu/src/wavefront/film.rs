@@ -211,6 +211,19 @@ impl TiledExecutor {
     fn layout(request: &ImageRequest, mut options: JobOptions) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
         options.validate()?;
         let plan = FilmPlan::new(request.width, request.height, options.supersampling)?;
+        if options.denoise {
+            if options.supersampling != 1
+                || request.textures.is_some()
+                || options.lens.is_some_and(|l| l.aperture_radius_mm > 0.0)
+                || options.aging.active()
+                || !options.denoise_settings.is_default()
+                || options.denoise_diagnostics
+            {
+                return Err(invalid("Penumbra display denoise requires default controls, 1x sampling, pinhole and untextured surfaces"));
+            }
+            // Filtering belongs to the output film, never the individual trace tiles.
+            options.denoise = false;
+        }
         options.supersampling = 1;
         let mut tile = request.clone();
         [tile.width, tile.height] = plan.sampled_tile_size();
@@ -250,10 +263,21 @@ impl ImageExecutor for TiledExecutor {
         Ok(d)
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
+        let denoise = options.denoise;
+        if denoise && (scene.has_transmission() || scene_uses_subsurface(scene)) {
+            return Err(invalid("Penumbra display denoise has no certified refracted or subsurface guide"));
+        }
         let (plan, tile, options) = Self::layout(request, options)?;
         let mut a = self.base.admit(scene, &tile, options)?;
         let pixels = u64::from(request.width) * u64::from(request.height);
         let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
+        if denoise {
+            let window = u64::from(request.width) * u64::from(request.height.min(BAND_ROWS + 2 * HALO));
+            if window * 96 > self.base.gpu.geometry_binding_limit() {
+                return Err(invalid("Penumbra denoise guide window exceeds the GPU storage binding limit"));
+            }
+            a.pixel_scratch_bytes += pixels * 16 + window * 256;
+        }
         a.encoded_limit = pixels * 8 + 65536;
         a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
         a.preparation_bytes += u64::from(request.width) * 16 + 4096;
@@ -264,8 +288,8 @@ impl ImageExecutor for TiledExecutor {
         Ok(a)
     }
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
-        let (plan, tile, options) = Self::layout(request, options)?;
         self.admit(scene, request, options)?;
+        let (plan, tile, options) = Self::layout(request, options)?;
         // Validate geometry under the already reserved work lease. Use full
         // sensor coverage for camera validation, not the tile aspect.
         let limits = self.base.admit(scene, &tile, options)?;
@@ -348,7 +372,15 @@ impl TiledExecutor {
         } else {
             None
         };
+        let filter = if options.denoise {
+            let mut raw = Vec::new();
+            reserve(&mut raw, (request.width * request.height) as usize)?;
+            Some(FilterState { pipes: run.display_filter().map_err(device_error)?, raw, row: 0 })
+        } else {
+            None
+        };
         Ok(Box::new(TiledWork {
+            filter,
             run: Some(run),
             studio,
             sun,
@@ -415,7 +447,16 @@ fn provisional_size(output: [u32; 2], capacity: u32) -> [u32; 2] {
     [w, h]
 }
 
+const BAND_ROWS: u32 = 96;
+// The three 5x5 passes reach 2, 4 and 8 rows beyond their input.
+const HALO: u32 = 2 + 4 + 8;
+struct FilterState {
+    pipes: core::DisplayFilter,
+    raw: Vec<[f32; 4]>,
+    row: u32,
+}
 struct TiledWork {
+    filter: Option<FilterState>,
     run: Option<Run>,
     studio: Studio,
     sun: V3,
@@ -521,6 +562,26 @@ impl ImageWork for TiledWork {
         let [width, height] = self.plan.output;
         let [tw, th] = self.plan.tile;
         if self.y == height {
+            if let Some(state) = self.filter.as_mut().filter(|s| s.row < height) {
+                let start = state.row.saturating_sub(HALO);
+                let end = (state.row + BAND_ROWS).min(height);
+                let stop = (end + HALO).min(height);
+                let mut window = self.request.clone();
+                window.height = stop - start;
+                let camera = camera_window(&window, self.options, &self.studio, self.sun, self.rgb, &self.glass, [width, height, 0, start])?;
+                let run = self.run.as_ref().ok_or_else(|| device_error("missing Penumbra guide BVH"))?;
+                let offset = |y: u32| (y * width) as usize;
+                let out = run.filter_band(&state.pipes, &camera, width, &state.raw[offset(start)..offset(stop)]).map_err(device_error)?;
+                self.display.encode_at(
+                    &out[offset(state.row - start)..offset(end - start)],
+                    &mut self.rgba[offset(state.row) * 4..offset(end) * 4],
+                    &self.cancel,
+                    offset(state.row),
+                )?;
+                state.row = end;
+                return Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: u64::from(end), total: u64::from(height) }));
+            }
+            self.filter.take();
             self.run.take();
             self.band = Vec::new();
             if let Some(exr) = self.exr.take() {
@@ -534,7 +595,11 @@ impl ImageWork for TiledWork {
             let row = (self.y + i) as usize;
             let w = width as usize;
             let source = &self.band[i as usize * w..(i as usize + 1) * w];
-            self.display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], &self.cancel, row * w)?;
+            if let Some(state) = self.filter.as_mut() {
+                state.raw.extend_from_slice(source);
+            } else {
+                self.display.encode_at(source, &mut self.rgba[row * w * 4..(row + 1) * w * 4], &self.cancel, row * w)?;
+            }
             if let Some(exr) = &mut self.exr {
                 exr.write_row(self.y + i, source)?;
             }

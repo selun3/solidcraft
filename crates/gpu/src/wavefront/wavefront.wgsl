@@ -14,7 +14,9 @@ struct Camera {
     optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
-    optical_upper: vec4<u32>, // high straight-shadow slots; remaining reserved
+    optical_upper: vec4<u32>, // high shadow slots, placement, nesting, extra directional count
+    extra_suns: array<vec4<f32>,14>, // direction and RGB pairs
+    solar_disk: vec4<f32>, // solid angle and 1-cos(radius), evaluated in f64
 
 };
 const HDR_ENABLED: bool = false;
@@ -1140,7 +1142,7 @@ fn shell_precise_triangle_distance(t:Triangle,o:vec3<f32>,d:vec3<f32>,origin_low
     return select(end,result,result>=0.0 && result<end);
 }
 struct ShellPoint { hi:vec3<f32>,lo:vec3<f32> }
-fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>)->ShellPoint{
+fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>,outgoing:vec3<f32>)->ShellPoint{
     let a=t.a.xyz;
     let b=t.b.xyz;
     let c=t.c.xyz;
@@ -1152,7 +1154,10 @@ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,s
     // rule out adjacent-facet self-intersection at F32 precision.
     let near_edge=3.2e-5*dot(face,face);
     let nearest_edge=min(sides.x,min(sides.y,sides.z));
-    if abs(nearest_edge)>near_edge {
+    // At grazing incidence a surface offset can be amplified more
+    // than 16 times along either ray. Preserve low bits for such hits,
+    // uncertain edges and every incident origin carrying a residual.
+    if nearest_edge>near_edge && min(abs(dot(d,face)),abs(dot(outgoing,face)))>0.0625*length(face) && all(origin_low==vec3(0.0)) {
         return ShellPoint(shell_refine_origin(t,o,d,distance,snapped),vec3(0.0));
     }
     var ab:array<vec2<f32>,3>;
@@ -1252,6 +1257,26 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
     return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
 }
 
+// The geometric normal owns orientation, ray placement and medium state.
+// Vertex normals describe the optical surface within a tessellated patch.
+fn surface_normal(t:Triangle,point:vec3<f32>,ng:vec3<f32>,incident:vec3<f32>,back:bool)->vec3<f32> {
+    if dot(t.na.xyz,t.na.xyz)==0.0 {return ng;}
+    let a=t.b.xyz-t.a.xyz;
+    let b=t.c.xyz-t.a.xyz;
+    let q=point-t.a.xyz;
+    let plane=cross(a,b);
+    let ia=dot(cross(q,b),plane)/dot(plane,plane);
+    let ib=dot(cross(a,q),plane)/dot(plane,plane);
+    let w=max(vec3(1.0-ia-ib,ia,ib),vec3(0.0));
+    let m=t.na.xyz*w.x+t.nb.xyz*w.y+t.nc.xyz*w.z;
+    if dot(m,m)>1e-12 {
+        let normal=normalize(m);
+        let ns=select(normal,-normal,back);
+        if dot(ns,-incident)>0.0 && dot(ns,ng)>0.0 {return ns;}
+    }
+    return ng;
+}
+
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
@@ -1291,6 +1316,14 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.state.y==MISS {
         if ray.medium.w>0.0 {ray.state.w|=4u;rays[i]=ray;return;}
         if ray.value.w>0.0 || camera.environment.w==0.0 {
+            // Directions without a direct-light proposal can see the disk
+            // on escape. Use chord distance to resolve small angular radii.
+            if camera.solar_disk.x>0.0 && ray.d.w>0.0 {
+                let chord=ray.d.xyz-camera.sun.xyz;
+                if dot(chord,chord)<=2.0*camera.solar_disk.y {
+                    ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.sun_rgb.xyz,ray.value.w);
+                }
+            }
             if HDR_ENABLED {
                 // Lambert already saw the entire HDR source through NEE; a
                 // continuation may still see geometry, but not count escape twice.
@@ -1462,7 +1495,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             weight=rough.weight;
             crosses=rough.crosses;
         } else {
-            let polished_glass=smooth_interface(ray.d.xyz,n,ni,nt,random(&rng));
+            var optical_n=n;
+            if mesh_boundary {
+                let t=triangles[ray.state.y];
+                if dot(t.na.xyz,t.na.xyz)>0.0 {
+                    let ns=surface_normal(t,ray.hit.xyz,n,ray.d.xyz,!entering);
+                    // Decide before sampling Fresnel. Both possible directions
+                    // must stay on their geometric sides, including TIR.
+                    let test=smooth_interface(ray.d.xyz,ns,ni,nt,1.0);
+                    if dot(reflect(ray.d.xyz,ns),n)>0.0 && (!test.transmitted || dot(test.direction,n)<0.0) {
+                        optical_n=ns;
+                    }
+                }
+            }
+            let polished_glass=smooth_interface(ray.d.xyz,optical_n,ni,nt,random(&rng));
             direction=polished_glass.direction;
             weight=polished_glass.weight;
             crosses=polished_glass.transmitted;
@@ -1495,7 +1541,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             var delta=ray.hit.xyz-p0;
             delta[k]=0.0;
             delta[k]=-dot(delta,n0)/n0[k];
-            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low);
+            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low,direction);
             ray.o=vec4(origin.hi,ray.o.w);
             ray.shadow_segment=vec4(origin.lo,-1.0);
         } else {
@@ -1567,23 +1613,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;
     }
-    var n=ng;
     var use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
-    if use_normals {
-        let a=t.b.xyz-t.a.xyz;
-        let b=t.c.xyz-t.a.xyz;
-        let q=ray.hit.xyz-t.a.xyz;
-        let plane=cross(a,b);
-        let ia=dot(cross(q,b),plane)/dot(plane,plane);
-        let ib=dot(cross(a,q),plane)/dot(plane,plane);
-        let w=max(vec3(1.0-ia-ib,ia,ib),vec3(0.0));
-        let m=t.na.xyz*w.x+t.nb.xyz*w.y+t.nc.xyz*w.z;
-        if dot(m,m)>1e-12 {
-            let normal=normalize(m);
-            let ns=select(normal,-normal,back);
-            if dot(ns,-ray.d.xyz)>0.0 && dot(ns,ng)>0.0 { n=ns; }
-        }
-    }
+    var n=surface_normal(t,ray.hit.xyz,ng,ray.d.xyz,back);
     let incoming_weight=ray.weight.xyz;
     var ggx=t.b.w;
     let dielectric_f0=t.na.w;
@@ -1623,7 +1654,12 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     ray.o=vec4(to_scene,ray.o.w);
     let count=u32(camera.back.w);
     let hdr_diffuse=HDR_ENABLED && ggx==0.0;
-    let analytic=count>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
+    let directional=camera.optical_upper.w>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
+    let analytic=count>0u || directional;
+    // One shadow slot per vertex. Split analytic proposals evenly only
+    // when both families exist. Keep panel selection and BSDF streams intact.
+    let mixed_sources=count>0u && directional;
+    let choose_finite=count>0u && (!directional || (hash32(ray.state.x ^ 0x4d495845u) & 1u)==0u);
     var hdri_rng=hash32(ray.state.x ^ 0x48445249u);
     let sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
     let inv_source=select(1.0,2.0,hdr_diffuse && analytic);
@@ -1635,7 +1671,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.shadow=vec4(ray.weight.xyz*pick.radiance*(inv_source*c/(PI*pick.pdf)),0);
             ray.state.z=1u;
         }
-    } else if count>0u {
+    } else if choose_finite {
         // Independent PCG stream; transport dimensions and the legacy branch are unchanged.
         var direct_rng=hash32(ray.state.x ^ 0x4c494748u);
         let draw=random(&direct_rng);
@@ -1715,28 +1751,56 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     } else {
-        let cos_sun=max(0.0,dot(n,camera.sun.xyz));
-        if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
-            ray.shadow_segment=vec4(camera.sun.xyz,FAR);
+        var sun_dir=camera.sun.xyz;
+        var sun_power=camera.sun_rgb.xyz;
+        var sample_disk=camera.solar_disk.x>0.0;
+        if camera.optical_upper.w>0u {
+            // Independent selection within the directional family. Its
+            // reciprocal PMF is separate from the finite and HDR choices.
+            let sources=camera.optical_upper.w+1u;
+            let u=f32(hash32(ray.state.x ^ 0x53554e53u)>>8u)/16777216.0;
+            let slot=min(u32(u*f32(sources)),sources-1u);
+            if slot>0u {
+                sample_disk=false;
+                let base=2u*(slot-1u);
+                sun_dir=camera.extra_suns[base].xyz;
+                sun_power=camera.extra_suns[base+1u].xyz;
+            }
+            sun_power*=f32(sources);
+        }
+        if sample_disk {
+            var disk_rng=hash32(ray.state.x ^ 0x4449534bu);
+            let dz=random(&disk_rng)*camera.solar_disk.y;
+            let radius=sqrt(dz*(2.0-dz));
+            let phi=2.0*PI*random(&disk_rng);
+            let tangent=normalize(cross(select(vec3<f32>(0,1,0),vec3<f32>(0,0,1),abs(sun_dir.z)<0.8),sun_dir));
+            sun_dir=normalize(sun_dir*(1.0-dz)+radius*(tangent*cos(phi)+cross(sun_dir,tangent)*sin(phi)));
+            sun_power*=camera.solar_disk.x;
+        }
+        let cos_sun=max(0.0,dot(n,sun_dir));
+        if cos_sun>0.0 && (!use_normals || dot(ng,sun_dir)>0.0) && any(sun_power>vec3<f32>(0)) {
+            ray.shadow_segment=vec4(sun_dir,FAR);
             if aged {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*evaluate_weathered(ggx_frame,v,camera.sun.xyz,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
+                ray.shadow=vec4(incoming_weight*sun_power*evaluate_weathered(ggx_frame,v,sun_dir,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
             } else if opaque_coat {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_coated_opaque(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,t.glass.xyz,ms_blend),0);
+                ray.shadow=vec4(incoming_weight*sun_power*eval_coated_opaque(ggx_frame,v,sun_dir,albedo,dielectric_f0,t.glass.xyz,ms_blend),0);
             } else if opaque_dielectric {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_opaque_dielectric(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0),0);
+                ray.shadow=vec4(incoming_weight*sun_power*eval_opaque_dielectric(ggx_frame,v,sun_dir,albedo,dielectric_f0),0);
             } else if mixed_metal {
                 let diffuse=albedo*(cos_sun/PI);
-                let specular=eval_conductor(ggx_frame,v,camera.sun.xyz,albedo)+ggx_multiple(ggx_frame,v,camera.sun.xyz,albedo,ms_blend);
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*mix(diffuse,specular,metallic),0);
+                let specular=eval_conductor(ggx_frame,v,sun_dir,albedo)+ggx_multiple(ggx_frame,v,sun_dir,albedo,ms_blend);
+                ray.shadow=vec4(incoming_weight*sun_power*mix(diffuse,specular,metallic),0);
             } else if ggx>0.0 {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*(eval_conductor(ggx_frame,v,camera.sun.xyz,albedo)+ggx_multiple(ggx_frame,v,camera.sun.xyz,albedo,ms_blend)),0);
+                ray.shadow=vec4(incoming_weight*sun_power*(eval_conductor(ggx_frame,v,sun_dir,albedo)+ggx_multiple(ggx_frame,v,sun_dir,albedo,ms_blend)),0);
             } else {
-                ray.shadow=vec4(ray.weight.xyz*camera.sun_rgb.xyz*(cos_sun/PI),0);
+                ray.shadow=vec4(ray.weight.xyz*sun_power*(cos_sun/PI),0);
             }
             ray.state.z=1u;
         }
     }
-    if hdr_diffuse && !sample_map && ray.state.z==1u {ray.shadow=vec4(ray.shadow.xyz*inv_source,0);}
+    if (hdr_diffuse || mixed_sources) && !sample_map && ray.state.z==1u {
+        ray.shadow=vec4(ray.shadow.xyz*(inv_source*select(1.0,2.0,mixed_sources)),0);
+    }
     var rng=ray.state.x;
     var sample_conductor=select(ggx>0.0,metallic==1.0,aged);
     if mixed_metal {
