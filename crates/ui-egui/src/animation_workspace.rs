@@ -123,6 +123,7 @@ pub(crate) struct State {
     metadata_request: Option<(u64, u64, Value)>,
     camera_request: Option<(u64, u64, Vec<solidcraft_engine::doc::study_camera::StudyCameraKey>)>,
     selected_keys: Selection,
+    marquee: Option<Marquee>,
     selection_revision: Option<u64>,
     active_track: Option<(u64, usize)>,
     locked_tracks: std::collections::BTreeSet<(u64, usize)>,
@@ -137,6 +138,14 @@ pub(crate) struct State {
     pending: Option<PendingPose>,
     shown: Option<(PoseKey, Pose)>,
     failed: Option<PoseKey>,
+}
+
+#[derive(Clone, Copy)]
+struct Marquee {
+    track: (u64, usize),
+    step: f64,
+    y_from_center: f32,
+    additive: bool,
 }
 
 #[derive(Clone)]
@@ -172,6 +181,7 @@ impl State {
 
     fn clear_selection(&mut self) {
         self.selected_keys.clear();
+        self.marquee = None;
         self.active_track = None;
         self.retime_offset = 0.0;
         self.retime_scale = None;
@@ -461,7 +471,7 @@ enum Lane<'a> {
     Ruler(Option<&'a std::ops::Range<usize>>),
     Camera(Option<f64>),
     Marker(Option<f64>),
-    Joint { joint: u64, dof: usize, active: bool, selected: &'a [MovementKey], locked: bool, snap: bool },
+    Joint { joint: u64, dof: usize, active: bool, selected: &'a [MovementKey], locked: bool, snap: bool, marquee: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -471,6 +481,7 @@ enum LaneEvent {
     Key(f64),
     DragStart(f64),
     DragEnd(f64, f64),
+    MarqueeStart { step: f64, y_from_center: f32, additive: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -498,7 +509,16 @@ impl TimeAxis {
     }
 }
 
-fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: &[KeyTrack<'_>], label: &str, lane: Lane<'_>) -> Option<LaneEvent> {
+fn key_lane(
+    ui: &mut egui::Ui,
+    width: f32,
+    axis: TimeAxis,
+    cursor: f64,
+    tracks: &[KeyTrack<'_>],
+    label: &str,
+    lane: Lane<'_>,
+    bounds: Option<&mut egui::Rect>,
+) -> Option<LaneEvent> {
     let t = Tokens::get();
     let inset = key_lane_left_inset(width, &t);
     if width <= inset + t.space_12 {
@@ -509,6 +529,9 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
     let end = axis.end();
     let track = !matches!(lane, Lane::Ruler(_));
     let (r, hit) = ui.allocate_exact_size(egui::vec2(width, key_lane_height(&t, track)), egui::Sense::click_and_drag());
+    if let Some(bounds) = bounds {
+        *bounds = r;
+    }
     if !ui.is_rect_visible(r) {
         return None;
     }
@@ -645,6 +668,8 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
     } else {
         label.to_owned()
     };
+    let tip =
+        if matches!(lane, Lane::Joint { .. }) && hovered_key.is_none() { format!("{tip}\n{}", tr!("animation.selection.marquee_hint")) } else { tip };
     let hit = hit.backing_on_hover_text(tip);
     hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), cursor, label));
     if hit.has_focus() && ui.is_enabled() {
@@ -661,7 +686,23 @@ fn key_lane(ui: &mut egui::Ui, width: f32, axis: TimeAxis, cursor: f64, tracks: 
         hit.request_focus();
     }
     let drag_id = hit.id.with("movement_key_drag");
-    if let Lane::Joint { locked, snap, .. } = lane {
+    if let Lane::Joint { locked, snap, marquee, .. } = lane {
+        if marquee {
+            return None;
+        }
+        if hit.drag_started()
+            && ui.is_enabled()
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            && origin.x >= left
+            && origin.x <= right
+            && ui.input(|i| i.modifiers.shift)
+        {
+            return Some(LaneEvent::MarqueeStart {
+                step: step_at(origin.x),
+                y_from_center: origin.y - y,
+                additive: ui.input(|i| i.modifiers.command || i.modifiers.ctrl),
+            });
+        }
         if hit.drag_started()
             && !locked
             && ui.is_enabled()
@@ -1729,6 +1770,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                     state.cursor = state.cursor.min(last);
                     if panel.minimized {
+                        state.marquee = None;
                         return steps;
                     }
                     let mut model_keys = Vec::new();
@@ -1807,7 +1849,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if state.selected.is_some() {
                         let scrub = ui
                             .add_enabled_ui(idle, |ui| {
-                                key_lane(ui, lane_width, axis, state.cursor, &tracks, timeline_label, Lane::Ruler(state.export_marks.as_ref()))
+                                key_lane(ui, lane_width, axis, state.cursor, &tracks, timeline_label, Lane::Ruler(state.export_marks.as_ref()), None)
                             })
                             .inner;
                         if let Some(LaneEvent::Seek(at)) = scrub {
@@ -1833,7 +1875,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 && let Some(study) = sources.studies.iter().find(|study| study.id == id)
                             {
                                 if !state.movement_folded {
+                                    let mut movement_rows = Vec::new();
                                     for key in &study.keys {
+                                        let mut bounds = egui::Rect::NOTHING;
                                         let joint = source_doc.joint(key.joint).map_or_else(|| format!("#{}", key.joint), |joint| joint.name.clone());
                                         let label = format!("{joint} · {}", key.index + 1);
                                         let seek = ui
@@ -1853,12 +1897,17 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                             selected: state.selected_keys.keys(),
                                                             locked: state.locked_tracks.contains(&(key.joint, key.index)),
                                                             snap: !state.snap_disabled,
+                                                            marquee: state.marquee.is_some(),
                                                         },
+                                                        Some(&mut bounds),
                                                     )
                                                 })
                                                 .inner
                                             })
                                             .inner;
+                                        if bounds.is_positive() {
+                                            movement_rows.push((bounds, key));
+                                        }
                                         if let Some(event) = seek {
                                             let track = (key.joint, key.index);
                                             match event {
@@ -1895,6 +1944,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     state.cursor = step;
                                                     state.playing = false;
                                                 }
+                                                LaneEvent::MarqueeStart { step, y_from_center, additive } => {
+                                                    if !state.playing && state.video.is_none() {
+                                                        state.marquee = Some(Marquee { track, step, y_from_center, additive });
+                                                    }
+                                                }
                                                 LaneEvent::DragEnd(step, offset) => {
                                                     let address = MovementKey { joint: key.joint, dof: key.index, step };
                                                     if state.selected_keys.keys().contains(&address) {
@@ -1904,6 +1958,71 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                     }
+                                    if let Some(drag) = state.marquee {
+                                        let pointer = ui.input(|i| i.pointer.latest_pos());
+                                        let cancel =
+                                            !idle || state.playing || state.video.is_some() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        let released = ui.input(|i| !i.pointer.primary_down());
+                                        let origin = movement_rows.iter().find(|(_, key)| (key.joint, key.index) == drag.track);
+                                        if !cancel
+                                            && let Some(pointer) = pointer
+                                            && let Some((origin, _)) = origin
+                                            && let Some((first_row, _)) = movement_rows.first()
+                                            && let Some((last_row, _)) = movement_rows.last()
+                                        {
+                                            let left = origin.left() + key_lane_left_inset(lane_width, &t);
+                                            let right = origin.right() - t.space_12;
+                                            if right > left {
+                                                let start = egui::pos2(axis.x(left, right, drag.step), origin.center().y + drag.y_from_center);
+                                                let end =
+                                                    egui::pos2(pointer.x.clamp(left, right), pointer.y.clamp(first_row.top(), last_row.bottom()));
+                                                let rect = egui::Rect::from_two_pos(start, end);
+                                                let ink = ui.painter().with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
+                                                    egui::pos2(left, first_row.top()),
+                                                    egui::pos2(right, last_row.bottom()),
+                                                )));
+                                                ink.rect_filled(rect, 0.0, t.accent.gamma_multiply(0.15));
+                                                ink.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                                                if released {
+                                                    let end_step = axis
+                                                        .range
+                                                        .domain_at(f64::from((end.x - left) / (right - left)))
+                                                        .unwrap_or(axis.range.start())
+                                                        * last;
+                                                    let chosen = movement_rows
+                                                        .iter()
+                                                        .filter(|(row, key)| {
+                                                            row.bottom() >= rect.top()
+                                                                && row.top() <= rect.bottom()
+                                                                && !state.locked_tracks.contains(&(key.joint, key.index))
+                                                        })
+                                                        .map(|(_, key)| (key.joint, key.index, key.points.as_slice()));
+                                                    if state.selected_keys.marquee(
+                                                        chosen,
+                                                        drag.step.min(end_step),
+                                                        drag.step.max(end_step),
+                                                        drag.additive,
+                                                    ) {
+                                                        state.active_track = state
+                                                            .selected_keys
+                                                            .keys()
+                                                            .first()
+                                                            .map(|key| key.track())
+                                                            .filter(|track| state.selected_keys.keys().iter().all(|key| key.track() == *track));
+                                                        state.camera_editor.reset_selection();
+                                                        state.clip_editor.reset();
+                                                        state.marker_editor.reset();
+                                                        ui.ctx().request_repaint();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if cancel || released || origin.is_none() {
+                                            state.marquee = None;
+                                        }
+                                    }
+                                } else {
+                                    state.marquee = None;
                                 }
                                 if let Some(packet) =
                                     state.clip_editor.lane(app, ui, lane_width, axis, study, idle && !state.playing && state.video.is_none())
@@ -1928,6 +2047,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     &[&camera_keys],
                                                     tr!(app, "render.fixed_camera"),
                                                     Lane::Camera(selected),
+                                                    None,
                                                 )
                                             })
                                             .inner
@@ -1971,6 +2091,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                 &[&marker_keys],
                                                 tr!(app, "animation.markers.edit"),
                                                 Lane::Marker(state.marker_editor.selected()),
+                                                None,
                                             )
                                         })
                                         .inner
@@ -2236,6 +2357,64 @@ mod tests {
         assert!(!pose_is_exact(3.25, 24, 3, 24));
         assert!(!pose_is_exact(3.75, 24, 4, 24));
         assert!(!pose_is_exact(240.0, 528, 55, 120));
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn marquee_shift_drag_selects_real_keys_across_lanes_without_editing_the_study() {
+        use egui::{Event, Modifiers, PointerButton};
+        assert!(enabled());
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.preferences.ribbon_tabs_only = false;
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            h.app.run("component.create", json!({"name":name})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.ground", json!({"occurrence":"A","grounded":true})).unwrap();
+        h.app.run("joint.create", json!({"type":"cylindrical","a":{"face":[10,5,5]},"b":{"face":[20,5,5]},"name":"Rail"})).unwrap();
+        h.app
+            .run(
+                "motion.study",
+                json!({"steps":24,"keys":[
+                    {"joint":"Rail","index":0,"points":[[0,0],[8.25,10],[8.2501,11],[24,40]]},
+                    {"joint":"Rail","index":1,"points":[[0,10],[9,12],[18,15],[24,22]]}
+                ]}),
+            )
+            .unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
+        h.step(&json!({"click":{"handle":"workspace:menu:animation"}})).unwrap();
+        h.frames(5);
+        let doc = h.app.session.doc.clone();
+        let history = (h.app.session.revision, h.app.session.undo.len());
+        let joint = doc.assembly.studies[0].keys[0].joint;
+        let key = |dof, step| MovementKey { joint, dof, step };
+        let row = |dof| crate::scenario::rect_of(&format!("animation:tracks:joint:{joint}:{dof}")).unwrap();
+        let a = row(0);
+        let b = row(1);
+        let t = Tokens::get();
+        let left = a.left() + key_lane_left_inset(a.width(), &t);
+        let right = a.right() - t.space_12;
+        let at = |r: egui::Rect, step: f32| egui::pos2(left + (right - left) * (step / 24.0), r.center().y);
+        let mut drag = |from, to, additive| {
+            let mods = Modifiers { ctrl: additive, shift: true, ..Default::default() };
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: mods };
+            h.frame_with_modifiers(vec![Event::PointerMoved(from), button(from, true)], mods);
+            h.frame_with_modifiers(vec![Event::PointerMoved(to)], mods);
+            assert!(h.app.animation_workspace_state.marquee.is_some());
+            h.frame_with_modifiers(vec![button(to, false)], mods);
+            assert!(h.app.animation_workspace_state.marquee.is_none());
+            h.app.animation_workspace_state.selected_keys.keys().to_vec()
+        };
+        assert_eq!(drag(at(a, 6.0), at(b, 12.0), false), [key(0, 8.25), key(0, 8.2501), key(1, 9.0)]);
+        assert_eq!(drag(at(b, 20.0), at(b, 15.0), true), [key(0, 8.25), key(0, 8.2501), key(1, 9.0), key(1, 18.0)]);
+        assert_eq!(h.app.session.doc, doc);
+        assert_eq!((h.app.session.revision, h.app.session.undo.len()), history);
     }
 
     #[test]
