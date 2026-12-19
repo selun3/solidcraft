@@ -87,3 +87,6 @@ coverage. With no expected counts a valid prefix can be summarized for
 diagnosis. Batch coverage alone cannot establish that encoding and the job
 completed. Check terminal status separately. For cancellation, measure
 the native click, acknowledgement and terminal event independently.
+
+See the [Radeon paired capture](BATCH-RESULTS.md) for a synthetic ImageHost
+fixture, the per-process measurements and limits of the short run.
