@@ -416,15 +416,22 @@ impl TiledExecutor {
     }
 }
 
-// Conservative experimental envelope for the measured optical controls.
+// Keep the wider dense-CAD envelope within the tested 1080p to UHD range.
 fn auto_tile(w: u32, h: u32, scale: u32, triangles: u64) -> bool {
-    scale == 1 && w >= 512 && h >= 256 && triangles <= 100_000
+    let dense = (1920..=3840).contains(&w) && (1080..=2160).contains(&h) && triangles <= 1_210_000;
+    scale == 1 && w >= 512 && h >= 256 && (triangles <= 100_000 || dense)
 }
 #[test]
 fn auto_tile_bounds() {
     assert!(auto_tile(3840, 2160, 1, 100_000));
     assert!(!auto_tile(3840, 2160, 2, 70_000));
-    assert!(!auto_tile(3840, 2160, 1, 100_001));
+    assert!(auto_tile(1920, 1080, 1, 1_204_109));
+    assert!(auto_tile(3840, 2160, 1, 1_210_000));
+    assert!(!auto_tile(3840, 2160, 1, 1_210_001));
+    assert!(!auto_tile(3840, 2160, 2, 1_204_109));
+    assert!(!auto_tile(1919, 1080, 1, 100_001));
+    assert!(!auto_tile(1920, 1079, 1, 100_001));
+    assert!(!auto_tile(7680, 4320, 1, 1_204_109));
     assert!(!auto_tile(3840, 128, 1, 1));
 }
 impl ImageExecutor for TiledExecutor {
