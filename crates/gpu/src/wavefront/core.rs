@@ -1006,6 +1006,65 @@ pub(super) struct Run {
     analytic_trace: bool,
     pub(super) sample: u32,
 }
+/// A 1× tile can be decoded into its final rows. Other snapshots (including
+/// the 2× reconstruction input) still need contiguous, owned samples.
+enum ReadTarget<'a> {
+    Image(&'a mut Vec<[f32; 4]>),
+    Band { rows: &'a mut [[f32; 4]], stride: usize },
+}
+
+fn decode_band(
+    rows: &mut [[f32; 4]],
+    stride: usize,
+    x: usize,
+    width: usize,
+    pixels: &[[u8; 16]],
+    decode: impl Fn((usize, &[u8; 16])) -> [f32; 4],
+    invalid: impl Fn(&[f32; 4]) -> bool,
+) -> Option<(usize, [f32; 4])> {
+    debug_assert_eq!(pixels.len() % width, 0);
+    for (j, src) in pixels.chunks_exact(width).enumerate() {
+        let start = j * stride + x;
+        let dst = &mut rows[start..start + width];
+        for (i, (out, pixel)) in dst.iter_mut().zip(src).enumerate() {
+            let index = j * width + i;
+            let value = decode((index, pixel));
+            if invalid(&value) {
+                return Some((index, value));
+            }
+            *out = value;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::decode_band;
+
+    #[test]
+    fn direct_band_writes_only_the_clipped_tile_with_tile_local_indices() {
+        let pixels = [[1u8; 16], [2; 16], [3; 16], [4; 16]];
+        let mut band = [[-1.0; 4]; 15];
+        let failure = decode_band(&mut band, 5, 3, 2, &pixels, |(i, p)| [i as f32, f32::from(p[0]), 0.0, 1.0], |_| false);
+        assert_eq!(failure, None);
+        let mut expected = [[-1.0; 4]; 15];
+        for (i, dst) in [3, 4, 8, 9].into_iter().enumerate() {
+            expected[dst] = [i as f32, (i + 1) as f32, 0.0, 1.0];
+        }
+        assert_eq!(band, expected);
+    }
+
+    #[test]
+    fn direct_band_reports_first_invalid_sample_before_writing_it() {
+        let mut band = [[0.0; 4]; 8];
+        let failure = decode_band(&mut band, 4, 1, 2, &[[1; 16]; 4], |(i, _)| [i as f32; 4], |v| v[3] > 1.0);
+        assert_eq!(failure, Some((2, [2.0; 4])));
+        assert_eq!(band[2], [1.0; 4]);
+        assert_eq!(&band[4..], &[[0.0; 4]; 4]);
+    }
+}
+
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
 /// report both because a 2× raster has four paths per output footprint.
 fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
@@ -1396,7 +1455,8 @@ impl Run {
         total: u32,
         read: Option<TileRead>,
         timing: Option<&mut super::batch_timing::Batch>,
-        consume: impl FnOnce(Vec<[f32; 4]>),
+        band: &mut [[f32; 4]],
+        stride: usize,
     ) -> Result<()> {
         let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, false);
         self.pass_during(count, timing, |run, mut timing| {
@@ -1408,14 +1468,7 @@ impl Run {
             if let Some(t) = timing.as_deref_mut() {
                 t.previous_ready(std::time::Instant::now());
             }
-            let image = run.decode_read(&read.buffer, read.pixels, read.sample, Some(read.region))?;
-            if let Some(t) = timing.as_deref_mut() {
-                t.decoded(std::time::Instant::now());
-            }
-            consume(image);
-            if let Some(t) = timing {
-                t.merged(std::time::Instant::now());
-            }
+            run.decode_read(&read.buffer, read.pixels, read.sample, Some(read.region), ReadTarget::Band { rows: band, stride }, timing)?;
             Ok(())
         })
     }
@@ -1517,12 +1570,19 @@ impl Run {
         }
     }
     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
-        self.snapshot_with_region(None)
+        let mut image = Vec::new();
+        self.snapshot_into(None, ReadTarget::Image(&mut image))?;
+        Ok(image)
     }
     pub(super) fn snapshot_in_tile(&self, x: u32, y: u32, width: u32, scale: u32) -> Result<Vec<[f32; 4]>> {
-        self.snapshot_with_region(Some([x, y, width * scale, scale]))
+        let mut image = Vec::new();
+        self.snapshot_into(Some([x, y, width * scale, scale]), ReadTarget::Image(&mut image))?;
+        Ok(image)
     }
-    fn snapshot_with_region(&self, region: Option<[u32; 4]>) -> Result<Vec<[f32; 4]>> {
+    pub(super) fn snapshot_to_band(&self, x: u32, y: u32, width: u32, rows: &mut [[f32; 4]], stride: usize) -> Result<()> {
+        self.snapshot_into(Some([x, y, width, 1]), ReadTarget::Band { rows, stride })
+    }
+    fn snapshot_into(&self, region: Option<[u32; 4]>, target: ReadTarget<'_>) -> Result<()> {
         if self.sample == 0 {
             return Err("wavefront film contains no completed pass".into());
         }
@@ -1538,7 +1598,7 @@ impl Run {
         });
         self.wait(index)?;
         recv.recv_timeout(Duration::from_secs(5))??;
-        self.decode_read(&self.readback, self.pixels, self.sample, region)
+        self.decode_read(&self.readback, self.pixels, self.sample, region, target, None)
     }
     pub(super) fn begin_read(&mut self, region: [u32; 4], mode: u8) -> Result<TileRead> {
         if self.sample == 0 || self.adaptive.is_some() || self.gpu.recovers_scene() {
@@ -1567,13 +1627,24 @@ impl Run {
         // after submitting the next trace. Other modes wait at reset.
         Ok(TileRead { copy: (mode == 3).then_some(copy), buffer: self.readback.clone(), ready, pixels: self.pixels, sample: self.sample, region })
     }
-    fn decode_read(&self, buffer: &wgpu::Buffer, pixel_count: u32, sample: u32, region: Option<[u32; 4]>) -> Result<Vec<[f32; 4]>> {
+    fn decode_read(
+        &self,
+        buffer: &wgpu::Buffer,
+        pixel_count: u32,
+        sample: u32,
+        region: Option<[u32; 4]>,
+        target: ReadTarget<'_>,
+        mut timing: Option<&mut super::batch_timing::Batch>,
+    ) -> Result<()> {
         let image_bytes = pixel_count as usize * 16;
         let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
         let slice = buffer.slice(..read_bytes);
         let mapped = slice.get_mapped_range()?;
-        let mut image = Vec::new();
-        image.try_reserve_exact(pixel_count as usize)?;
+        let mut scratch = Vec::new();
+        let (image, mut band) = match target {
+            ReadTarget::Image(v) => (v, None),
+            ReadTarget::Band { rows, stride } => (&mut scratch, Some((rows, stride))),
+        };
         let pixels = mapped[..image_bytes].as_chunks::<16>().0;
 
         let adaptive = self.adaptive.as_deref();
@@ -1593,11 +1664,17 @@ impl Run {
             && let Some(pool) = super::film::display_pool()
         {
             use rayon::prelude::*;
+            image.try_reserve_exact(pixel_count as usize)?;
             pool.install(|| {
-                pixels.par_iter().enumerate().with_min_len(4096).map(decode).collect_into_vec(&mut image);
+                pixels.par_iter().enumerate().with_min_len(4096).map(decode).collect_into_vec(image);
                 image.par_iter().with_min_len(4096).position_first(invalid).map(|i| (i, image[i]))
             })
+        } else if let Some((rows, stride)) = &mut band {
+            let [x, _, width, scale] = region.expect("band requires a tile");
+            debug_assert_eq!(scale, 1);
+            decode_band(rows, *stride, x as usize, width as usize, pixels, decode, invalid)
         } else {
+            image.try_reserve_exact(pixel_count as usize)?;
             let mut bad = None;
             for (i, pixel) in pixels.iter().enumerate() {
                 let v = decode((i, pixel));
@@ -1642,7 +1719,23 @@ impl Run {
         }
         drop(mapped);
         buffer.unmap();
-        Ok(image)
+        if let Some(t) = timing.as_deref_mut() {
+            t.decoded(std::time::Instant::now());
+        }
+        // Only the opt-in parallel decoder materializes a separate 1× tile.
+        if let Some((rows, stride)) = band
+            && !image.is_empty()
+        {
+            let [x, _, width, _] = region.expect("band requires a tile");
+            for (j, row) in image.chunks_exact(width as usize).enumerate() {
+                let start = j * stride + x as usize;
+                rows[start..start + row.len()].copy_from_slice(row);
+            }
+        }
+        if let Some(t) = timing {
+            t.merged(std::time::Instant::now());
+        }
+        Ok(())
     }
 }
 

@@ -1043,10 +1043,7 @@ impl ImageWork for TiledWork {
             let before = run.sample;
             let mut timing =
                 self.batch_timing.as_ref().map(|frame| frame.start(self.finished_tiles, before, self.read_mode, self.deferred.is_some()));
-            run.pass_tile(self.options.samples, self.deferred.take(), timing.as_mut(), |raw| {
-                merge_tile(self.plan, self.x - tw, tw, h, &raw, &mut self.band)
-            })
-            .map_err(device_error)?;
+            run.pass_tile(self.options.samples, self.deferred.take(), timing.as_mut(), &mut self.band, width as usize).map_err(device_error)?;
             let wall = timing.as_ref().map(|t| t.elapsed());
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 let elapsed = start.elapsed();
@@ -1071,6 +1068,8 @@ impl ImageWork for TiledWork {
                 eprintln!("PERF_ROUTE,tile_read,{}", self.read_mode);
             }
             self.deferred = Some(run.begin_read([self.x, self.y, w, 1], self.read_mode).map_err(device_error)?);
+        } else if self.plan.scale == 1 {
+            run.snapshot_to_band(self.x, self.y, w, &mut self.band, width as usize).map_err(device_error)?;
         } else {
             let raw = run.snapshot_in_tile(self.x, self.y, w, self.plan.scale).map_err(device_error)?;
             merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);
