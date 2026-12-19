@@ -5275,6 +5275,25 @@ fn refused_product_capture_is_cached_until_identity_changes_or_explicit_retry() 
 }
 
 #[test]
+fn product_preview_error_clears_panels_and_navigation_at_compact_sizes() {
+    for (width, height) in [(900, 560), (1280, 720)] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        enter(&mut h.app, true).unwrap();
+        h.frames(5);
+        let card = crate::scenario::rect_of("render:preview-error").unwrap();
+        let layout = h.app.viewport.layout.as_ref().unwrap();
+        let usable = layout.usable.as_ref().unwrap();
+        assert!(usable.contains_rect(crate::panel_runtime::logical_rect(card)), "{width} × {height}: {card:?} in {usable:?}");
+        for handle in ["dialog:report:render.preview_failure", "render:preview-retry"] {
+            let item = crate::scenario::rect_of(handle).unwrap();
+            assert!(card.contains_rect(item), "{handle}: {item:?} in {card:?}");
+        }
+        h.step(&json!({"click":{"handle":"render:preview-retry"}})).unwrap();
+    }
+}
+
+#[test]
 fn product_preview_error_uses_shared_wrapped_surface_and_explicit_retry_target() {
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width":1280,"height":800}));

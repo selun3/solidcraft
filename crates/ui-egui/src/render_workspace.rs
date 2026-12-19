@@ -3225,7 +3225,16 @@ impl State {
 /// on the user-selected background (which may have the opposite theme contrast).
 fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error: &str) {
     let t = Tokens::get();
-    let bounded = if app.viewport.tile.is_some() { rect } else { crate::shell::workspace_content(app, crate::shell::panel_bounds(app, rect)) };
+    // The host viewport includes floating panels. Reserve their footprints and
+    // the navigator without moving the underlying product camera.
+    let bounded = if let Some(usable) = app.viewport.layout.as_ref().and_then(|layout| layout.usable.as_ref()) {
+        let obstacles: Vec<_> = usable.obstacles.iter().copied().map(crate::panel_runtime::egui_rect).collect();
+        crate::viewport_layout::free_rect(rect.intersect(crate::panel_runtime::egui_rect(usable.domain)), &obstacles)
+    } else if app.viewport.tile.is_some() {
+        rect
+    } else {
+        crate::shell::workspace_content(app, crate::shell::panel_bounds(app, rect))
+    };
     let bounded = bounded.shrink(t.space_12);
     // At tiny window sizes the shell may leave no room for the shared error card.
     if !bounded.is_finite() || bounded.width() < t.control_height + 2.0 * t.space_8 || bounded.height() < t.control_height + 2.0 * t.space_8 {
@@ -3234,9 +3243,9 @@ fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error:
     ui.scope_builder(egui::UiBuilder::new().max_rect(bounded), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(bounded));
         ui.set_max_width(bounded.width().min(t.form_card_width * 2.0));
-        crate::ui_kit::Panel::feature_frame(ui.ctx(), crate::ui_kit::LayoutMode::Floating, crate::frame::Side::Left).inner_margin(t.space_8).show(
-            ui,
-            |ui| {
+        let card = crate::ui_kit::Panel::feature_frame(ui.ctx(), crate::ui_kit::LayoutMode::Floating, crate::frame::Side::Left)
+            .inner_margin(t.space_8)
+            .show(ui, |ui| {
                 crate::ui_kit::text(ui, error, crate::ui_kit::Text::Error("render.preview_failure"));
                 crate::ui_kit::text(ui, tr!(app, "render.preview_unavailable_help"), crate::ui_kit::Text::Note("render.preview_unavailable_help"));
                 let retry = crate::ui_kit::button(ui, tr!(app, "render.preview_retry"), crate::ui_kit::Button::Normal);
@@ -3245,8 +3254,8 @@ fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error:
                     invalidate_scene(app);
                     ui.ctx().request_repaint();
                 }
-            },
-        );
+            });
+        crate::scenario::publish_rect("render:preview-error", card.response.rect);
     });
 }
 
