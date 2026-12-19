@@ -1282,21 +1282,42 @@ impl Run {
         self.pass_batch(count)
     }
     fn pass_batch(&mut self, count: u32) -> Result<()> {
-        self.pass_during(count, |_| Ok(()))
+        self.pass_during(count, None, |_, _| Ok(()))
     }
-    pub(super) fn pass_with_read(&mut self, total: u32, read: TileRead, consume: impl FnOnce(Vec<[f32; 4]>)) -> Result<()> {
+    pub(super) fn pass_tile(
+        &mut self,
+        total: u32,
+        read: Option<TileRead>,
+        timing: Option<&mut super::batch_timing::Batch>,
+        consume: impl FnOnce(Vec<[f32; 4]>),
+    ) -> Result<()> {
         let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, false);
-        self.pass_during(count, |run| {
+        self.pass_during(count, timing, |run, mut timing| {
+            let Some(read) = read else { return Ok(()) };
             if let Some(copy) = read.copy {
                 run.wait(copy)?;
             }
             read.ready.recv_timeout(Duration::from_secs(5))??;
+            if let Some(t) = timing.as_deref_mut() {
+                t.previous_ready(std::time::Instant::now());
+            }
             let image = run.decode_read(&read.buffer, read.pixels, read.sample, Some(read.region))?;
+            if let Some(t) = timing.as_deref_mut() {
+                t.decoded(std::time::Instant::now());
+            }
             consume(image);
+            if let Some(t) = timing {
+                t.merged(std::time::Instant::now());
+            }
             Ok(())
         })
     }
-    fn pass_during(&mut self, count: u32, during: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
+    fn pass_during(
+        &mut self,
+        count: u32,
+        mut timing: Option<&mut super::batch_timing::Batch>,
+        during: impl FnOnce(&Self, Option<&mut super::batch_timing::Batch>) -> Result<()>,
+    ) -> Result<()> {
         self.gpu.ensure_available()?;
         if !(1..=super::sample_batch::MAX_BATCH).contains(&count) {
             return Err("invalid wavefront sample batch".into());
@@ -1314,11 +1335,20 @@ impl Run {
         // Include mapping registration in the host submission interval.
         let submit = start.map(|t| t.elapsed());
         let wait_start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
-        let previous = during(self);
+        if let Some(t) = timing.as_deref_mut() {
+            t.submitted(std::time::Instant::now());
+        }
+        let previous = during(self, timing.as_deref_mut());
         self.wait(last)?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.completed(std::time::Instant::now());
+        }
         previous?;
         if let (Some(profile), Some(mapped), Some(submit), Some(wait_start)) = (&mut self.timestamp_profile, mapped, submit, wait_start) {
-            profile.collect(count, self.pixels, mapped, submit, wait_start.elapsed())?;
+            let span = profile.collect(count, self.pixels, mapped, submit, wait_start.elapsed())?;
+            if let Some(t) = timing {
+                t.gpu_ns = Some(span);
+            }
         }
         if let Some(sparse) = &mut self.sparse_tail {
             sparse.completed(count, self.depth);
