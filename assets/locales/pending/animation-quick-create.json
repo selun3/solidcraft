@@ -4,69 +4,79 @@
     "animation.quick.orbit": "دوران مداري",
     "animation.quick.orbit_help": "تدور كاميرا الفحص حول هدفها بمقدار 360° بدءًا من مؤشر التشغيل.",
     "animation.quick.orbit_space": "اترك إطارين فارغين على الأقل على مسار الكاميرا واضبط المدة لتناسب الفراغ.",
-    "animation.quick.study": "اختر دراسة حركة وأوقف التشغيل والتصدير."
+    "animation.quick.study": "اختر دراسة حركة وأوقف التشغيل والتصدير.",
+    "animation.quick.demonstrate": "عرض الحركة"
   },
   "ca": {
     "animation.quick.create": "Creació ràpida",
     "animation.quick.orbit": "Òrbita",
     "animation.quick.orbit_help": "Gira la càmera d’inspecció 360° al voltant de l’objectiu des del cursor.",
     "animation.quick.orbit_space": "Deixa almenys dos fotogrames lliures a la pista de càmera i ajusta la durada a l’espai lliure.",
-    "animation.quick.study": "Selecciona un estudi de moviment i atura la reproducció i l’exportació."
+    "animation.quick.study": "Selecciona un estudi de moviment i atura la reproducció i l’exportació.",
+    "animation.quick.demonstrate": "Demostra el moviment"
   },
   "de": {
     "animation.quick.create": "Schnell erstellen",
     "animation.quick.orbit": "Umlauf",
     "animation.quick.orbit_help": "Die Inspektionskamera ab dem Abspielkopf um 360° um ihr Ziel drehen.",
     "animation.quick.orbit_space": "Mindestens zwei Bilder auf der Kameraspur freilassen und die Dauer an die Lücke anpassen.",
-    "animation.quick.study": "Bewegungsstudie auswählen und Wiedergabe und Export stoppen."
+    "animation.quick.study": "Bewegungsstudie auswählen und Wiedergabe und Export stoppen.",
+    "animation.quick.demonstrate": "Bewegung zeigen"
   },
   "en": {
     "animation.quick.create": "Quick Create",
     "animation.quick.orbit": "Orbit",
     "animation.quick.orbit_help": "Turn the inspection camera 360° around its target from the playhead.",
     "animation.quick.orbit_space": "Leave at least two free frames on the camera track and fit the duration within the gap.",
-    "animation.quick.study": "Select a motion study and stop playback and export."
+    "animation.quick.study": "Select a motion study and stop playback and export.",
+    "animation.quick.demonstrate": "Demonstrate Motion"
   },
   "es": {
     "animation.quick.create": "Creación rápida",
     "animation.quick.orbit": "Órbita",
     "animation.quick.orbit_help": "Gira la cámara de inspección 360° alrededor de su objetivo desde el cursor.",
     "animation.quick.orbit_space": "Deja al menos dos fotogramas libres en la pista de cámara y ajusta la duración al hueco.",
-    "animation.quick.study": "Selecciona un estudio de movimiento y detén la reproducción y la exportación."
+    "animation.quick.study": "Selecciona un estudio de movimiento y detén la reproducción y la exportación.",
+    "animation.quick.demonstrate": "Demostrar movimiento"
   },
   "he": {
     "animation.quick.create": "יצירה מהירה",
     "animation.quick.orbit": "הקפה",
     "animation.quick.orbit_help": "סיבוב מצלמת הבדיקה ב־360° סביב המטרה החל מראש הניגון.",
     "animation.quick.orbit_space": "יש להשאיר לפחות שתי תמונות פנויות בערוץ המצלמה ולהתאים את משך הזמן למרווח.",
-    "animation.quick.study": "יש לבחור מחקר תנועה ולעצור את הניגון והייצוא."
+    "animation.quick.study": "יש לבחור מחקר תנועה ולעצור את הניגון והייצוא.",
+    "animation.quick.demonstrate": "הדגמת תנועה"
   },
   "ja": {
     "animation.quick.create": "クイック作成",
     "animation.quick.orbit": "周回",
     "animation.quick.orbit_help": "再生ヘッドから検査カメラを対象の周りに360°回転します。",
     "animation.quick.orbit_space": "カメラトラックに2フレーム以上の空きを確保し、その範囲に収まる長さにします。",
-    "animation.quick.study": "モーションスタディを選択し、再生と書き出しを停止してください。"
+    "animation.quick.study": "モーションスタディを選択し、再生と書き出しを停止してください。",
+    "animation.quick.demonstrate": "動作を実演"
   },
   "ko": {
     "animation.quick.create": "빠른 생성",
     "animation.quick.orbit": "공전",
     "animation.quick.orbit_help": "재생 헤드부터 검사 카메라를 대상 주위로 360° 회전합니다.",
     "animation.quick.orbit_space": "카메라 트랙에 최소 두 프레임을 비우고 빈 구간에 맞게 길이를 조정하세요.",
-    "animation.quick.study": "모션 스터디를 선택하고 재생 및 내보내기를 중지하세요."
+    "animation.quick.study": "모션 스터디를 선택하고 재생 및 내보내기를 중지하세요.",
+    "animation.quick.demonstrate": "동작 시연"
   },
   "vi": {
     "animation.quick.create": "Tạo nhanh",
     "animation.quick.orbit": "Quay quanh",
     "animation.quick.orbit_help": "Xoay máy ảnh kiểm tra 360° quanh mục tiêu từ đầu phát.",
     "animation.quick.orbit_space": "Chừa ít nhất hai khung hình trống trên rãnh máy ảnh và chỉnh thời lượng vừa khoảng trống.",
-    "animation.quick.study": "Chọn một nghiên cứu chuyển động rồi dừng phát và xuất."
+    "animation.quick.study": "Chọn một nghiên cứu chuyển động rồi dừng phát và xuất.",
+    "animation.quick.demonstrate": "Minh họa chuyển động"
   },
   "zh": {
     "animation.quick.create": "快速创建",
     "animation.quick.orbit": "环绕",
     "animation.quick.orbit_help": "从播放头开始，让检查相机围绕目标旋转 360°。",
     "animation.quick.orbit_space": "在相机轨道上至少留出两帧，并将时长调整到空闲区间内。",
-    "animation.quick.study": "选择运动算例，并停止播放和导出。"
+    "animation.quick.study": "选择运动算例，并停止播放和导出。",
+    "animation.quick.demonstrate": "演示运动"
   }
 }

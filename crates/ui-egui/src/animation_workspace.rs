@@ -2359,11 +2359,7 @@ mod tests {
         assert!(!pose_is_exact(240.0, 528, 55, 120));
     }
 
-    #[test]
-    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
-    fn marquee_shift_drag_selects_real_keys_across_lanes_without_editing_the_study() {
-        use egui::{Event, Modifiers, PointerButton};
-        assert!(enabled());
+    fn joint_harness() -> crate::scenario::Harness {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.preferences.workspace_follows_view = true;
@@ -2376,6 +2372,60 @@ mod tests {
         h.app.run("component.activate", json!({"component":"root"})).unwrap();
         h.app.run("occurrence.ground", json!({"occurrence":"A","grounded":true})).unwrap();
         h.app.run("joint.create", json!({"type":"cylindrical","a":{"face":[10,5,5]},"b":{"face":[20,5,5]},"name":"Rail"})).unwrap();
+        h
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn quick_create_demonstrates_only_a_free_joint_axis_from_the_cursor() {
+        assert!(enabled());
+        let mut h = joint_harness();
+        h.app.run("motion.study", json!({"steps":48,"keys":[{"joint":"Rail","index":0,"points":[[0,0],[12,20]]}]})).unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.frames(4);
+        for id in ["ribbon:workspace", "workspace:menu:animation"] {
+            h.step(&json!({"click":{"handle":id}})).unwrap();
+        }
+        h.frames(4);
+        h.app.animation_workspace_state.cursor = 6.5;
+        h.step(&json!({"click":{"handle":"toolbar:animation.quick.create"}})).unwrap();
+        h.frames(3);
+        let before = h.app.session.doc.clone();
+        let original = &before.assembly.studies[0];
+        let joint = original.keys[0].joint;
+        let undo = h.app.session.undo.len();
+        let handle = format!("animation:quick:joint:{joint}:1");
+        assert!(
+            crate::scenario::rect_of("animation:properties").unwrap().contains_rect(crate::scenario::rect_of("animation:quick:demonstrate").unwrap())
+        );
+        h.step(&json!({"click":{"handle":"animation:quick:demonstrate"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of(&format!("animation:quick:joint:{joint}:0")).is_none());
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.frames(3);
+        let study = &h.app.session.doc.assembly.studies[0];
+        assert_eq!(study.keys.len(), 2);
+        assert_eq!(study.keys[0], original.keys[0]);
+        let track = &study.keys[1];
+        assert_eq!((track.joint, track.index), (joint, 1));
+        assert_eq!(track.points, [(6.5, 0.0), (18.5, 5.0), (30.5, 0.0)]);
+        assert_eq!(track.value_at(18.5), Some(5.0));
+        assert!(crate::scenario::rect_of(&format!("animation:tracks:joint:{joint}:1")).is_some());
+        assert_eq!(h.app.animation_workspace_state.cursor, 6.5);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let request =
+            json!({"study":original.id,"demonstrate_movement":{"revision":h.app.session.revision,"joint":joint,"index":1,"at":6.5,"duration":24}});
+        assert!(h.app.run("motion.study", request).is_err());
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, before);
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn marquee_shift_drag_selects_real_keys_across_lanes_without_editing_the_study() {
+        use egui::{Event, Modifiers, PointerButton};
+        assert!(enabled());
+        let mut h = joint_harness();
         h.app
             .run(
                 "motion.study",
@@ -2486,6 +2536,8 @@ mod tests {
             h.frames(2);
             let film = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
             assert_eq!(film.clips.len(), 2);
+            let lane = |id| crate::scenario::rect_of(&format!("animation:tracks:camera:{id}")).unwrap();
+            assert!(lane(clip.source_id).bottom() <= lane(film.clips[1].source_id).top());
             assert_eq!((film.clips[1].visible.start, film.clips[1].visible.end), (44.5, 48.0));
             assert_eq!(film.clips[0], clip);
             h.app.run("edit.undo", json!({})).unwrap();

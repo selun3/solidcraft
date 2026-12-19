@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
-         camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name}] (replace annotations); \
+         demonstrate_movement?: {revision,joint,index,at,duration} (add a free joint axis); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name}] (replace annotations); \
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
@@ -1330,6 +1330,36 @@ fn edit_camera_clip(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Resu
     Ok(reply)
 }
 
+impl Session {
+    /// Preview the same bounded excursion the command will commit. Keep dynamic
+    /// configurations and coupled axes out until their limits can be proven at each key.
+    pub fn demonstration_range(&self, study: &MotionStudy, joint: u64, index: usize) -> Option<(f64, f64)> {
+        let assembly = &self.doc.assembly;
+        let j = assembly.joints.iter().find(|j| j.id == joint)?;
+        if j.suppressed
+            || j.kind.is_relation()
+            || index >= j.kind.dofs().len()
+            || assembly.links.iter().any(|link| link.a == joint || link.b == joint)
+            || !study.configs.is_empty()
+            || !study.params.is_empty()
+            || study.keys.len() >= 1000
+            || study.keys.iter().any(|k| k.joint == joint && k.index == index)
+        {
+            return None;
+        }
+        let start = j.values.get(index).copied().unwrap_or(0.0);
+        let span = if j.kind.is_angle(index) { std::f64::consts::FRAC_PI_6 } else { 5.0 };
+        let (lo, hi) = j.limits.get(index).copied().flatten().unwrap_or((start - span, start + span));
+        if !(lo..=hi).contains(&start) {
+            return None;
+        }
+        let up = (start + span).min(hi);
+        let down = (start - span).max(lo);
+        let peak = if up - start >= start - down { up } else { down };
+        ((peak - start).abs() > 1e-9).then_some((start, peak))
+    }
+}
+
 fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.study";
     let existing = if p.get("study").is_some() { Some(study_index(s, p, cmd)?) } else { None };
@@ -1337,13 +1367,39 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         return edit_camera_clip(s, p, existing.ok_or_else(|| bad(cmd, "camera clip edit needs an existing study"))?, cmd);
     }
 
-    if let Some((field, raw)) = ["retime_movement", "duplicate_movement"].into_iter().find_map(|field| p.get(field).map(|raw| (field, raw))) {
+    if let Some((field, raw)) =
+        ["retime_movement", "duplicate_movement", "demonstrate_movement"].into_iter().find_map(|field| p.get(field).map(|raw| (field, raw)))
+    {
         if p.as_object().is_none_or(|args| args.keys().any(|key| key != "study" && key != field)) {
             return Err(bad(cmd, format!("{field} cannot be combined with other study edits")));
         }
         let index = existing.ok_or_else(|| bad(cmd, format!("{field} requires an existing study")))?;
         let before = &s.doc.assembly.studies[index];
-        let keys = if field == "retime_movement" {
+        let keys = if field == "demonstrate_movement" {
+            let op = serde_json::from_value::<crate::schema::motion::DemonstrateMovement>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            if op.revision != s.revision
+                || !op.at.is_finite()
+                || !op.duration.is_finite()
+                || op.at < 0.0
+                || op.duration < 2.0
+                || op.at + op.duration > f64::from(before.steps)
+            {
+                return Err(bad(cmd, "stale demonstration or interval outside study"));
+            }
+            let (start, peak) = s
+                .demonstration_range(before, op.joint, op.index)
+                .ok_or_else(|| bad(cmd, "choose an unused, independent joint axis with available travel"))?;
+            let mut tracks = before.keys.clone();
+            tracks.push(StudyKey {
+                joint: op.joint,
+                index: op.index,
+                points: vec![(op.at, start), (op.at + op.duration / 2.0, peak), (op.at + op.duration, start)],
+                exprs: Vec::new(),
+                curves: Vec::new(),
+                easings: vec![solidcraft_doc::motion::StudyEasing::EaseInOut; 2],
+            });
+            Ok(tracks)
+        } else if field == "retime_movement" {
             let op = serde_json::from_value::<crate::schema::motion::MotionStudyRetime>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
             super::motion_retime::retimed_keys(&before.keys, before.steps, &op)
         } else {
