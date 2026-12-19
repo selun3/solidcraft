@@ -483,8 +483,8 @@ impl MotionStudy {
             film.validate(self.steps)?;
         }
         if let Some(track) = &self.explode {
-            if !self.keys.is_empty() || self.has_model_keys() {
-                return Err("exploded presentation conflicts with joint or model keys");
+            if self.has_model_keys() {
+                return Err("exploded presentation conflicts with configuration or parameter keys");
             }
             track.validate(self.steps)?;
         }
