@@ -195,7 +195,7 @@ impl Profile {
         recv: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
         submit: std::time::Duration,
         wait: std::time::Duration,
-    ) -> Result<()> {
+    ) -> Result<f64> {
         let start = std::time::Instant::now();
         recv.recv_timeout(std::time::Duration::from_secs(5))??;
         let mapped = self.readback.slice(..u64::from(count) * self.layout.stride).get_mapped_range()?;
@@ -225,6 +225,7 @@ impl Profile {
         if !valid {
             return Err("invalid Penumbra GPU timestamp or active queue receipt".into());
         }
+        let span_ns = batch.span;
         self.totals.accumulate(batch);
         for (total, sample) in self.queues.iter_mut().zip(queues) {
             total.accumulate(sample);
@@ -234,7 +235,7 @@ impl Profile {
         self.submit += submit;
         self.wait += wait;
         self.collect += start.elapsed();
-        Ok(())
+        Ok(span_ns)
     }
     pub(super) fn emit(&self) {
         // GPU intervals may overlap; the sum is not necessarily the span.

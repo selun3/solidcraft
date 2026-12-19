@@ -18,16 +18,41 @@ impl std::fmt::Debug for Watch {
 pub(super) struct Notice {
     pub(super) message: String,
     pub(super) capacity: bool,
+    pub(super) output: Option<(u32, u32)>,
 }
 
 impl Notice {
     pub(super) fn job(error: &JobError) -> Option<Self> {
-        (error.code != ErrorCode::Cancelled)
-            .then(|| Self { message: error.to_string(), capacity: matches!(error.code, ErrorCode::LimitExceeded | ErrorCode::AllocationFailed) })
+        (error.code != ErrorCode::Cancelled).then(|| Self {
+            message: error.to_string(),
+            capacity: matches!(error.code, ErrorCode::LimitExceeded | ErrorCode::AllocationFailed),
+            output: None,
+        })
     }
 
     fn generic(message: String) -> Self {
-        Self { message, capacity: false }
+        Self { message, capacity: false, output: None }
+    }
+
+    pub(super) fn help(&self) -> Option<&'static str> {
+        // LimitExceeded also covers geometry, samples and optical work.
+        // Match only the host's own diagnostics, never infer free VRAM or a
+        // configurable cap from a byte count. Preserve all technical detail.
+        if !self.capacity {
+            return None;
+        }
+        let message = self.message.as_str();
+        if message.starts_with("LimitExceeded: native render memory needs ") {
+            Some("render.failure.host_ram")
+        } else if message.starts_with("LimitExceeded: native render shared software pool needs ")
+            || message.starts_with("LimitExceeded: image host admission pool is full (")
+        {
+            Some("render.failure.host_pool")
+        } else if message.starts_with("AllocationFailed: ") {
+            Some("render.failure.capacity_help")
+        } else {
+            None
+        }
     }
 }
 
@@ -40,8 +65,21 @@ pub(super) fn watch(app: &mut SolveApp, job: JobId) {
     app.render_workspace.view.explicit_failure_watch = app.session.render_job_handle(job).ok().map(|handle| Watch { handle });
 }
 
-pub(super) fn preparation(app: &mut SolveApp, error: &str) {
-    queue(app, Notice::generic(error.to_owned()));
+pub(super) fn preparation(app: &mut SolveApp, error: &str, request: &serde_json::Value) {
+    // The preparation worker returns EngineError::Other(JobError::to_string()).
+    // Only its leading code carries meaning, not keywords in arbitrary details.
+    if error.starts_with("Cancelled: ") {
+        return;
+    }
+    let mut notice = Notice::generic(error.to_owned());
+    notice.capacity = error.starts_with("LimitExceeded: ") || error.starts_with("AllocationFailed: ");
+    notice.output = if let Some(name) = request["setup"].as_str() {
+        app.session.doc.render.setups.get(name).map(|shot| (shot.width, shot.height))
+    } else {
+        let dimension = |key: &str| request["settings"][key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+        dimension("width").zip(dimension("height"))
+    };
+    queue(app, notice);
 }
 
 pub(super) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
@@ -60,7 +98,8 @@ pub(super) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             Some(error) => Notice::job(error),
             None => Some(Notice::generic(tr!(app, "render.failure.no_detail").into())),
         };
-        if let Some(notice) = notice {
+        if let Some(mut notice) = notice {
+            notice.output = Some((status.request.width, status.request.height));
             queue(app, notice);
         }
     }
@@ -77,10 +116,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(tr!(app, "ui.heading_ok"), "", None)
         .show(ctx, true, |ui| {
             egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().control_height * 6.0).show(ui, |ui| {
-                ui_kit::text(ui, &notice.message, ui_kit::Text::Inline);
-                if notice.capacity {
-                    ui_kit::text(ui, tr!(app, "render.failure.capacity_help"), ui_kit::Text::Inline);
+                if let Some((width, height)) = notice.output {
+                    let size = format!("{} · {width} × {height} px", tr!(app, "render.frame_output_size"));
+                    ui_kit::text(ui, &size, ui_kit::Text::Report("render-failure-size", false));
                 }
+                if let Some(help) = notice.help() {
+                    ui_kit::text(ui, app.tr_by_id(help), ui_kit::Text::Report("render-failure-help", false));
+                }
+                ui_kit::text(ui, &notice.message, ui_kit::Text::Report("render-failure-detail", false));
             });
         });
     if closed || answer != ui_kit::Action::None {

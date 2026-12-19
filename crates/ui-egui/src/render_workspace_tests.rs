@@ -7124,24 +7124,52 @@ fn render_workspace_shots_preset_keeps_camera_and_saved_settings_at_compact_size
         assert_eq!(view.name, name);
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc, doc);
-        if let Ok(dir) = std::env::var("SOLIDCRAFT_SHOTS_EVIDENCE") {
-            std::fs::create_dir_all(&dir).unwrap();
-            let ctx = crate::fonts::test_context();
-            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
-            let mut textures = std::collections::HashMap::new();
-            for frame in 0..6 {
-                crate::scenario::clear_handles();
-                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                    h.app.logic(ui.ctx());
-                    h.app.ui(ui);
-                });
-                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
-                if frame == 5 {
-                    let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
-                    image.save(std::path::Path::new(&dir).join(format!("shots-{width}x{height}.png"))).unwrap();
-                }
+        render_workspace_capture(&mut h, width, height, "shots");
+    }
+}
+
+fn render_workspace_capture(h: &mut Harness, width: i32, height: i32, name: &str) {
+    if let Ok(dir) = std::env::var("SOLIDCRAFT_SHOTS_EVIDENCE") {
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::fonts::test_context();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        let mut textures = std::collections::HashMap::new();
+        for frame in 0..6 {
+            crate::scenario::clear_handles();
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+            crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+            if frame == 5 {
+                let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                image.save(std::path::Path::new(&dir).join(format!("{name}-{width}x{height}.png"))).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn render_failure_shows_and_dismisses_host_refusal_at_compact_sizes() {
+    for (width, height) in [(900, 560), (1280, 720)] {
+        let mut h = output_viewer_fixture();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.frames(3);
+        failure::preparation(
+            &mut h.app,
+            "LimitExceeded: native render memory needs 8192 additional bytes, 4096 bytes available",
+            &json!({"settings":{"width":1280,"height":720}}),
+        );
+        h.frames(3);
+        let size = crate::scenario::rect_of("dialog:report:render-failure-size").unwrap();
+        let help = crate::scenario::rect_of("dialog:report:render-failure-help").unwrap();
+        let detail = crate::scenario::rect_of("dialog:report:render-failure-detail").unwrap();
+        assert!(help.height() > size.height() && detail.height() > size.height(), "wrap both messages instead of eliding recovery and byte counts");
+        assert!(size.bottom() <= help.top() && help.bottom() <= detail.top());
+        render_workspace_capture(&mut h, width, height, "refusal");
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        assert!(h.app.render_workspace.view.failure_notice.is_none());
     }
 }
 
@@ -7753,13 +7781,43 @@ fn gpu_preparation_shows_shader_warning_then_reports_job_failure() {
     assert!(h.app.status.as_ref().is_some_and(|status| status.0.contains("controlled image failure")));
     failure::poll(&mut h.app, &h.ctx);
     assert!(h.app.render_workspace.view.explicit_failure_watch.is_none());
-    assert!(h.app.render_workspace.view.failure_notice.is_some());
+    let notice = h.app.render_workspace.view.failure_notice.as_ref().unwrap();
+    assert_eq!(notice.output, Some((16, 16)));
+    assert_eq!(notice.help(), None);
     h.frames(3);
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     assert!(h.app.render_workspace.view.failure_notice.is_none());
     failure::poll(&mut h.app, &h.ctx);
     assert!(h.app.render_workspace.view.failure_notice.is_none(), "dismissed failures must not reopen");
     assert!(h.app.session.render_retained_results().unwrap().is_empty());
+}
+
+#[test]
+fn render_failure_keeps_requested_output_and_separates_ram_pool_and_geometry() {
+    use solidcraft_engine::render::job::{ErrorCode, JobError};
+    let mut h = output_viewer_fixture();
+    let request = json!({"settings":{"width":1280,"height":720}});
+    let doc = h.app.session.doc.clone();
+    let messages = [
+        ("native render memory needs 8192 additional bytes", Some("render.failure.host_ram")),
+        ("native render shared software pool needs 8192 additional bytes", Some("render.failure.host_pool")),
+        ("image host admission pool is full (512 MiB)", Some("render.failure.host_pool")),
+        ("Penumbra geometry exceeds admission: 100001 triangles > 100000", None),
+        ("unrelated detail: native render memory needs 8192 additional bytes", None),
+    ];
+    let cancelled = JobError::new(ErrorCode::Cancelled, "render cancelled");
+    failure::preparation(&mut h.app, &cancelled.to_string(), &request);
+    assert!(h.app.render_workspace.view.failure_notice.is_none());
+    for (message, help) in messages {
+        let error = JobError::new(ErrorCode::LimitExceeded, message);
+        assert_eq!(failure::Notice::job(&error).unwrap().help(), help);
+        failure::preparation(&mut h.app, &error.to_string(), &request);
+        let notice = h.app.render_workspace.view.failure_notice.take().unwrap();
+        assert_eq!(notice.help(), help);
+        assert_eq!(notice.message, error.to_string());
+        assert_eq!(notice.output, Some((1280, 720)));
+    }
+    assert!(Arc::ptr_eq(&h.app.session.doc, &doc));
 }
 
 #[test]
@@ -13970,6 +14028,26 @@ fn native_preparation_rejects_changed_sources_and_keeps_capture_until_worker_ack
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn native_preparation_cancel_from_render_button_does_not_open_failure_or_start_a_job() {
+    let (mut h, host, gate, ready, retired) = native_preparation_fixture(false);
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
+    prepare::tick(&mut h.app, &h.ctx);
+    assert!(ready.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"render:preparation-cancel"}})).unwrap();
+    assert_eq!(prepare::inspect(&h.app)["cancelled"], h.app.tr_by_id("render.preparation_cancelled"));
+    gate.send(()).unwrap();
+    native_preparation_wait(&mut h);
+    retired.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    h.frames(3);
+    assert_eq!(host.admitted_bytes(), 0);
+    assert!(h.app.render_workspace.view.failure_notice.is_none());
+    assert!(h.app.render_workspace.view.job.is_none());
+    assert!(h.app.session.render_retained_results().unwrap().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn native_preparation_actual_cancel_keeps_billed_owner_until_worker_cleanup() {
     let (mut h, host, gate, ready, retired) = native_preparation_fixture(false);
     ribbon::perform_job(&mut h.app, "render.preflight").unwrap();
@@ -13985,6 +14063,7 @@ fn native_preparation_actual_cancel_keeps_billed_owner_until_worker_cleanup() {
     gate.send(()).unwrap();
     native_preparation_wait(&mut h);
     retired.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert!(h.app.render_workspace.view.inspector.checked.is_none(), "a cancelled check must not publish a refusal");
     assert_eq!(host.admitted_bytes(), 0);
     assert!(h.app.render_workspace.view.job.is_none());
     assert!(h.app.session.render_retained_results().unwrap().is_empty());

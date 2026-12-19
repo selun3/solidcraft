@@ -471,6 +471,7 @@ enum Lane<'a> {
     Ruler(Option<&'a std::ops::Range<usize>>),
     Camera(Option<f64>),
     Marker(Option<f64>),
+    Explode,
     Joint { joint: u64, dof: usize, active: bool, selected: &'a [MovementKey], locked: bool, snap: bool, marquee: bool },
 }
 
@@ -542,6 +543,8 @@ fn key_lane(
         crate::scenario::publish_target(&format!("animation:tracks:joint:{joint}:{dof}"), r);
     } else if matches!(lane, Lane::Camera(_)) {
         crate::scenario::publish_target("animation:tracks:camera", r);
+    } else if matches!(lane, Lane::Explode) {
+        crate::scenario::publish_target("animation:tracks:explode", r);
     } else if matches!(lane, Lane::Marker(_)) {
         crate::scenario::publish_target("animation:tracks:markers", r);
     } else {
@@ -746,7 +749,7 @@ fn key_lane(
             }
         }
     }
-    if matches!(lane, Lane::Camera(_) | Lane::Marker(_)) && hit.clicked() {
+    if matches!(lane, Lane::Camera(_) | Lane::Marker(_) | Lane::Explode) && hit.clicked() {
         if let Some(step) = hovered_key {
             return Some(LaneEvent::Key(step));
         }
@@ -1801,6 +1804,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 model_keys.dedup_by_key(|key| key.0 as u32);
                                 let mut tracks: Vec<KeyTrack<'_>> = study.keys.iter().map(|track| track.points.as_slice()).collect();
                                 tracks.push(&model_keys);
+                                if let Some(track) = &study.explode {
+                                    tracks.push(&track.keys);
+                                }
                                 camera_keys.extend(study.camera_keys.iter().map(|k| (k.at * last, 0.0)));
                                 tracks.push(&camera_keys);
                                 marker_keys.extend(study.markers.iter().map(|m| (m.step, 0.0)));
@@ -2038,6 +2044,40 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     }
                                 } else {
                                     state.marquee = None;
+                                }
+                                if let Some(track) = &study.explode {
+                                    let event = ui
+                                        .add_enabled_ui(idle, |ui| {
+                                            ui.push_id("explode_lane", |ui| {
+                                                key_lane(
+                                                    ui,
+                                                    lane_width,
+                                                    axis,
+                                                    state.cursor,
+                                                    &[&track.keys],
+                                                    tr!(app, "animation.explode.title"),
+                                                    Lane::Explode,
+                                                    None,
+                                                )
+                                            })
+                                            .inner
+                                        })
+                                        .inner;
+                                    match event {
+                                        Some(LaneEvent::Key(step)) => {
+                                            if let Some(i) = track.keys.iter().position(|k| k.0 == step) {
+                                                state.clip_editor.select_explode(app.session.revision, i, track.keys[i]);
+                                                state.cursor = step;
+                                                state.playing = false;
+                                            }
+                                        }
+                                        Some(LaneEvent::Track) => state.clip_editor.open = true,
+                                        Some(LaneEvent::Seek(step)) => {
+                                            state.cursor = step;
+                                            state.playing = false;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                                 if let Some(packet) =
                                     state.clip_editor.lane(app, ui, lane_width, axis, study, idle && !state.playing && state.video.is_none())
@@ -2374,11 +2414,7 @@ mod tests {
         assert!(!pose_is_exact(240.0, 528, 55, 120));
     }
 
-    #[test]
-    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
-    fn marquee_shift_drag_selects_real_keys_across_lanes_without_editing_the_study() {
-        use egui::{Event, Modifiers, PointerButton};
-        assert!(enabled());
+    fn assembly_harness() -> crate::scenario::Harness {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.preferences.workspace_follows_view = true;
@@ -2389,8 +2425,156 @@ mod tests {
             h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
         }
         h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn quick_create_explosions_round_trip_and_sample_at_playhead_without_moving_the_design() {
+        use solidcraft_engine::doc::Document;
+        assert!(enabled());
+        for op in ["sequence", "reassemble", "orbit"] {
+            let mut h = assembly_harness();
+            let id = h.app.run("motion.study", json!({"steps":48})).unwrap()["study"].as_u64().unwrap();
+            let before = h.app.session.doc.clone();
+            assert!(!before.to_json_checked().unwrap().contains("\"explode\":"));
+            h.call("ui.resize", json!({"width":1280,"height":800}));
+            h.frames(4);
+            for handle in ["ribbon:workspace", "workspace:menu:animation"] {
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+            }
+            h.frames(4);
+            h.app.animation_workspace_state.cursor = 6.5;
+            h.step(&json!({"click":{"handle":"toolbar:animation.quick.create"}})).unwrap();
+            h.frames(3);
+            let undo = h.app.session.undo.len();
+            let handle = format!("animation:quick:explode:{op}");
+            assert!(crate::scenario::rect_of("animation:properties").unwrap().contains_rect(crate::scenario::rect_of(&handle).unwrap()));
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+            let doc = &h.app.session.doc;
+            let study = &doc.assembly.studies[0];
+            assert_eq!(doc.assembly.studies.len(), 1);
+            assert_eq!(study.id, id);
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            assert_eq!(h.app.animation_workspace_state.cursor, 6.5);
+            assert!(crate::scenario::rect_of("animation:tracks:explode").is_some());
+            let track = study.explode.as_ref().unwrap();
+            assert_eq!(track.keys[0], (6.5, 0.0));
+            assert_eq!(track.keys.last().unwrap().0, 30.5);
+            assert_eq!(track.moves.len(), 2);
+            assert_eq!(doc.occurrences, before.occurrences);
+            assert_eq!(study.camera_clips.is_some(), op == "orbit");
+            if op == "orbit" {
+                let a = study.camera_at(12.5 / 48.0).unwrap();
+                let b = study.camera_at(21.5 / 48.0).unwrap();
+                assert!((b.yaw - a.yaw - std::f64::consts::PI).abs() < 1e-10);
+            }
+            let reopened = Document::from_json(&doc.to_json_checked().unwrap()).unwrap();
+            assert_eq!(reopened.assembly.studies[0].explode, study.explode);
+            let mut pruned = reopened.clone();
+            pruned.remove_occurrences(&track.moves.iter().map(|(id, _)| *id).collect());
+            assert!(pruned.assembly.studies[0].explode.is_none());
+            assert_eq!(reopened.assembly.studies[0].camera_clips, study.camera_clips);
+            let mut counts = Vec::new();
+            h.app
+                .session
+                .visit_animation_poses(
+                    &json!({"study":id}),
+                    97,
+                    0..62,
+                    || false,
+                    |i, pose| {
+                        if [0, 13, 37, 61].contains(&i) {
+                            let moved =
+                                before.occurrences.iter().filter(|o| pose.pending_moves.get(&o.id).is_some_and(|m| *m != o.transform)).count();
+                            counts.push(moved);
+                            pose.world_state()?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                counts,
+                match op {
+                    "sequence" => [0, 0, 1, 2],
+                    "reassemble" => [0, 0, 2, 0],
+                    _ => [0, 0, 2, 2],
+                }
+            );
+            assert!(h.app.session.pending_moves.is_empty());
+            let edit = |revision, keys: Value| json!({"study":id,"explode":{"revision":revision,"operation":{"op":"edit","keys":keys}}});
+            let revision = h.app.session.revision;
+            assert!(h.app.run("motion.study", edit(revision, json!([[6.5, 0], [6.5, 1]]))).is_err());
+            assert!(h.app.run("motion.study", edit(revision - 1, json!([[6.5, 0], [24, 1]]))).is_err());
+            h.app.run("motion.study", edit(revision, json!([[6.5, 0], [24, 0.75]]))).unwrap();
+            assert_eq!(h.app.session.doc.assembly.studies[0].explode.as_ref().unwrap().amount_at(24.0), 0.75);
+            for _ in 0..2 {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            assert_eq!(h.app.session.doc, before);
+        }
+    }
+
+    fn joint_harness() -> crate::scenario::Harness {
+        let mut h = assembly_harness();
         h.app.run("occurrence.ground", json!({"occurrence":"A","grounded":true})).unwrap();
         h.app.run("joint.create", json!({"type":"cylindrical","a":{"face":[10,5,5]},"b":{"face":[20,5,5]},"name":"Rail"})).unwrap();
+        h
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn quick_create_demonstrates_only_a_free_joint_axis_from_the_cursor() {
+        assert!(enabled());
+        let mut h = joint_harness();
+        h.app.run("motion.study", json!({"steps":48,"keys":[{"joint":"Rail","index":0,"points":[[0,0],[12,20]]}]})).unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.frames(4);
+        for id in ["ribbon:workspace", "workspace:menu:animation"] {
+            h.step(&json!({"click":{"handle":id}})).unwrap();
+        }
+        h.frames(4);
+        h.app.animation_workspace_state.cursor = 6.5;
+        h.step(&json!({"click":{"handle":"toolbar:animation.quick.create"}})).unwrap();
+        h.frames(3);
+        let before = h.app.session.doc.clone();
+        let original = &before.assembly.studies[0];
+        let joint = original.keys[0].joint;
+        let undo = h.app.session.undo.len();
+        let handle = format!("animation:quick:joint:{joint}:1");
+        assert!(
+            crate::scenario::rect_of("animation:properties").unwrap().contains_rect(crate::scenario::rect_of("animation:quick:demonstrate").unwrap())
+        );
+        h.step(&json!({"click":{"handle":"animation:quick:demonstrate"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of(&format!("animation:quick:joint:{joint}:0")).is_none());
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.frames(3);
+        let study = &h.app.session.doc.assembly.studies[0];
+        assert_eq!(study.keys.len(), 2);
+        assert_eq!(study.keys[0], original.keys[0]);
+        let track = &study.keys[1];
+        assert_eq!((track.joint, track.index), (joint, 1));
+        assert_eq!(track.points, [(6.5, 0.0), (18.5, 5.0), (30.5, 0.0)]);
+        assert_eq!(track.value_at(18.5), Some(5.0));
+        assert!(crate::scenario::rect_of(&format!("animation:tracks:joint:{joint}:1")).is_some());
+        assert_eq!(h.app.animation_workspace_state.cursor, 6.5);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let request =
+            json!({"study":original.id,"demonstrate_movement":{"revision":h.app.session.revision,"joint":joint,"index":1,"at":6.5,"duration":24}});
+        assert!(h.app.run("motion.study", request).is_err());
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, before);
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn marquee_shift_drag_selects_real_keys_across_lanes_without_editing_the_study() {
+        use egui::{Event, Modifiers, PointerButton};
+        assert!(enabled());
+        let mut h = joint_harness();
         h.app
             .run(
                 "motion.study",
@@ -2501,6 +2685,8 @@ mod tests {
             h.frames(2);
             let film = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
             assert_eq!(film.clips.len(), 2);
+            let lane = |id| crate::scenario::rect_of(&format!("animation:tracks:camera:{id}")).unwrap();
+            assert!(lane(clip.source_id).bottom() <= lane(film.clips[1].source_id).top());
             assert_eq!((film.clips[1].visible.start, film.clips[1].visible.end), (44.5, 48.0));
             assert_eq!(film.clips[0], clip);
             h.app.run("edit.undo", json!({})).unwrap();

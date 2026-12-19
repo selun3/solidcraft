@@ -16,6 +16,8 @@ pub(super) struct State {
     pub(super) open: bool,
     selected: Option<u64>,
     duration: Option<f64>,
+    // Revision, selected key, edited frame and amount.
+    explode_key: Option<(u64, usize, f64, f64)>,
 }
 #[derive(Clone, Copy)]
 enum Handle {
@@ -35,20 +37,58 @@ impl State {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
+    pub(super) fn select_explode(&mut self, revision: u64, index: usize, point: (f64, f64)) {
+        self.open = true;
+        self.explode_key = Some((revision, index, point.0, point.1));
+    }
+
+    fn explode_controls(&mut self, app: &SolveApp, ui: &mut egui::Ui, study: &MotionStudy, enabled: bool) -> Option<Value> {
+        let track = study.explode.as_ref()?;
+        let revision = app.session.revision;
+        let packet = |op: Value| json!({"study":study.id,"explode":{"revision":revision,"operation":op}});
+        ui.strong(tr!(app, "animation.explode.edit"));
+        for (i, &point) in track.keys.iter().enumerate() {
+            let label = format!("{:.2} f · {:.1}%", point.0, point.1 * 100.0);
+            let id = format!("animation:explode:select:{i}");
+            let button = ui_kit::list_picker(ui, &id, &label, self.explode_key.is_some_and(|(r, j, _, _)| r == revision && j == i));
+            crate::scenario::publish_target(&id, button.rect);
+            if button.clicked() {
+                self.select_explode(revision, i, point);
+            }
+        }
+        let mut result = None;
+        ui.add_enabled_ui(enabled, |ui| {
+            if let Some((r, i, at, amount)) = &mut self.explode_key
+                && *r == revision
+                && *i < track.keys.len()
+            {
+                ui.label(tr!(app, "animation.explode.time"));
+                ui_kit::number_field(ui, at, 0.0..=f64::from(study.steps), 1.0, " f");
+                ui.label(tr!(app, "animation.explode.amount"));
+                ui_kit::number_field(ui, amount, 0.0..=1.0, 0.01, "");
+                let valid = (*i == 0 || track.keys[*i - 1].0 < *at) && track.keys.get(*i + 1).is_none_or(|k| k.0 > *at);
+                let apply = ui_kit::text_button(ui, tr!(app, "ui.apply"), valid && track.keys[*i] != (*at, *amount));
+                crate::scenario::publish_target("animation:explode:apply", apply.rect);
+                if apply.clicked() {
+                    let mut keys = track.keys.clone();
+                    keys[*i] = (*at, *amount);
+                    result = Some(packet(json!({"op":"edit","keys":keys})));
+                }
+            }
+            let remove = ui_kit::text_button(ui, tr!(app, "animation.tracks.delete"), true);
+            crate::scenario::publish_target("animation:explode:delete", remove.rect);
+            if remove.clicked() {
+                result = Some(packet(json!({"op":"delete"})));
+            }
+        });
+        result
+    }
+
     fn packet(app: &SolveApp, study: &MotionStudy, op: Value) -> Value {
         json!({"study":study.id,"camera_clip":{"revision":app.session.revision,"operation":op}})
     }
     pub(super) fn controls(&mut self, app: &SolveApp, ui: &mut egui::Ui, study: &MotionStudy, cursor: f64, enabled: bool) -> Option<Value> {
         ui.strong(tr!(app, "animation.quick.create"));
-        if !study.camera_keys.is_empty() {
-            let b =
-                ui_kit::text_button(ui, tr!(app, "animation.clips.convert"), enabled).backing_on_hover_text(tr!(app, "animation.clips.convert_help"));
-            crate::scenario::publish_target("animation:clip:convert", b.rect);
-            if b.clicked() {
-                return Some(Self::packet(app, study, json!({"op":"convert_keys"})));
-            }
-            return None;
-        }
         let film = study.camera_clips.as_ref();
         let until =
             film.into_iter().flat_map(|f| &f.clips).map(|c| c.visible.start).filter(|&start| start > cursor).fold(f64::from(study.steps), f64::min);
@@ -59,10 +99,72 @@ impl State {
             ui_kit::number_field(ui, duration, 1.0..=f64::from(study.steps.max(1)), 1.0, " f");
         });
         let length = *duration;
-        let can_add = enabled
-            && cursor >= 0.0
-            && cursor + length <= f64::from(study.steps)
+        let fits = enabled && cursor >= 0.0 && length >= 2.0 && cursor + length <= f64::from(study.steps);
+        let free_camera = study.camera_keys.is_empty()
             && film.is_none_or(|f| f.clips.iter().all(|c| c.visible.end <= cursor || c.visible.start >= cursor + length));
+        if study.explode.is_some() {
+            if let Some(packet) = self.explode_controls(app, ui, study, enabled) {
+                return Some(packet);
+            }
+        } else if study.keys.is_empty() && !study.has_model_keys() && app.session.doc.occurrences.len() >= 2 {
+            for (op, label) in [
+                ("sequence", tr!(app, "animation.quick_create.explode")),
+                ("reassemble", tr!(app, "animation.quick_create.explode_return")),
+                ("orbit", tr!(app, "animation.quick_create.explode_orbit")),
+            ] {
+                let b = ui_kit::text_button(ui, label, fits && (op != "orbit" || free_camera));
+                crate::scenario::publish_target(&format!("animation:quick:explode:{op}"), b.rect);
+                if b.clicked() {
+                    let mut operation = json!({"op":op,"at":cursor,"duration":length});
+                    if op == "orbit" {
+                        operation["camera"] = json!(crate::viewport::inspection_camera(app));
+                        operation["name"] = json!(label);
+                    }
+                    return Some(json!({"study":study.id,"explode":{"revision":app.session.revision,"operation":operation}}));
+                }
+            }
+        }
+        let mut demonstration = None;
+        let axes = app
+            .session
+            .doc
+            .assembly
+            .joints
+            .iter()
+            .flat_map(|joint| (0..joint.kind.dofs().len()).map(move |index| (joint, index)))
+            .filter(|(joint, index)| app.session.demonstration_range(study, joint.id, *index).is_some());
+        if axes.clone().next().is_some() {
+            ui.add_enabled_ui(fits,|ui|{
+                let menu = ui_kit::compact_dropdown_menu(ui,("demonstration",study.id),tr!(app,"animation.quick.demonstrate"),|ui|{
+                    egui::ScrollArea::vertical().max_height(Tokens::get().control_height * 8.0).show(ui,|ui|{
+                        for (joint,index) in axes {
+                            let handle = format!("animation:quick:joint:{}:{index}",joint.id);
+                            let label = format!("{} · {}",joint.name,index+1);
+                            let b = ui_kit::list_picker(ui,&handle,&label,false);
+                            crate::scenario::publish_target(&handle,b.rect);
+                            if b.clicked() {
+                                demonstration = Some(json!({"study":study.id,"demonstrate_movement":{"revision":app.session.revision,"joint":joint.id,"index":index,"at":cursor,"duration":length}}));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                crate::scenario::publish_target("animation:quick:demonstrate",menu.rect);
+            });
+        }
+        if demonstration.is_some() {
+            return demonstration;
+        }
+        if !study.camera_keys.is_empty() {
+            let b =
+                ui_kit::text_button(ui, tr!(app, "animation.clips.convert"), enabled).backing_on_hover_text(tr!(app, "animation.clips.convert_help"));
+            crate::scenario::publish_target("animation:clip:convert", b.rect);
+            if b.clicked() {
+                return Some(Self::packet(app, study, json!({"op":"convert_keys"})));
+            }
+            return None;
+        }
+        let can_add = enabled && cursor >= 0.0 && cursor + length <= f64::from(study.steps) && free_camera;
         let orbit = ui_kit::text_button(ui, tr!(app, "animation.quick.orbit"), can_add && length >= 2.0)
             .backing_on_hover_text(tr!(app, "animation.quick.orbit_help"))
             .backing_on_disabled_hover_text(tr!(app, "animation.quick.orbit_space"));
@@ -133,99 +235,104 @@ impl State {
             return None;
         }
         let t = Tokens::get();
-        let (row, _) = ui.allocate_exact_size(egui::vec2(width, key_lane_height(&t, true)), egui::Sense::hover());
-        if !ui.is_rect_visible(row) {
-            return None;
-        }
-        let left = row.left() + key_lane_left_inset(width, &t);
-        let right = row.right() - t.space_12;
-        if right <= left {
-            return None;
-        }
-        let p = ui.painter_at(row);
-        p.rect_filled(row, t.radius_sm, t.panel);
-        ui_kit::paint_anchored(
-            &p,
-            egui::pos2(row.left() + t.space_12, row.center().y),
-            egui::Align2::LEFT_CENTER,
-            ui_kit::ellipsize_middle(
-                ui,
-                tr!(app, "animation.clips.edit"),
-                egui::FontId::proportional(t.font_caption),
-                (left - row.left() - 2.0 * t.space_12).max(0.0),
-            ),
-            egui::FontId::proportional(t.font_caption),
-            t.text,
-        );
         let mut result = None;
-        let gutter = egui::Rect::from_min_max(row.min, egui::pos2(left, row.bottom()));
-        if ui.interact(gutter, ui.scope_id().with("camera_clip_gutter"), egui::Sense::click()).clicked() {
-            self.open = true;
-        }
-        for clip in &film.clips {
-            let (a, b) = (axis.x(left, right, clip.visible.start), axis.x(left, right, clip.visible.end));
-            if b <= a {
+        // A cut keeps the same source. A new action owns a separate lane,
+        // with all lanes still sharing the single validated camera output.
+        for source in &film.sources {
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, key_lane_height(&t, true)), egui::Sense::hover());
+            crate::scenario::publish_target(&format!("animation:tracks:camera:{}", source.id), row);
+            if !ui.is_rect_visible(row) {
                 continue;
             }
-            let bounds = egui::Rect::from_min_max(egui::pos2(a, row.top() + t.space_2), egui::pos2(b, row.bottom() - t.space_2));
-            let ink = if self.selected == Some(clip.id) { t.accent } else { t.selected_bg };
-            p.rect_filled(bounds, t.radius_sm, ink);
-            let grip = (bounds.width() / 4.0).min(t.space_8);
-            let middle = egui::Rect::from_min_max(bounds.min + egui::vec2(grip, 0.0), bounds.max - egui::vec2(grip, 0.0));
-            let name = film.sources.iter().find(|s| s.id == clip.source_id).map_or("Camera", |s| s.name.as_str());
-            p.with_clip_rect(middle).text(middle.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(t.font_caption), t.text);
-            let segments = [
-                (Handle::Start, "start", egui::Rect::from_min_max(bounds.min, egui::pos2(a + grip, bounds.bottom()))),
-                (Handle::Move, "move", middle),
-                (Handle::End, "end", egui::Rect::from_min_max(egui::pos2(b - grip, bounds.top()), bounds.max)),
-            ];
-            for (handle, name, rect) in segments {
-                let id = ui.scope_id().with((study.id, clip.id, name));
-                let hit = ui.interact(rect, id, egui::Sense::click_and_drag());
-                crate::scenario::publish_target(&format!("animation:clip:{}:{name}", clip.id), rect);
-                if hit.clicked() || hit.drag_started() {
-                    self.selected = Some(clip.id);
-                    self.open = true;
-                    hit.request_focus();
+            let left = row.left() + key_lane_left_inset(width, &t);
+            let right = row.right() - t.space_12;
+            if right <= left {
+                return None;
+            }
+            let p = ui.painter_at(row);
+            p.rect_filled(row, t.radius_sm, t.panel);
+            ui_kit::paint_anchored(
+                &p,
+                egui::pos2(row.left() + t.space_12, row.center().y),
+                egui::Align2::LEFT_CENTER,
+                ui_kit::ellipsize_middle(
+                    ui,
+                    &source.name,
+                    egui::FontId::proportional(t.font_caption),
+                    (left - row.left() - 2.0 * t.space_12).max(0.0),
+                ),
+                egui::FontId::proportional(t.font_caption),
+                t.text,
+            );
+            let gutter = egui::Rect::from_min_max(row.min, egui::pos2(left, row.bottom()));
+            if ui.interact(gutter, ui.scope_id().with(("camera_clip_gutter", source.id)), egui::Sense::click()).clicked() {
+                self.open = true;
+            }
+            for clip in film.clips.iter().filter(|c| c.source_id == source.id) {
+                let (a, b) = (axis.x(left, right, clip.visible.start), axis.x(left, right, clip.visible.end));
+                if b <= a {
+                    continue;
                 }
-                if enabled
-                    && hit.drag_started()
-                    && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-                {
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(
-                            id,
-                            Drag {
-                                revision: app.session.revision,
-                                origin: origin.x,
-                                frames_per_pixel: (axis.end() - axis.first()) / f64::from(right - left),
-                                handle,
-                                placement: *clip,
-                            },
-                        )
-                    });
-                }
-                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if cancel || hit.drag_stopped() {
-                    let drag = ui.ctx().data_mut(|d| {
-                        let v = d.get_temp::<Drag>(id);
-                        d.remove::<Drag>(id);
-                        v
-                    });
+                let bounds = egui::Rect::from_min_max(egui::pos2(a, row.top() + t.space_2), egui::pos2(b, row.bottom() - t.space_2));
+                let ink = if self.selected == Some(clip.id) { t.accent } else { t.selected_bg };
+                p.rect_filled(bounds, t.radius_sm, ink);
+                let grip = (bounds.width() / 4.0).min(t.space_8);
+                let middle = egui::Rect::from_min_max(bounds.min + egui::vec2(grip, 0.0), bounds.max - egui::vec2(grip, 0.0));
+                let name = &source.name;
+                p.with_clip_rect(middle).text(middle.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(t.font_caption), t.text);
+                let segments = [
+                    (Handle::Start, "start", egui::Rect::from_min_max(bounds.min, egui::pos2(a + grip, bounds.bottom()))),
+                    (Handle::Move, "move", middle),
+                    (Handle::End, "end", egui::Rect::from_min_max(egui::pos2(b - grip, bounds.top()), bounds.max)),
+                ];
+                for (handle, name, rect) in segments {
+                    let id = ui.scope_id().with((study.id, clip.id, name));
+                    let hit = ui.interact(rect, id, egui::Sense::click_and_drag());
+                    crate::scenario::publish_target(&format!("animation:clip:{}:{name}", clip.id), rect);
+                    if hit.clicked() || hit.drag_started() {
+                        self.selected = Some(clip.id);
+                        self.open = true;
+                        hit.request_focus();
+                    }
                     if enabled
-                        && !cancel
-                        && let Some(drag) = drag.filter(|d| d.revision == app.session.revision)
-                        && let Some(at) = hit.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        && hit.drag_started()
+                        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
                     {
-                        let delta = f64::from(at.x - drag.origin) * drag.frames_per_pixel;
-                        if delta.is_finite() && delta != 0.0 {
-                            let old = drag.placement.visible;
-                            let op = match drag.handle {
-                                Handle::Start => json!({"op":"trim","clip":clip.id,"start":old.start+delta,"end":old.end}),
-                                Handle::Move => json!({"op":"move","clip":clip.id,"start":old.start+delta}),
-                                Handle::End => json!({"op":"trim","clip":clip.id,"start":old.start,"end":old.end+delta}),
-                            };
-                            result = Some(Self::packet(app, study, op));
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                id,
+                                Drag {
+                                    revision: app.session.revision,
+                                    origin: origin.x,
+                                    frames_per_pixel: (axis.end() - axis.first()) / f64::from(right - left),
+                                    handle,
+                                    placement: *clip,
+                                },
+                            )
+                        });
+                    }
+                    let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if cancel || hit.drag_stopped() {
+                        let drag = ui.ctx().data_mut(|d| {
+                            let v = d.get_temp::<Drag>(id);
+                            d.remove::<Drag>(id);
+                            v
+                        });
+                        if enabled
+                            && !cancel
+                            && let Some(drag) = drag.filter(|d| d.revision == app.session.revision)
+                            && let Some(at) = hit.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        {
+                            let delta = f64::from(at.x - drag.origin) * drag.frames_per_pixel;
+                            if delta.is_finite() && delta != 0.0 {
+                                let old = drag.placement.visible;
+                                let op = match drag.handle {
+                                    Handle::Start => json!({"op":"trim","clip":clip.id,"start":old.start+delta,"end":old.end}),
+                                    Handle::Move => json!({"op":"move","clip":clip.id,"start":old.start+delta}),
+                                    Handle::End => json!({"op":"trim","clip":clip.id,"start":old.start,"end":old.end+delta}),
+                                };
+                                result = Some(Self::packet(app, study, op));
+                            }
                         }
                     }
                 }

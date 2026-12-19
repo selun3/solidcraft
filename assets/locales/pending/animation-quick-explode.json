@@ -1,0 +1,92 @@
+{
+  "en": {
+    "animation.quick_create.explode": "Explode sequence",
+    "animation.quick_create.explode_return": "Explode and reassemble",
+    "animation.quick_create.explode_orbit": "Explode and orbit",
+    "animation.explode.amount": "Amount",
+    "animation.explode.edit": "Edit explode keys",
+    "animation.explode.time": "Time",
+    "animation.explode.title": "Explode"
+  },
+  "es": {
+    "animation.quick_create.explode": "Secuencia explosionada",
+    "animation.quick_create.explode_return": "Explosionar y remontar",
+    "animation.quick_create.explode_orbit": "Explosionar y orbitar",
+    "animation.explode.amount": "Apertura",
+    "animation.explode.edit": "Editar claves del despiece",
+    "animation.explode.time": "Tiempo",
+    "animation.explode.title": "Despiece"
+  },
+  "ca": {
+    "animation.quick_create.explode": "Seqüència explosionada",
+    "animation.quick_create.explode_return": "Explosiona i remunta",
+    "animation.quick_create.explode_orbit": "Explosiona i orbita",
+    "animation.explode.amount": "Obertura",
+    "animation.explode.edit": "Edita les claus del desmuntatge",
+    "animation.explode.time": "Temps",
+    "animation.explode.title": "Desmuntatge"
+  },
+  "ar": {
+    "animation.quick_create.explode": "تسلسل التفكيك",
+    "animation.quick_create.explode_return": "تفكيك وإعادة تجميع",
+    "animation.quick_create.explode_orbit": "تفكيك ودوران الكاميرا",
+    "animation.explode.amount": "المقدار",
+    "animation.explode.edit": "تحرير مفاتيح التفكيك",
+    "animation.explode.time": "الوقت",
+    "animation.explode.title": "التفكيك"
+  },
+  "he": {
+    "animation.quick_create.explode": "רצף פירוק",
+    "animation.quick_create.explode_return": "פירוק והרכבה מחדש",
+    "animation.quick_create.explode_orbit": "פירוק והקפת מצלמה",
+    "animation.explode.amount": "מידה",
+    "animation.explode.edit": "עריכת מפתחות הפירוק",
+    "animation.explode.time": "זמן",
+    "animation.explode.title": "פירוק"
+  },
+  "ja": {
+    "animation.quick_create.explode": "分解シーケンス",
+    "animation.quick_create.explode_return": "分解して再組み立て",
+    "animation.quick_create.explode_orbit": "分解してカメラを周回",
+    "animation.explode.amount": "分解量",
+    "animation.explode.edit": "分解キーフレームを編集",
+    "animation.explode.time": "時間",
+    "animation.explode.title": "分解"
+  },
+  "vi": {
+    "animation.quick_create.explode": "Trình tự tháo rời",
+    "animation.quick_create.explode_return": "Tháo rời và lắp lại",
+    "animation.quick_create.explode_orbit": "Tháo rời và xoay góc máy",
+    "animation.explode.amount": "Mức độ",
+    "animation.explode.edit": "Sửa khóa tách rời",
+    "animation.explode.time": "Thời gian",
+    "animation.explode.title": "Tách rời"
+  },
+  "zh": {
+    "animation.quick_create.explode": "爆炸分解序列",
+    "animation.quick_create.explode_return": "分解并重新装配",
+    "animation.quick_create.explode_orbit": "分解并环绕拍摄",
+    "animation.explode.amount": "分解量",
+    "animation.explode.edit": "编辑分解关键帧",
+    "animation.explode.time": "时间",
+    "animation.explode.title": "分解"
+  },
+  "de": {
+    "animation.quick_create.explode": "Explosionssequenz",
+    "animation.quick_create.explode_return": "Explodieren und zusammensetzen",
+    "animation.quick_create.explode_orbit": "Explodieren und umkreisen",
+    "animation.explode.amount": "Stärke",
+    "animation.explode.edit": "Explosions-Keyframes bearbeiten",
+    "animation.explode.time": "Zeit",
+    "animation.explode.title": "Explosion"
+  },
+  "ko": {
+    "animation.quick_create.explode": "분해 시퀀스",
+    "animation.quick_create.explode_return": "분해 및 재조립",
+    "animation.quick_create.explode_orbit": "분해 및 카메라 회전",
+    "animation.explode.amount": "분해량",
+    "animation.explode.edit": "분해 키 편집",
+    "animation.explode.time": "시간",
+    "animation.explode.title": "분해"
+  }
+}

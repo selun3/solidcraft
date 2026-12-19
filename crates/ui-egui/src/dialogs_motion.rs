@@ -1126,6 +1126,7 @@ fn study_model_preview(
     sorted_params.sort_by_key(|p| p.step);
     let probe = solidcraft_engine::doc::motion::MotionStudy {
         camera_keys: Vec::new(),
+        explode: None,
         camera_clips: None,
         markers: Vec::new(),
         id: 0,

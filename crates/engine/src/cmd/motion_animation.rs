@@ -29,6 +29,7 @@ enum Motion {
     Drive(BTreeSet<(u64, usize)>, Plan),
     /// An exploded view's moves coming apart, and back together when true.
     Explode(Vec<(u64, Mat, Vec3)>, bool),
+    ExplodeKeyed(Vec<(u64, Mat, Vec3)>, solidcraft_doc::motion::StudyExplode, u32),
 }
 
 fn prepare_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Result<(usize, Motion)> {
@@ -55,6 +56,18 @@ fn prepare_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Resu
             } else {
                 if p.get("back").is_some() {
                     return Err(bad(cmd, "`back` goes with an exploded `view`"));
+                }
+                if p.get("study").is_some() {
+                    let index = super::study_index(s, p, cmd)?;
+                    let study = s.doc.assembly.studies.get(index).ok_or_else(|| bad(cmd, "study"))?;
+                    if let Some(track) = &study.explode {
+                        if p.get("joint").is_some() {
+                            return Err(bad(cmd, "choose a study or a joint"));
+                        }
+                        study.validate_editor_metadata().map_err(|why| bad(cmd, why))?;
+                        let moves = super::study_explode_moves(s, track, cmd)?;
+                        return Ok((study.steps.saturating_add(1) as usize, Motion::ExplodeKeyed(moves, track.clone(), study.steps)));
+                    }
                 }
                 let (default, given, plan) = motion_plan(s, p, cmd)?;
                 (default, Motion::Drive(given, plan))
@@ -190,7 +203,7 @@ pub(super) fn export_with_budget(
     let (default, mut motion) = prepare_motion(s, p, cmd, p.get("camera_keys").is_some())?;
     let home = || match &motion {
         // Framing both ends: every frame lies between the parts assembled and exploded.
-        Motion::Explode(moves, _) => {
+        Motion::Explode(moves, _) | Motion::ExplodeKeyed(moves, _, _) => {
             let mut t = s.scratch();
             t.clear_pending_moves();
             let assembled = crate::view::bounds(&t)?;
@@ -657,6 +670,16 @@ fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop:
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {
                 *stop = Some((k, r["stopped_by_loop"].as_object().cloned(), r["stopped_by_contact"].as_object().cloned()));
             }
+        }
+        Motion::ExplodeKeyed(moves, track, steps) => {
+            let at = f64::from(*steps) * k as f64 / (n - 1) as f64;
+            let amount = track.amount_at(at);
+            t.pending_moves = if track.sequential {
+                let progress = amount * moves.len() as f64;
+                super::placements_at(moves.iter().enumerate().map(|(i, &(id, m, v))| (id, m, v * (progress - i as f64).clamp(0.0, 1.0))), 1.0)
+            } else {
+                exploded_at(moves, amount)
+            };
         }
         // Shown as explode.show shows it, the way out at a steady pace (and back).
         Motion::Explode(moves, back) => {
