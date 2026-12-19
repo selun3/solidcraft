@@ -39,7 +39,7 @@ impl State {
         json!({"study":study.id,"camera_clip":{"revision":app.session.revision,"operation":op}})
     }
     pub(super) fn controls(&mut self, app: &SolveApp, ui: &mut egui::Ui, study: &MotionStudy, cursor: f64, enabled: bool) -> Option<Value> {
-        ui.strong(tr!(app, "animation.clips.edit"));
+        ui.strong(tr!(app, "animation.quick.create"));
         if !study.camera_keys.is_empty() {
             let b =
                 ui_kit::text_button(ui, tr!(app, "animation.clips.convert"), enabled).backing_on_hover_text(tr!(app, "animation.clips.convert_help"));
@@ -50,7 +50,9 @@ impl State {
             return None;
         }
         let film = study.camera_clips.as_ref();
-        let duration = self.duration.get_or_insert(24.0_f64.min(f64::from(study.steps)));
+        let until =
+            film.into_iter().flat_map(|f| &f.clips).map(|c| c.visible.start).filter(|&start| start > cursor).fold(f64::from(study.steps), f64::min);
+        let duration = self.duration.get_or_insert((until - cursor).clamp(1.0, 24.0));
         *duration = duration.clamp(1.0, f64::from(study.steps.max(1)));
         ui.add_enabled_ui(enabled, |ui| {
             ui.label(tr!(app, "animation.clips.duration"));
@@ -61,6 +63,25 @@ impl State {
             && cursor >= 0.0
             && cursor + length <= f64::from(study.steps)
             && film.is_none_or(|f| f.clips.iter().all(|c| c.visible.end <= cursor || c.visible.start >= cursor + length));
+        let orbit = ui_kit::text_button(ui, tr!(app, "animation.quick.orbit"), can_add && length >= 2.0)
+            .backing_on_hover_text(tr!(app, "animation.quick.orbit_help"))
+            .backing_on_disabled_hover_text(tr!(app, "animation.quick.orbit_space"));
+        crate::scenario::publish_target("animation:quick:orbit", orbit.rect);
+        if orbit.clicked() {
+            let camera = crate::viewport::inspection_camera(app);
+            // Yaw stays unwrapped in StudyCameraKey so a full revolution does not
+            // collapse to the shortest rotation between identical orientations.
+            let keys = [0.0, 1.0].map(|at| {
+                let mut pose = camera;
+                pose.yaw += at * std::f64::consts::TAU;
+                StudyCameraKey { at, camera: pose, easing: StudyEasing::Linear, name: String::new() }
+            });
+            return Some(Self::packet(
+                app,
+                study,
+                json!({"op":"insert","at":cursor,"duration":length,"name":tr!(app,"animation.quick.orbit"),"keys":keys}),
+            ));
+        }
         let freeze = ui_kit::text_button(ui, tr!(app, "animation.clips.freeze"), can_add);
         crate::scenario::publish_target("animation:clip:freeze", freeze.rect);
         if freeze.clicked() {
@@ -73,6 +94,7 @@ impl State {
             ));
         }
         let film = film?;
+        ui.strong(tr!(app, "animation.clips.edit"));
         for clip in &film.clips {
             let name = film.sources.iter().find(|s| s.id == clip.source_id).map_or("Camera", |s| s.name.as_str());
             let label = format!("{name} · {:.2}–{:.2} s", clip.visible.start / 24.0, clip.visible.end / 24.0);
