@@ -425,7 +425,12 @@ mod tests {
         h.app.render_workspace.setup_key = Some("Test GPU".into());
         assert!(super::super::single_image_params(&h.app).is_err(), "wait while host capability is unknown");
         h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(false))).unwrap());
-        assert!(super::super::image_params(&h.app).is_ok(), "control requires a usable legacy route");
+        // A CPU host can still edit the draft, but neither execution path may fall back to it.
+        h.app.render_workspace.path_host = PathHost::NotStarted;
+        assert!(super::super::image_host(&h.app, method).is_ok(), "the authored method has an available host");
+        let draft = super::super::image_request(&h.app).unwrap();
+        assert!(draft.get("experimental_executor").is_none());
+        assert_eq!(super::super::image_params(&h.app).unwrap_err(), h.app.tr_by_id("render.gpu_path_not_started"));
         assert!(super::super::single_image_params(&h.app).is_err());
         h.app.render_workspace.penumbra_host = PathHost::Failed("device unavailable".into());
         assert!(super::super::single_image_params(&h.app).unwrap_err().contains("device unavailable"));
