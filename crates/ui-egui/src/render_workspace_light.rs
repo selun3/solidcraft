@@ -14,10 +14,20 @@ pub(super) struct View {
     pub visibility: Visibility,
     scope: String,
     aim: Option<[f64; 3]>,
+    aim_pick: Option<AimPick>,
     draft: Option<Draft>,
     review: Option<Review>,
     source: Option<Source>,
     numeric_history: Option<NumericHistory>,
+}
+
+/// A one-shot viewport operation cannot outlive its exact authored source.
+#[derive(Clone, Debug)]
+struct AimPick {
+    document: std::sync::Weak<solidcraft_engine::doc::Document>,
+    revision: u64,
+    shot: String,
+    light: Light,
 }
 
 #[derive(Clone, Debug)]
@@ -392,6 +402,84 @@ pub(crate) fn edited(app: &mut SolveApp, command: &str, params: &Value, reply: &
     // Add/set/duplicate select the command's actual result. Removing another
     // source preserves an unrelated selected source through its explicit map.
     app.render_workspace.view.selection = reply.get("id").and_then(Value::as_str).map_or(selection, |id| RenderSelection::Light(id.into()));
+}
+
+/// Only oriented emitters have an aim. Keep their source position fixed when
+/// changing the target; the engine owns orientation, validation and history.
+fn aim_patch(geometry: Geometry, target: [f64; 3]) -> Option<Value> {
+    let position = match geometry {
+        Geometry::Spot { position_mm, .. } | Geometry::Area { position_mm, .. } => position_mm,
+        _ => return None,
+    };
+    if target.iter().chain(&position).any(|v| !v.is_finite() || v.abs() > 1e9) {
+        return None;
+    }
+    let distance2: f64 = target.into_iter().zip(position).map(|(a, b)| (a - b) * (a - b)).sum();
+    (distance2 > 1e-12).then(|| json!({"position_mm":position,"aim_at":target}))
+}
+
+fn aim_pick_current(app: &SolveApp, pick: &AimPick) -> bool {
+    super::active(app)
+        && app.render_workspace.view.stage == super::Stage::Light
+        && !super::result_active(app)
+        && !super::comparison_active(app)
+        && !app.session.model.is_stale()
+        && pick.revision == app.session.revision
+        && pick.shot == app.render_workspace.view.name
+        && pick.document.ptr_eq(&std::sync::Arc::downgrade(&app.session.doc))
+        && app.render_workspace.view.selection == RenderSelection::Light(pick.light.id.clone())
+        && rows(app).is_ok_and(|lights| lights.iter().any(|light| light == &pick.light))
+}
+
+pub(super) fn cancel_aim(app: &mut SolveApp) -> bool {
+    app.render_workspace.view.lights.aim_pick.take().is_some()
+}
+
+fn arm_aim(app: &mut SolveApp, light: &Light) {
+    if !matches!(light.geometry, Geometry::Spot { .. } | Geometry::Area { .. }) {
+        return;
+    }
+    super::assign::stop(app);
+    let pick = AimPick {
+        document: std::sync::Arc::downgrade(&app.session.doc),
+        revision: app.session.revision,
+        shot: app.render_workspace.view.name.clone(),
+        light: light.clone(),
+    };
+    if aim_pick_current(app, &pick) {
+        app.render_workspace.view.lights.aim_pick = Some(pick);
+    }
+}
+
+/// Reuse the ordinary viewport hit list, never a new CAD ray caster. Consume
+/// the one-shot primary click so it cannot also select/paint a model body.
+pub(super) fn aim_input(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Response, hits: &[crate::viewport::Hit], ready: bool) -> bool {
+    let Some(pick) = app.render_workspace.view.lights.aim_pick.clone() else { return false };
+    if !aim_pick_current(app, &pick) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        cancel_aim(app);
+        return true;
+    }
+    if ready
+        && response.contains_pointer()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && !crate::ui_kit::Menu::any_open(ui.ctx())
+        && app.dialog.is_none()
+        && app.tool.is_none()
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        if response.clicked_by(egui::PointerButton::Primary)
+            && ui.input(|i| !i.modifiers.any())
+            && let Some(point) = hits.iter().find_map(|hit| match hit {
+                crate::viewport::Hit::Face { point, .. } => Some(*point),
+                _ => None,
+            })
+            && let Some(patch) = aim_patch(pick.light.geometry, [point.x, point.y, point.z])
+        {
+            cancel_aim(app);
+            dispatch(app, "render.lights.set", Some(&pick.light.id), Some(patch));
+        }
+    }
+    true
 }
 
 fn product_centre(app: &SolveApp) -> [f64; 3] {
@@ -1101,10 +1189,25 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                     });
                     vector_field(app, ui, id, "render.lighting_aim_point", "aim_at", &mut draft.aim, -1e9..=1e9, " mm");
                 });
-                let response = ui_kit::button(ui, tr!(app, "render.light_place_highlight"), ui_kit::Button::Enabled(false));
-                crate::scenario::publish_target("render:light:place-highlight", response.rect);
-                response.backing_on_hover_text(tr!(app, "render.light_place_pending"));
-                note(app, ui, "render.light_place_pending");
+                let armed = app.render_workspace.view.lights.aim_pick.as_ref().is_some_and(|pick| aim_pick_current(app, pick));
+                let can_aim = !blocked
+                    && matches!(light.geometry, Geometry::Spot { .. } | Geometry::Area { .. })
+                    && app.render_workspace.view.stage == super::Stage::Light
+                    && !super::result_active(app)
+                    && !super::comparison_active(app);
+                let label = app.tr_by_id(if armed { "ui.cancel" } else { "render.light_pick_aim" });
+                let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(can_aim || armed));
+                crate::scenario::publish_target("render:light:pick-aim", response.rect);
+                if response.clicked() {
+                    if armed {
+                        cancel_aim(app);
+                    } else {
+                        arm_aim(app, light);
+                    }
+                }
+                if armed {
+                    note(app, ui, "render.light_pick_aim_help");
+                }
                 if sun {
                     let tip = tr!(app, "render.lighting_direction_help").to_string();
                     with_help(ui, tip, |ui| {
@@ -1357,4 +1460,61 @@ fn field(
 #[cfg(test)]
 pub(super) fn editor_draft(app: &SolveApp) -> Option<(String, u64, f64, f64)> {
     app.render_workspace.view.lights.draft.as_ref().map(|draft| (draft.id.clone(), draft.revision, draft.ev, draft.softness))
+}
+
+#[cfg(test)]
+#[test]
+fn surface_aim_preserves_position_and_refuses_undefined_or_unoriented_targets() {
+    let area = Geometry::Area { position_mm: [10.0, 20.0, 30.0], edge_u_mm: [2.0, 0.0, 0.0], edge_v_mm: [0.0, 2.0, 0.0] };
+    let spot = Geometry::Spot {
+        position_mm: [10.0, 20.0, 30.0],
+        reference_distance_mm: 10.0,
+        minimum_distance_mm: 0.1,
+        emitted_axis: [0.0, 0.0, -1.0],
+        inner_half_angle_radians: 0.2,
+        outer_half_angle_radians: 0.5,
+    };
+    for geometry in [area, spot] {
+        assert_eq!(aim_patch(geometry, [1.0, 2.0, 3.0]), Some(json!({"position_mm":[10.0,20.0,30.0],"aim_at":[1.0,2.0,3.0]})));
+        for target in [[10.0, 20.0, 30.0], [f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [1e10, 0.0, 0.0]] {
+            assert!(aim_patch(geometry, target).is_none());
+        }
+    }
+    assert!(aim_patch(Geometry::Point { position_mm: [0.0; 3], reference_distance_mm: 10.0, minimum_distance_mm: 0.1 }, [1.0; 3]).is_none());
+    assert!(aim_patch(Geometry::Directional { direction: [0.0, 0.0, 1.0], angular_radius_rad: None }, [1.0; 3]).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn surface_aim_edit_keeps_emitter_location_and_is_one_undo_step() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("render.settings.set", json!({"name":"Studio","set":{"job":{"method":"gpu_path","options":{}}}})).unwrap();
+    super::enter(&mut h.app, true).unwrap();
+    super::setups::load(&mut h.app);
+    super::select_stage(&mut h.app, "light");
+    edit(&mut h.app, "render.lights.add", None, Some(json!({"kind":"area"}))).unwrap();
+    let RenderSelection::Light(id) = h.app.render_workspace.view.selection.clone() else { panic!("area selection") };
+    let light = rows(&h.app).unwrap().into_iter().find(|l| l.id == id).unwrap();
+    let Geometry::Area { position_mm, .. } = light.geometry else { panic!("area geometry") };
+    let target = [position_mm[0] + 5.0, position_mm[1] + 7.0, position_mm[2] - 10.0];
+    let document = h.app.session.doc.clone();
+    let before = h.app.session.undo.len();
+    let camera = h.app.cam;
+    arm_aim(&mut h.app, &light);
+    assert!(h.app.render_workspace.view.lights.aim_pick.as_ref().is_some_and(|p| aim_pick_current(&h.app, p)));
+    assert!(cancel_aim(&mut h.app));
+    assert!(std::sync::Arc::ptr_eq(&document, &h.app.session.doc));
+    edit(&mut h.app, "render.lights.set", Some(&id), aim_patch(light.geometry, target)).unwrap();
+    let next = rows(&h.app).unwrap().into_iter().find(|l| l.id == id).unwrap();
+    let Geometry::Area { position_mm: next_pos, edge_u_mm, edge_v_mm } = next.geometry else { panic!("area geometry") };
+    assert_eq!(next_pos, position_mm);
+    let vec = |a: [f64; 3]| cad_values::Vec3::new(a[0], a[1], a[2]);
+    let direction = vec(target) - vec(position_mm);
+    let normal = vec(edge_u_mm).cross(vec(edge_v_mm));
+    assert!(normal.dot(direction) > 0.0);
+    assert!(normal.cross(direction).len() <= 1e-8 * normal.len() * direction.len());
+    assert_eq!(h.app.session.undo.len(), before + 1);
+    assert_eq!(h.app.cam, camera);
 }

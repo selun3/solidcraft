@@ -3822,7 +3822,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                     continue;
                 }
-                if crate::render_workspace::assign::cancel(app) {
+                if crate::render_workspace::cancel_canvas_tool(app) {
                     app.last_escape = None;
                     continue;
                 }

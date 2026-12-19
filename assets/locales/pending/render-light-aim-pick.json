@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "render.light_pick_aim": "توجيه نحو سطح",
+    "render.light_pick_aim_help": "انقر على سطح مرئي لتوجيه الضوء دون نقله. اضغط Esc للإلغاء."
+  },
+  "ca": {
+    "render.light_pick_aim": "Apunta a una superfície",
+    "render.light_pick_aim_help": "Fes clic en una superfície visible per orientar la llum sense moure-la. Esc cancel·la."
+  },
+  "de": {
+    "render.light_pick_aim": "Auf Fläche ausrichten",
+    "render.light_pick_aim_help": "Klicke auf eine sichtbare Fläche, um das Licht ohne Verschiebung auszurichten. Esc bricht ab."
+  },
+  "en": {
+    "render.light_pick_aim": "Aim at surface",
+    "render.light_pick_aim_help": "Click a visible surface to aim the selected light without moving it. Esc cancels."
+  },
+  "es": {
+    "render.light_pick_aim": "Apuntar a superficie",
+    "render.light_pick_aim_help": "Pulsa una superficie visible para orientar la luz sin desplazarla. Esc cancela."
+  },
+  "fr": {
+    "render.light_pick_aim": "Viser une surface",
+    "render.light_pick_aim_help": "Cliquez sur une surface visible pour orienter la lumière sans la déplacer. Échap annule."
+  },
+  "he": {
+    "render.light_pick_aim": "כוון למשטח",
+    "render.light_pick_aim_help": "לחץ על משטח גלוי כדי לכוון את האור בלי להזיז אותו. Esc לביטול."
+  },
+  "it": {
+    "render.light_pick_aim": "Punta alla superficie",
+    "render.light_pick_aim_help": "Fai clic su una superficie visibile per orientare la luce senza spostarla. Esc annulla."
+  },
+  "ja": {
+    "render.light_pick_aim": "面を照準にする",
+    "render.light_pick_aim_help": "可視面をクリックしてライトの位置を変えずに向けます。Esc でキャンセル。"
+  },
+  "ko": {
+    "render.light_pick_aim": "표면 조준",
+    "render.light_pick_aim_help": "보이는 표면을 클릭해 조명의 위치를 유지하며 방향을 조정합니다. Esc로 취소합니다."
+  },
+  "pt-BR": {
+    "render.light_pick_aim": "Apontar para superfície",
+    "render.light_pick_aim_help": "Clique em uma superfície visível para orientar a luz sem movê-la. Esc cancela."
+  },
+  "pt-PT": {
+    "render.light_pick_aim": "Apontar para superfície",
+    "render.light_pick_aim_help": "Clique numa superfície visível para orientar a luz sem a mover. Esc cancela."
+  },
+  "vi": {
+    "render.light_pick_aim": "Hướng vào bề mặt",
+    "render.light_pick_aim_help": "Nhấp vào bề mặt nhìn thấy để hướng đèn mà không di chuyển đèn. Esc để hủy."
+  },
+  "zh": {
+    "render.light_pick_aim": "对准表面",
+    "render.light_pick_aim_help": "点击可见表面可调整灯光方向而不移动位置。Esc 取消。"
+  }
+}

@@ -220,43 +220,85 @@ pub fn check_status_line(ui: &mut egui::Ui, key: &str, label: &str, status: Chec
     response
 }
 
-/// Single-row render status for a shared Navigation card: name, status, meter and Cancel, within
-/// the width the caller's `ui` offers. Cancel and the status always show in full; a long name
-/// gives way first (cut with an ellipsis, its full text on hover), then the meter narrows
-/// (#11222). Publishes `dialog:progress:KEY`, `KEY:name` with `KEY:name:cut`, and `KEY:cancel`.
-/// The caller dispatches Cancel. Tokens: `font_label, form_ink, space_24, control_height`.
+/// Width budget after reserving the full cancellation action and row gaps.
+/// Keep status, then shot identity, then the meter; no artificial minimum may
+/// widen a compact canvas. Wide rows retain the established sizing policy.
+fn progress_widths(available: f32, status: f32, cancel: f32, gap: f32, name: f32, unit: f32) -> [f32; 3] {
+    let content = (available - cancel - 3.0 * gap).max(0.0);
+    let status = status.min(content);
+    let shared = (content - status).max(0.0);
+    let name = name.min((shared - unit * 6.0).max(unit).min(shared));
+    let meter = (shared - name).min(unit * 6.0);
+    [name, status, meter]
+}
+
+/// Single-row render status for a shared Navigation card. The full Cancel
+/// action wins over status and identity, and the meter gives way on compact
+/// canvases. Clipped/omitted labels remain discoverable in a backed tooltip.
 pub fn progress_action(ui: &mut egui::Ui, key: &str, name: &str, status: &str, fraction: f32, cancel: &str) -> egui::Response {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let font = egui::FontId::proportional(t.font_label);
         let measure = |ui: &egui::Ui, text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), t.form_ink).size().x.ceil();
         let gap = ui.spacing().item_spacing.x;
-        let status_width = measure(ui, status);
-        let cancel_width = measure(ui, cancel) + 2.0 * ui.spacing().button_padding.x;
-        let (meter_full, meter_min, name_min) = (t.space_24 * 6.0, t.space_24 * 2.0, t.space_24);
-        // What the name and the meter share once the status, Cancel and the gaps have their room.
-        let shared = (ui.available_width() - status_width - cancel_width - 3.0 * gap).max(0.0);
+        let status_natural = measure(ui, status);
         let name_natural = measure(ui, name);
-        // The name keeps its length while the full meter still fits beside it; past that it is
-        // cut, down to `name_min`, and only then does the meter narrow, down to `meter_min`.
-        let name_width = name_natural.min((shared - meter_full).max(name_min));
-        let meter = (shared - name_width).min(meter_full).max(meter_min);
+        let button_font = egui::TextStyle::Button.resolve(ui.style());
+        let cancel_width =
+            ui.painter().layout_no_wrap(cancel.to_owned(), button_font, t.form_ink).size().x.ceil() + 2.0 * ui.spacing().button_padding.x;
+        let available = ui.available_width();
+        let [name_width, status_width, meter] = progress_widths(available, status_natural, cancel_width, gap, name_natural, t.space_24);
         let fixed = |ui: &mut egui::Ui, width: f32, add: &dyn Fn(&mut egui::Ui) -> egui::Response| {
             ui.allocate_ui_with_layout(vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), add).inner
         };
-        let shown = fixed(ui, name_width, &|ui| super::text(ui, name, super::Text::Inline));
         let cut = name_natural > name_width + 0.5;
-        solidcraft_ui_registry::publish_rect(&format!("{key}:name"), shown.rect);
+        if name_width > 0.0 {
+            let shown = fixed(ui, name_width, &|ui| super::text(ui, name, super::Text::Inline));
+            solidcraft_ui_registry::publish_rect(&format!("{key}:name"), shown.rect);
+            if cut {
+                shown.backing_on_hover_text(name);
+            }
+        }
         solidcraft_ui_registry::publish_count(&format!("{key}:name:cut"), f64::from(u8::from(cut)));
-        fixed(ui, status_width, &|ui| super::text(ui, status, super::Text::Inline));
-        fixed(ui, meter, &|ui| progress(ui, key, fraction));
-        // Cancel keeps its whole label whatever room the row has left.
+        if status_width > 0.0 {
+            let shown = fixed(ui, status_width, &|ui| super::text(ui, status, super::Text::Inline));
+            if status_width + 0.5 < status_natural {
+                shown.backing_on_hover_text(status);
+            }
+        }
+        if meter > 0.0 {
+            fixed(ui, meter, &|ui| progress(ui, key, fraction));
+        }
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        let response = super::button(ui, cancel, super::Button::Normal);
+        let response = if available >= cancel_width {
+            super::button(ui, cancel, super::Button::Normal)
+        } else {
+            super::icon_action(ui, cancel, "close", true, false)
+        };
         solidcraft_ui_registry::publish_rect(&format!("{key}:cancel"), response.rect);
-        response
+        if cut || status_width + 0.5 < status_natural { response.backing_on_hover_text(format!("{name} {status}")) } else { response }
     })
     .inner
+}
+
+#[cfg(test)]
+#[test]
+fn progress_width_budget_reserves_cancel_without_forcing_a_wide_meter() {
+    for available in (48..=1200).step_by(4) {
+        for status in [24.0, 100.0, 240.0, 600.0] {
+            for name in [12.0, 80.0, 480.0] {
+                let (available, cancel, gap) = (available as f32, 64.0, 8.0);
+                let [n, s, m] = progress_widths(available, status, cancel, gap, name, 24.0);
+                assert!(n >= 0.0 && n <= name && s >= 0.0 && s <= status && (0.0..=144.0).contains(&m));
+                if available >= cancel + 3.0 * gap {
+                    assert!(n + s + m + cancel + 3.0 * gap <= available + 0.01);
+                } else {
+                    assert_eq!([n, s, m], [0.0; 3]);
+                }
+            }
+        }
+    }
+    assert_eq!(progress_widths(500.0, 100.0, 64.0, 8.0, 80.0, 24.0), [80.0, 100.0, 144.0]);
 }
 
 /// What a feature's mark says in a tooltip (#8834), the same wherever the mark shows: lines

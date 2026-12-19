@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "render.image_paused": "متوقف مؤقتًا",
+    "render.image_pausing": "جارٍ الإيقاف المؤقت"
+  },
+  "ca": {
+    "render.image_paused": "En pausa",
+    "render.image_pausing": "Posant en pausa"
+  },
+  "de": {
+    "render.image_paused": "Pausiert",
+    "render.image_pausing": "Wird pausiert"
+  },
+  "en": {
+    "render.image_paused": "Paused",
+    "render.image_pausing": "Pausing"
+  },
+  "es": {
+    "render.image_paused": "En pausa",
+    "render.image_pausing": "Pausando"
+  },
+  "fr": {
+    "render.image_paused": "En pause",
+    "render.image_pausing": "Mise en pause"
+  },
+  "he": {
+    "render.image_paused": "מושהה",
+    "render.image_pausing": "מושהה כעת"
+  },
+  "it": {
+    "render.image_paused": "In pausa",
+    "render.image_pausing": "Messa in pausa"
+  },
+  "ja": {
+    "render.image_paused": "一時停止",
+    "render.image_pausing": "一時停止中の処理"
+  },
+  "ko": {
+    "render.image_paused": "일시 정지됨",
+    "render.image_pausing": "일시 정지 중"
+  },
+  "pt-BR": {
+    "render.image_paused": "Em pausa",
+    "render.image_pausing": "Pausando"
+  },
+  "pt-PT": {
+    "render.image_paused": "Em pausa",
+    "render.image_pausing": "A colocar em pausa"
+  },
+  "vi": {
+    "render.image_paused": "Đã tạm dừng",
+    "render.image_pausing": "Đang tạm dừng"
+  },
+  "zh": {
+    "render.image_paused": "已暂停",
+    "render.image_pausing": "正在暂停"
+  }
+}

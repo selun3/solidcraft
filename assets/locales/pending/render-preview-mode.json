@@ -1,0 +1,72 @@
+{
+  "ar": {
+    "render.preview_mode.final": "نهائي",
+    "render.preview_mode.interactive": "تفاعلي",
+    "render.preview_mode.live": "تتبع مباشر"
+  },
+  "ca": {
+    "render.preview_mode.final": "Final",
+    "render.preview_mode.interactive": "Interactiva",
+    "render.preview_mode.live": "RT en directe"
+  },
+  "de": {
+    "render.preview_mode.final": "Final",
+    "render.preview_mode.interactive": "Interaktiv",
+    "render.preview_mode.live": "Live-RT"
+  },
+  "en": {
+    "render.preview_mode.final": "Final",
+    "render.preview_mode.interactive": "Interactive",
+    "render.preview_mode.live": "Live RT"
+  },
+  "es": {
+    "render.preview_mode.final": "Final",
+    "render.preview_mode.interactive": "Interactiva",
+    "render.preview_mode.live": "RT en directo"
+  },
+  "fr": {
+    "render.preview_mode.final": "Final",
+    "render.preview_mode.interactive": "Interactive",
+    "render.preview_mode.live": "RT en direct"
+  },
+  "he": {
+    "render.preview_mode.final": "סופי",
+    "render.preview_mode.interactive": "אינטראקטיבי",
+    "render.preview_mode.live": "RT חי"
+  },
+  "it": {
+    "render.preview_mode.final": "Finale",
+    "render.preview_mode.interactive": "Interattiva",
+    "render.preview_mode.live": "RT in diretta"
+  },
+  "ja": {
+    "render.preview_mode.final": "最終画像",
+    "render.preview_mode.interactive": "操作プレビュー",
+    "render.preview_mode.live": "ライブ RT"
+  },
+  "ko": {
+    "render.preview_mode.final": "최종 이미지",
+    "render.preview_mode.interactive": "인터랙티브",
+    "render.preview_mode.live": "실시간 RT"
+  },
+  "pt-BR": {
+    "render.preview_mode.final": "Final",
+    "render.preview_mode.interactive": "Interativa",
+    "render.preview_mode.live": "RT ao vivo"
+  },
+  "pt-PT": {
+    "render.preview_mode.final": "Final",
+    "render.preview_mode.interactive": "Interativa",
+    "render.preview_mode.live": "RT em direto"
+  },
+  "vi": {
+    "render.preview_mode.final": "Cuối",
+    "render.preview_mode.interactive": "Tương tác",
+    "render.preview_mode.live": "RT trực tiếp"
+  },
+  "zh": {
+    "render.preview_mode.final": "最终图像",
+    "render.preview_mode.interactive": "交互预览",
+    "render.preview_mode.live": "实时光追"
+  }
+}
