@@ -561,6 +561,41 @@ pub struct StudyMarkerSchema {
 fn present_markers<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::motion::StudyMarker>>, D::Error> {
     Vec::deserialize(d).map(Some)
 }
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExplodeEdit {
+    pub revision: u64,
+    pub operation: ExplodeOperation,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExplodeOperation {
+    Sequence {
+        at: f64,
+        duration: f64,
+    },
+    Reassemble {
+        at: f64,
+        duration: f64,
+    },
+    Orbit {
+        at: f64,
+        duration: f64,
+        #[schemars(with = "super::types::CameraParam")]
+        camera: solidcraft_viewport::Camera,
+        name: String,
+    },
+    Edit {
+        keys: Vec<(f64, f64)>,
+    },
+    Delete,
+}
+
+fn present_explode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ExplodeEdit>, D::Error> {
+    ExplodeEdit::deserialize(d).map(Some)
+}
+
 /// Add one editable out-and-back movement to a previously unused joint axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -606,6 +641,10 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_study_joint_track", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudyJointTrack")]
     pub remove_joint_track: Option<MotionStudyJointTrack>,
+    /// Create, edit or remove a study's presentation-only explosion.
+    #[serde(default, deserialize_with = "present_explode", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ExplodeEdit")]
+    pub explode: Option<ExplodeEdit>,
     /// Demonstrate a free joint axis from the playhead without replacing existing tracks.
     #[serde(default, deserialize_with = "present_demonstration", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "DemonstrateMovement")]
@@ -1085,6 +1124,9 @@ pub struct MotionStudyInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Value>")]
     pub camera_clips: Option<solidcraft_doc::motion_camera_clip::CameraClips>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub explode: Option<solidcraft_doc::motion::StudyExplode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<StudyMarkerSchema>")]
     pub markers: Vec<solidcraft_doc::motion::StudyMarker>,

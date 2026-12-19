@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
-         demonstrate_movement?: {revision,joint,index,at,duration} (add a free joint axis); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name}] (replace annotations); \
+         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration} (add a free joint axis); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name}] (replace annotations); \
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
@@ -1336,7 +1336,8 @@ impl Session {
     pub fn demonstration_range(&self, study: &MotionStudy, joint: u64, index: usize) -> Option<(f64, f64)> {
         let assembly = &self.doc.assembly;
         let j = assembly.joints.iter().find(|j| j.id == joint)?;
-        if j.suppressed
+        if study.explode.is_some()
+            || j.suppressed
             || j.kind.is_relation()
             || index >= j.kind.dofs().len()
             || assembly.links.iter().any(|link| link.a == joint || link.b == joint)
@@ -1363,6 +1364,9 @@ impl Session {
 fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.study";
     let existing = if p.get("study").is_some() { Some(study_index(s, p, cmd)?) } else { None };
+    if p.get("explode").is_some() {
+        return edit_explode(s, p, existing.ok_or_else(|| bad(cmd, "an explosion requires a saved study"))?, cmd);
+    }
     if p.get("camera_clip").is_some() {
         return edit_camera_clip(s, p, existing.ok_or_else(|| bad(cmd, "camera clip edit needs an existing study"))?, cmd);
     }
@@ -1601,6 +1605,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         configs: eff_configs,
         params: eff_params,
         camera_keys: camera_keys.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.camera_keys.clone())),
+        explode: cur_study.and_then(|m| m.explode.clone()),
         camera_clips: cur_study.and_then(|m| m.camera_clips.clone()),
         markers: markers.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.markers.clone())),
     };
@@ -1665,6 +1670,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 configs: configs.unwrap_or_default(),
                 params: param_keys.unwrap_or_default(),
                 camera_keys: camera_keys.unwrap_or_default(),
+                explode: None,
                 camera_clips: None,
                 markers: markers.unwrap_or_default(),
             };
@@ -1918,6 +1924,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let i = study_index(s, p, cmd)?;
     let raw = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
     let step = p.get("step").and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "`step` must be a number"))?;
+    if raw.explode.is_some() {
+        return Err(bad(cmd, "preview exploded presentations in Animation without applying placements to the design"));
+    }
     let clamped = step.clamp(0.0, f64::from(raw.steps));
     if bool_(p, "preview").unwrap_or(false) {
         return play_preview(s, &raw, clamped, cmd);
@@ -2334,6 +2343,9 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
         (Some(_), Some(_)) => return Err(bad(cmd, "give `study` or `joint`, not both")),
         (Some(_), None) => {
             let raw = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+            if raw.explode.is_some() {
+                return Err(bad(cmd, "an exploded presentation is not a joint drive"));
+            }
             let mut m = if raw.has_model_keys() { raw.clone() } else { resolve_study(s, &raw, cmd)? };
             let n = (raw.steps as usize).saturating_add(1);
             let given = keyed(&m);
@@ -2535,6 +2547,7 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
         params,
         errors,
         camera_keys: m.camera_keys.clone(),
+        explode: m.explode.clone(),
         camera_clips: m.camera_clips.clone(),
         markers: m.markers.clone(),
     }
@@ -2635,6 +2648,104 @@ fn explode_scale(scale: Option<f64>) -> Result<f64> {
     scale.filter(|x| x.is_finite() && x.abs() <= 100.0).ok_or_else(|| bad("explode.create", "`scale` must be a number up to 100"))
 }
 
+fn automatic_explode_moves(s: &Session, scale: f64, cmd: &str) -> Result<Vec<(u64, Vec3)>> {
+    let c = centres(s);
+    if c.len() < 2 {
+        return Err(bad(cmd, "an automatic exploded view needs at least two occupied sibling groups to separate"));
+    }
+    let mid = c.iter().fold(Vec3::ZERO, |a, (_, p)| a + *p) * (1.0 / c.len() as f64);
+    Ok(c.iter().map(|(o, p)| (*o, (*p - mid) * scale)).collect())
+}
+
+fn study_explode_moves(s: &Session, track: &solidcraft_doc::motion::StudyExplode, cmd: &str) -> Result<Vec<(u64, Mat, Vec3)>> {
+    let view = ExplodedView { id: 0, name: String::new(), moves: track.moves.clone() };
+    let moves = explode_moves(s, &view);
+    if moves.len() != view.moves.len() || !exploded_at(&moves, 1.0).values().all(solidcraft_doc::is_placement) {
+        return Err(bad(cmd, "explode track refers to stale or out-of-range placements"));
+    }
+    Ok(moves)
+}
+
+fn edit_explode(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Result<Value> {
+    use crate::schema::motion::{ExplodeEdit, ExplodeOperation as Op};
+    use solidcraft_doc::{
+        motion::{StudyEasing, StudyExplode},
+        motion_camera_clip::{CameraClips, Source},
+        study_camera::StudyCameraKey,
+    };
+    if p.as_object().is_none_or(|args| args.keys().any(|k| k != "study" && k != "explode")) {
+        return Err(bad(cmd, "explode must be an isolated edit"));
+    }
+    let edit: ExplodeEdit = serde_json::from_value(p["explode"].clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if edit.revision != s.revision {
+        return Err(bad(cmd, "the design changed, reopen Quick Create"));
+    }
+    let mut study = s.doc.assembly.studies[index].clone();
+    match edit.operation {
+        Op::Edit { keys } => study.explode.as_mut().ok_or_else(|| bad(cmd, "no explode track"))?.keys = keys,
+        Op::Delete => {
+            study.explode.take().ok_or_else(|| bad(cmd, "no explode track"))?;
+        }
+        op => {
+            let (at, duration) = match &op {
+                Op::Sequence { at, duration } | Op::Reassemble { at, duration } | Op::Orbit { at, duration, .. } => (*at, *duration),
+                _ => return Err(bad(cmd, "unknown explode preset")),
+            };
+            if study.explode.is_some()
+                || !study.keys.is_empty()
+                || study.has_model_keys()
+                || !(0.0..=f64::from(study.steps)).contains(&at)
+                || !(2.0..=f64::from(study.steps) - at).contains(&duration)
+            {
+                return Err(bad(cmd, "use a free study without model motion and at least two remaining frames"));
+            }
+            let mut scratch = s.scratch();
+            scratch.clear_pending_moves();
+            let moves = automatic_explode_moves(&scratch, 1.0, cmd)?.into_iter().filter(|(_, v)| v.len() > 0.0).collect();
+            let sequential = matches!(op, Op::Sequence { .. });
+            let end = at + duration;
+            let keys = match op {
+                Op::Reassemble { .. } => vec![(at, 0.0), (at + duration * 0.45, 1.0), (at + duration * 0.55, 1.0), (end, 0.0)],
+                Op::Orbit { camera, name, .. } => {
+                    let keys = [0.0, 0.25, 1.0]
+                        .map(|t| {
+                            let mut pose = camera;
+                            if t == 1.0 {
+                                pose.yaw += std::f64::consts::TAU;
+                            }
+                            StudyCameraKey { at: t, camera: pose, easing: StudyEasing::Linear, name: String::new() }
+                        })
+                        .to_vec();
+                    let film = study.camera_clips.get_or_insert_with(|| CameraClips::empty(study.id));
+                    *film = film.insert(study.steps, at, Source { id: 0, name, duration, keys }).map_err(|e| bad(cmd, e))?;
+                    vec![(at, 0.0), (at + duration * 0.25, 1.0), (end, 1.0)]
+                }
+                _ => vec![(at, 0.0), (end, 1.0)],
+            };
+            study.explode = Some(StudyExplode { moves, keys, sequential });
+        }
+    }
+    study.validate_editor_metadata().map_err(|e| bad(cmd, e))?;
+    if let Some(track) = &study.explode {
+        study_explode_moves(s, track, cmd)?;
+    }
+    let reply = typed_reply(
+        cmd,
+        MotionStudySaved {
+            study: study.id,
+            name: study.name.clone(),
+            steps: study.steps,
+            keys: study.keys.len(),
+            warnings: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )?;
+    if study != s.doc.assembly.studies[index] {
+        s.doc_mut().assembly.studies[index] = study;
+    }
+    Ok(reply)
+}
+
 fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.create";
     let moves: Vec<(u64, Vec3)> = match p.get("moves") {
@@ -2660,12 +2771,7 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(v) => explode_scale(v.as_f64())?,
                 None => 1.0,
             };
-            let c = centres(s);
-            if c.len() < 2 {
-                return Err(bad(cmd, "an automatic exploded view needs at least two occupied sibling groups to separate"));
-            }
-            let mid = c.iter().fold(Vec3::ZERO, |a, (_, p)| a + *p) * (1.0 / c.len() as f64);
-            c.iter().map(|(o, p)| (*o, (*p - mid) * scale)).collect()
+            automatic_explode_moves(s, scale, cmd)?
         }
     };
     if s.doc.assembly.exploded.len() >= MAX_ITEMS {

@@ -441,6 +441,9 @@ pub struct MotionStudy {
     pub camera_keys: Vec<crate::study_camera::StudyCameraKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_clips: Option<crate::motion_camera_clip::CameraClips>,
+    /// Presentation-only, never applied to the design's original placements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explode: Option<StudyExplode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<StudyMarker>,
 }
@@ -477,6 +480,12 @@ impl MotionStudy {
                 return Err("invalid camera clip owner or conflicting camera keys");
             }
             film.validate(self.steps)?;
+        }
+        if let Some(track) = &self.explode {
+            if !self.keys.is_empty() || self.has_model_keys() {
+                return Err("exploded presentation conflicts with joint or model keys");
+            }
+            track.validate(self.steps)?;
         }
         validate_markers(self.steps, &self.markers)
     }
@@ -527,6 +536,42 @@ pub struct ExplodedView {
     pub name: String,
     /// (occurrence, world translation)
     pub moves: Vec<(u64, Vec3)>,
+}
+
+/// World translations copied at creation. Each key is (absolute frame, amount).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyExplode {
+    pub moves: Vec<(u64, Vec3)>,
+    pub keys: Vec<(f64, f64)>,
+    pub sequential: bool,
+}
+
+impl StudyExplode {
+    pub fn validate(&self, steps: u32) -> Result<(), &'static str> {
+        if !(2..=128).contains(&self.keys.len())
+            || self.keys.iter().any(|&(at, amount)| !(0.0..=f64::from(steps)).contains(&at) || !(0.0..=1.0).contains(&amount))
+            || self.keys.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || !(1..=10_000).contains(&self.moves.len())
+            || self.moves.iter().any(|(id, delta)| *id == 0 || !(0.0..1e7).contains(&delta.len()))
+            || self.moves.iter().map(|(id, _)| id).collect::<std::collections::BTreeSet<_>>().len() != self.moves.len()
+        {
+            return Err("invalid explode track");
+        }
+        Ok(())
+    }
+
+    pub fn amount_at(&self, step: f64) -> f64 {
+        let i = self.keys.partition_point(|k| k.0 <= step);
+        match (i.checked_sub(1).and_then(|j| self.keys.get(j)), self.keys.get(i)) {
+            (Some(a), Some(b)) => {
+                let t = StudyEasing::EaseInOut.apply((step - a.0) / (b.0 - a.0));
+                a.1 + (b.1 - a.1) * t
+            }
+            (Some(a), None) | (None, Some(a)) => a.1,
+            _ => 0.0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -636,6 +681,7 @@ mod tests {
         // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
         doc.assembly.studies.push(MotionStudy {
             camera_keys: Vec::new(),
+            explode: None,
             camera_clips: None,
             markers: Vec::new(),
             id: 1,
@@ -669,6 +715,7 @@ mod tests {
 
         let study = MotionStudy {
             camera_keys: Vec::new(),
+            explode: None,
             camera_clips: None,
             markers: Vec::new(),
             id: 2,
