@@ -587,12 +587,6 @@ impl TiledExecutor {
             ..Default::default()
         }
         .display(request.width, request.height)?;
-        let stream = pipeline && !progressive && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PNG_OVERLAP").is_some_and(|v| v == "1");
-        let png = if stream { Some(PngTask::streaming(&request, cancel.clone())?) } else { None };
-        let rows = if stream { 32 } else { plan.output[1] };
-        let mut rgba = Vec::new();
-        reserve(&mut rgba, (plan.output[0] * rows * 4) as usize)?;
-        rgba.resize((plan.output[0] * rows * 4) as usize, 0u8);
         let mut band = Vec::new();
         reserve(&mut band, (plan.output[0] * plan.tile[1]) as usize)?;
         band.resize((plan.output[0] * plan.tile[1]) as usize, [0.; 4]);
@@ -610,6 +604,29 @@ impl TiledExecutor {
         } else {
             None
         };
+        // Reserve required storage before the optional spare. Admission keeps
+        // budgeting the whole RGBA image even when 32 rows suffice.
+        let overlap_ready = pipeline && !progressive;
+        let stream = stream_png(plan.output, options.samples, overlap_ready, std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PNG_OVERLAP").as_deref());
+        let mut rows = if stream { 32 } else { plan.output[1] };
+        let mut rgba = Vec::new();
+        let rgba_bytes = |rows: u32| (plan.output[0] * rows * 4) as usize;
+        reserve(&mut rgba, rgba_bytes(rows))?;
+        let spare = if overlap_ready {
+            let mut spare = Vec::new();
+            reserve(&mut spare, band.len()).ok().map(|()| {
+                spare.resize(band.len(), [0.; 4]);
+                spare
+            })
+        } else {
+            None
+        };
+        let png = if stream && spare.is_some() { Some(PngTask::streaming(&request, cancel.clone())?) } else { None };
+        if stream && spare.is_none() {
+            rows = plan.output[1];
+            reserve(&mut rgba, rgba_bytes(rows))?;
+        }
+        rgba.resize(rgba_bytes(rows), 0u8);
         Ok(Box::new(TiledWork {
             filter,
             run: Some(run),
@@ -623,15 +640,7 @@ impl TiledExecutor {
             options: local_options,
             cancel,
             display,
-            spare: if pipeline && !progressive {
-                let mut spare = Vec::new();
-                reserve(&mut spare, band.len()).ok().map(|()| {
-                    spare.resize(band.len(), [0.; 4]);
-                    spare
-                })
-            } else {
-                None
-            },
+            spare,
             pending: None,
             deferred: None,
             read_mode: if !progressive && pipeline && !self.base.gpu.recovers_scene() {
@@ -745,6 +754,17 @@ fn overlap(plan: FilmPlan, samples: u32) -> bool {
             std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OVERLAP")
                 .map_or_else(|| std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8), |v| v == "1")
         })
+}
+
+// A spare is only allocated for non-progressive, unfiltered 1× jobs after
+// the overlap and memory checks. Keep explicit experiments outside the
+// measured envelope available without widening automatic admission.
+fn stream_png([width, height]: [u32; 2], samples: u32, overlap_ready: bool, mode: Option<&std::ffi::OsStr>) -> bool {
+    overlap_ready
+        && match mode {
+            Some(value) => value == "1",
+            None => width == 1920 && (540..=1080).contains(&height) && (4..=8).contains(&samples),
+        }
 }
 
 type CompletedBand = (BandOutput, Vec<[f32; 4]>, std::time::Duration);
@@ -1124,6 +1144,32 @@ impl ImageWork for TiledWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn png_overlap_requires_a_spare_and_stays_inside_the_measured_range() {
+        for height in [540, 720, 1080] {
+            for samples in [4, 6, 8] {
+                assert!(stream_png([1920, height], samples, true, None));
+            }
+        }
+        for (size, samples) in
+            [([1280, 720], 4), ([1921, 1080], 4), ([1920, 539], 4), ([1920, 1081], 8), ([1920, 1080], 3), ([1920, 1080], 9), ([3840, 2160], 8)]
+        {
+            assert!(!stream_png(size, samples, true, None));
+        }
+        assert!(!stream_png([1920, 1080], 4, false, None));
+    }
+
+    #[test]
+    fn png_overlap_override_never_bypasses_the_spare_reservation() {
+        use std::ffi::OsStr;
+        for value in ["0", "", "unexpected"] {
+            assert!(!stream_png([1920, 1080], 8, true, Some(OsStr::new(value))));
+        }
+        let enabled = Some(OsStr::new("1"));
+        assert!(stream_png([3840, 2160], 16, true, enabled));
+        assert!(!stream_png([1920, 1080], 8, false, enabled));
+    }
+
     #[test]
     fn uhd_8k_supersampling_is_real_and_bounded() {
         let p = FilmPlan::new(7680, 4320, 2).unwrap();

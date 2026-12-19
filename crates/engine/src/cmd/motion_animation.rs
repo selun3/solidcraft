@@ -209,7 +209,8 @@ pub(super) fn export_with_budget(
     let (palette, transparent) = animation_palette(background.as_ref());
     let (default, mut motion) = prepare_motion(s, p, cmd, p.get("camera_keys").is_some())?;
     let home = || match &motion {
-        // Framing both ends: every frame lies between the parts assembled and exploded.
+        // Pure translations stay inside this envelope. For a combined drive this
+        // is only the legacy base for explicit camera fields, refined below for auto-fit.
         Motion::Explode(moves, _) | Motion::ExplodeKeyed(moves, _, _, _) => {
             let mut t = s.scratch();
             t.clear_pending_moves();
@@ -221,7 +222,7 @@ pub(super) fn export_with_budget(
         }
         Motion::None | Motion::Drive(..) => crate::view::home_camera(s),
     };
-    let cam = camera(s, home, p.get("camera"), cmd)?;
+    let mut cam = camera(s, home, p.get("camera"), cmd)?;
     let camera_keys = p
         .get("camera_keys")
         .map(|v| -> Result<Vec<ResolvedCameraKey>> {
@@ -247,11 +248,6 @@ pub(super) fn export_with_budget(
         .and_then(|i| s.doc.assembly.studies.get(i))
         .filter(|study| study.has_camera_track());
     let saved = authored.filter(|_| camera_keys.is_none());
-    let frame_camera = |k: usize, n: usize| {
-        saved
-            .and_then(|study| study.camera_at(k as f64 / n.saturating_sub(1).max(1) as f64))
-            .unwrap_or_else(|| camera_at(&cam, camera_keys.as_deref(), k, n))
-    };
     let camera_moving = camera_keys.is_some() || saved.is_some();
     let camera_zooming = saved.is_some()
         || camera_keys.as_deref().is_some_and(|keys| {
@@ -269,6 +265,35 @@ pub(super) fn export_with_budget(
     // A destination outside an agent's folders is refused before anything is drawn.
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
+    if matches!(&motion, Motion::ExplodeKeyed(_, _, _, Some(_))) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
+        // A joint can reach its maximum travel between identical end poses.
+        // Replay the exact export samples on a separate solver so contact history
+        // and the first rendered frame are unaffected. Only gaps use auto-fit.
+        let automatic = |k: usize| saved.and_then(|study| study.camera_at(k as f64 / (n - 1) as f64)).is_none();
+        if (0..n).any(automatic) {
+            let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+            s.visit_animation_poses(
+                &serde_json::json!({"study":p["study"]}),
+                n,
+                0..n,
+                || false,
+                |i, pose| {
+                    if automatic(i) {
+                        bounds = bounds.union(&crate::view::bounds(pose)?);
+                    }
+                    Ok(())
+                },
+            )?;
+            if !bounds.is_empty() && !cam.fit_aspect(&solidcraft_render::view_bounds(&bounds), f64::from(width) / f64::from(height)) {
+                return Err(bad(cmd, "combined motion exceeds the camera framing range"));
+            }
+        }
+    }
+    let frame_camera = |k: usize, n: usize| {
+        saved
+            .and_then(|study| study.camera_at(k as f64 / n.saturating_sub(1).max(1) as f64))
+            .unwrap_or_else(|| camera_at(&cam, camera_keys.as_deref(), k, n))
+    };
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
     let cuts = s.section_cuts();
     let mut ctx = RenderCtx {
