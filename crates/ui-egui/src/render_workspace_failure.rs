@@ -118,12 +118,12 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().control_height * 6.0).show(ui, |ui| {
                 if let Some((width, height)) = notice.output {
                     let size = format!("{} · {width} × {height} px", tr!(app, "render.frame_output_size"));
-                    ui_kit::text(ui, &size, ui_kit::Text::Inline);
+                    ui_kit::text(ui, &size, ui_kit::Text::Report("render-failure-size", false));
                 }
                 if let Some(help) = notice.help() {
-                    ui_kit::text(ui, app.tr_by_id(help), ui_kit::Text::Inline);
+                    ui_kit::text(ui, app.tr_by_id(help), ui_kit::Text::Report("render-failure-help", false));
                 }
-                ui_kit::text(ui, &notice.message, ui_kit::Text::Inline);
+                ui_kit::text(ui, &notice.message, ui_kit::Text::Report("render-failure-detail", false));
             });
         });
     if closed || answer != ui_kit::Action::None {
