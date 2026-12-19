@@ -29,6 +29,33 @@ pub fn light_tree_qualification_host() -> Result<ImageHost> {
 
 fn open_automatic_host(light_tree: bool, recover: bool) -> Result<(ImageHost, Arc<LayoutCache>)> {
     let gpu = Device::open_tiled_final().or_else(|_| Device::open_normal()).map_err(device_error)?;
+    automatic_device(gpu, light_tree, recover)
+}
+
+/// Headless final renders exclude software adapters, even under auto policy.
+pub fn final_host() -> Result<ImageHost> {
+    let policy = crate::env::policy().map_err(device_error)?;
+    let (adapter, _) = solidcraft_viewport_gpu::select::pick_path(policy, |info| info.device_type != wgpu::DeviceType::Cpu)
+        .ok_or_else(|| device_error("Penumbra requires an available Vulkan or Metal GPU"))?;
+    final_host_on_adapter(&adapter)
+}
+
+/// Keep the viewport adapter identity, but use an independent Penumbra device.
+/// A smaller storage envelope is still the same compute integrator.
+pub fn final_host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
+    let info = adapter.get_info();
+    let policy = crate::env::policy().map_err(device_error)?;
+    if !matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal)
+        || !policy.admits(solidcraft_viewport_gpu::select::tier_of(info.device_type))
+        || info.device_type == wgpu::DeviceType::Cpu
+    {
+        return Err(device_error("Penumbra requires an allowed Vulkan or Metal GPU"));
+    }
+    let gpu = Device::open_adapter(adapter, 8, 6, true).or_else(|_| Device::open_adapter(adapter, 8, 6, false)).map_err(device_error)?;
+    Ok(automatic_device(gpu, false, false)?.0)
+}
+
+fn automatic_device(gpu: Device, light_tree: bool, recover: bool) -> Result<(ImageHost, Arc<LayoutCache>)> {
     let gpu = if light_tree { gpu.with_light_tree() } else { gpu };
     let gpu = Arc::new(if recover { gpu.with_scene_recovery() } else { gpu });
     let layout = Arc::new(LayoutCache::default());
@@ -63,12 +90,20 @@ fn select<T>(scale: u32, whole: impl FnOnce() -> Result<T>, tiled: impl FnOnce()
 
 impl Automatic {
     fn plan(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(Film, Admission)> {
+        if options.denoise {
+            return self.tiled.admit(scene, request, options).map(|admission| (Film::Tiled, admission));
+        }
         // The whole-film profile only admits one retained optical mesh.
         // Route potentially nested meshes to the existing bounded tiled proof.
         let nested_meshes = self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| nested_mesh_material(b)).take(2).count() == 2;
         if scene.has_transmission()
             && (nested_meshes
+                || request.camera.fov <= 0.0
                 || scene_uses_subsurface(scene)
+                || scene
+                    .meshes
+                    .iter()
+                    .any(|b| b.mesh.triangle_count() > 12 && b.transmission.and_then(|t| t.model()).is_some_and(|m| m.roughness > 0.0))
                 || (self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| b.transmission.is_some()).count() > NORMAL_OPTICAL_VOLUME_CAP))
         {
             return self.tiled.admit(scene, request, options).map(|admission| (Film::Tiled, admission));
@@ -138,7 +173,10 @@ impl ImageExecutor for Automatic {
     }
     fn begin(&self, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         cancel.check()?;
-        match self.plan(&scene, &request, options)?.0 {
+        let layout = self.plan(&scene, &request, options)?.0;
+        let info = &self.whole.gpu.info;
+        log::info!("engine=Penumbra executor={EXECUTOR_ID} gpu={:?} backend={:?} layout={layout:?} traversal=compute-bvh", info.name, info.backend);
+        match layout {
             Film::Whole => self.whole.begin(scene, request, options, cancel),
             Film::Tiled => self.tiled.begin_progressive(scene, request, options, cancel),
         }

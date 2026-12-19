@@ -1048,7 +1048,7 @@ pub fn host_executor(max_dimension: u32, depth: bool, samples: u32) -> Result<Ex
 /// so Render with the Raster or CPU method never starts it (#9041).
 #[cfg(not(target_arch = "wasm32"))]
 fn wants_path_host(app: &SolveApp) -> bool {
-    active(app) && app.render_workspace.view.method == ImageMethod::GpuRaytrace
+    active(app)
 }
 
 /// Apply this computer's admission preference without replacing hosts or leases.
@@ -1611,11 +1611,11 @@ fn image_host(app: &SolveApp, method: ImageMethod) -> Result<&ImageHost, String>
 /// temporarily installed only inside shared navigation; app.cam remains the product camera.
 fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     let view = &app.render_workspace.view;
-    image_host(app, view.method)?;
+    image_host(app, final_method(view.method))?;
     if app.session.model.is_stale() {
         return Err(tr!(app, "render.image_scene_stale").to_string());
     }
-    image_request(app)
+    execution_request(app)
 }
 
 /// Only an ordinary single-shot Check / Render can use the new-shot default.
@@ -1630,6 +1630,33 @@ fn single_image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
 /// Pure request construction is shared with offline setup editing; host checks stay above.
 fn image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
     light::filter_request(app, raw_image_request(app)?)
+}
+
+fn final_method(method: ImageMethod) -> ImageMethod {
+    if cfg!(target_arch = "wasm32") { method } else { ImageMethod::GpuRaytrace }
+}
+
+/// Only tag the transient copy after all authored settings are resolved.
+fn execution_request(app: &SolveApp) -> Result<serde_json::Value, String> {
+    let request = image_request(app)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(request)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut request = request;
+        if app.render_workspace.view.method != ImageMethod::GpuRaytrace {
+            if request["settings"]["job"].is_null() {
+                return Err("Penumbra cannot translate temporary CPU or raster bindings. Save an embedded setup or choose GPU path tracing.".into());
+            }
+            let setup: RenderSetup = serde_json::from_value(request["settings"].take()).map_err(|e| e.to_string())?;
+            let converted = solidcraft_engine::render_lights::penumbra_setup(setup)?;
+            request["settings"] = json!(converted);
+        }
+        request["experimental_executor"] = json!("wavefront_v2");
+        Ok(request)
+    }
 }
 
 fn raw_image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
@@ -3226,7 +3253,16 @@ impl State {
 /// on the user-selected background (which may have the opposite theme contrast).
 fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error: &str) {
     let t = Tokens::get();
-    let bounded = if app.viewport.tile.is_some() { rect } else { crate::shell::workspace_content(app, crate::shell::panel_bounds(app, rect)) };
+    // The host viewport includes floating panels. Reserve their footprints and
+    // the navigator without moving the underlying product camera.
+    let bounded = if let Some(usable) = app.viewport.layout.as_ref().and_then(|layout| layout.usable.as_ref()) {
+        let obstacles: Vec<_> = usable.obstacles.iter().copied().map(crate::panel_runtime::egui_rect).collect();
+        crate::viewport_layout::free_rect(rect.intersect(crate::panel_runtime::egui_rect(usable.domain)), &obstacles)
+    } else if app.viewport.tile.is_some() {
+        rect
+    } else {
+        crate::shell::workspace_content(app, crate::shell::panel_bounds(app, rect))
+    };
     let bounded = bounded.shrink(t.space_12);
     // At tiny window sizes the shell may leave no room for the shared error card.
     if !bounded.is_finite() || bounded.width() < t.control_height + 2.0 * t.space_8 || bounded.height() < t.control_height + 2.0 * t.space_8 {
@@ -3235,9 +3271,9 @@ fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error:
     ui.scope_builder(egui::UiBuilder::new().max_rect(bounded), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(bounded));
         ui.set_max_width(bounded.width().min(t.form_card_width * 2.0));
-        crate::ui_kit::Panel::feature_frame(ui.ctx(), crate::ui_kit::LayoutMode::Floating, crate::frame::Side::Left).inner_margin(t.space_8).show(
-            ui,
-            |ui| {
+        let card = crate::ui_kit::Panel::feature_frame(ui.ctx(), crate::ui_kit::LayoutMode::Floating, crate::frame::Side::Left)
+            .inner_margin(t.space_8)
+            .show(ui, |ui| {
                 crate::ui_kit::text(ui, error, crate::ui_kit::Text::Error("render.preview_failure"));
                 crate::ui_kit::text(ui, tr!(app, "render.preview_unavailable_help"), crate::ui_kit::Text::Note("render.preview_unavailable_help"));
                 let retry = crate::ui_kit::button(ui, tr!(app, "render.preview_retry"), crate::ui_kit::Button::Normal);
@@ -3246,8 +3282,8 @@ fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error:
                     invalidate_scene(app);
                     ui.ctx().request_repaint();
                 }
-            },
-        );
+            });
+        crate::scenario::publish_rect("render:preview-error", card.response.rect);
     });
 }
 
@@ -4293,7 +4329,7 @@ pub(crate) fn apply_command(app: &mut SolveApp, id: &str, reply: &serde_json::Va
         "render.output.size" => {
             let width = reply["width"].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("invalid output width")?;
             let height = reply["height"].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("invalid output height")?;
-            if cpu::size_selection_limits(app).fit(u64::from(width), u64::from(height), None) != Some((u64::from(width), u64::from(height))) {
+            if !inspector::size_available(app, width, height) {
                 return Err(tr!(app, "render.output_over_budget").into());
             }
             app.render_workspace.view.inspector.resolution.custom = reply["custom"].as_bool().unwrap_or(false);

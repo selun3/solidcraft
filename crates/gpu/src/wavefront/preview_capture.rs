@@ -184,7 +184,6 @@ pub fn capture_temporal_matte_pair(
     mut options: JobOptions,
     cancel: &CancelToken,
 ) -> Result<MatchedTemporalMattePair> {
-    use solidcraft_geom::Vec3Geom;
     use solidcraft_render::denoise_guard::temporal::{PreviousProjection, TemporalFrame, TemporalGuide, reconstruct};
     if current.width != previous.width
         || current.height != previous.height
@@ -222,8 +221,6 @@ pub fn capture_temporal_matte_pair(
     let gb = preview_map(&b.guide, convert)?;
     let [width, height] = a.dimensions;
     let (w, h) = (f64::from(current.width), f64::from(current.height));
-    let af = -current.camera.back();
-    let bf = -previous.camera.back();
     let mut i = 0usize;
     let map = preview_map(&a.guide, |g| {
         let index = i;
@@ -231,13 +228,8 @@ pub fn capture_temporal_matte_pair(
         if g.surface == 0 {
             return None;
         }
-        let (origin, dir) = current.camera.ray((index % width) as f64 + 0.5, (index / width) as f64 + 0.5, w, h);
-        let cosine = dir.dot(af);
-        if cosine <= 0.0 {
-            return None;
-        }
-        let world = origin + dir * (f64::from(g.depth) / cosine);
-        let depth = (world - previous.camera.eye()).dot(bf);
+        let world = current.camera.at_axial_depth((index % width) as f64 + 0.5, (index / width) as f64 + 0.5, w, h, f64::from(g.depth))?;
+        let depth = previous.camera.axial_depth(world);
         let (x, y, _) = previous.camera.to_screen(world, w, h, 1.0)?;
         Some(PreviousProjection { center: [(x - 0.5) as f32, (y - 0.5) as f32], depth: depth as f32 })
     })?;

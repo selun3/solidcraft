@@ -125,7 +125,7 @@ fn request_for_automatic_shot(app: &SolveApp) -> Result<Value, String> {
 enum DefaultRoute {
     Preparing,
     Penumbra,
-    Existing,
+    Unavailable,
 }
 
 fn default_route(app: &SolveApp) -> Option<DefaultRoute> {
@@ -138,7 +138,7 @@ fn default_route(app: &SolveApp) -> Option<DefaultRoute> {
         PathHost::NotStarted
             if app.render_workspace.setup_key.is_none() || app.render_workspace.setup_crashed() || setup_crashed(&app.render_workspace) =>
         {
-            DefaultRoute::Existing
+            DefaultRoute::Unavailable
         }
         PathHost::NotStarted | PathHost::Preparing(..) => DefaultRoute::Preparing,
         PathHost::Ready(host)
@@ -150,7 +150,7 @@ fn default_route(app: &SolveApp) -> Option<DefaultRoute> {
         {
             DefaultRoute::Penumbra
         }
-        PathHost::Ready(_) | PathHost::Failed(_) => DefaultRoute::Existing,
+        PathHost::Ready(_) | PathHost::Failed(_) => DefaultRoute::Unavailable,
     })
 }
 
@@ -196,9 +196,19 @@ pub(super) fn automatic_request(app: &SolveApp) -> Option<Result<Value, String>>
             // request chooses Penumbra; preparation still owns scene admission.
             request_for_automatic_shot(app)
         }),
-        // Fall back only if the device/profile is unavailable. A failed
-        // preflight or render must never silently launch a second executor.
-        DefaultRoute::Existing => None,
+        // None delegates to the legacy shot builder. Once Penumbra owns
+        // a request, every unavailable state must remain an explicit error.
+        DefaultRoute::Unavailable => Some(Err(unavailable_reason(app))),
+    }
+}
+
+fn unavailable_reason(app: &SolveApp) -> String {
+    if setup_crashed(&app.render_workspace) || app.render_workspace.setup_crashed() {
+        return tr!(app, "render.gpu_path_crashed").to_string();
+    }
+    match &app.render_workspace.penumbra_host {
+        PathHost::Failed(error) => format!("{}: {error}", tr!(app, "render.gpu_path_failed")),
+        _ => tr!(app, "render.gpu_unavailable").to_string(),
     }
 }
 
@@ -206,7 +216,7 @@ pub(super) fn automatic_label(app: &SolveApp) -> Option<String> {
     Some(match default_route(app)? {
         DefaultRoute::Preparing => tr!(app, "render.penumbra.auto_preparing").to_string(),
         DefaultRoute::Penumbra => tr!(app, "render.penumbra.auto_ready").to_string(),
-        DefaultRoute::Existing => tr!("render.penumbra.auto_fallback", method = app.tr_by_id(app.render_workspace.view.method.label())),
+        DefaultRoute::Unavailable => unavailable_reason(app),
     })
 }
 
@@ -378,7 +388,8 @@ mod tests {
         h.app.render_workspace.setup_key = Some("Test GPU".into());
         h.app.render_workspace.watch_setup(Some(legacy.clone()));
         assert!(setup_crashed(&h.app.render_workspace));
-        assert!(matches!(default_route(&h.app), Some(DefaultRoute::Existing)));
+        assert!(matches!(default_route(&h.app), Some(DefaultRoute::Unavailable)));
+        assert_eq!(super::super::single_image_params(&h.app).unwrap_err(), h.app.tr_by_id("render.gpu_path_crashed"));
         super::super::reset_document(&mut h.app);
         assert!(setup_crashed(&h.app.render_workspace));
         super::super::write_marker(&legacy, "Other GPU");
@@ -410,14 +421,14 @@ mod tests {
         let method = h.app.render_workspace.view.method;
         let before = h.app.session.doc.clone();
         let history = (h.app.session.revision, h.app.session.undo.len());
-        assert!(super::super::single_image_params(&h.app).is_ok(), "an adapter-less app retains its ordinary route");
+        assert!(super::super::single_image_params(&h.app).is_err(), "missing device must not launch the CPU renderer");
         h.app.render_workspace.setup_key = Some("Test GPU".into());
         assert!(super::super::single_image_params(&h.app).is_err(), "wait while host capability is unknown");
         h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(false))).unwrap());
-        let ordinary = super::super::image_params(&h.app).expect("existing CPU route available");
-        assert_eq!(super::super::single_image_params(&h.app).unwrap(), ordinary);
+        assert!(super::super::image_params(&h.app).is_ok(), "control requires a usable legacy route");
+        assert!(super::super::single_image_params(&h.app).is_err());
         h.app.render_workspace.penumbra_host = PathHost::Failed("device unavailable".into());
-        assert_eq!(super::super::single_image_params(&h.app).unwrap(), ordinary);
+        assert!(super::super::single_image_params(&h.app).unwrap_err().contains("device unavailable"));
 
         h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap());
         h.app.cam.yaw += 0.25;

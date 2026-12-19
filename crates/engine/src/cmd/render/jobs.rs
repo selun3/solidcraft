@@ -1148,6 +1148,17 @@ pub(crate) fn prepare_with_metadata(
 // Explicit Penumbra Final may use a final-only tiled executor, which does not
 // publish uniformly sampled provisional frames. Legacy and Preview selections
 // still require their previously advertised progressive feature.
+fn pin_progressive_executor(requested: bool, executors: &mut Vec<solidcraft_render::ExecutorDescriptor>) -> bool {
+    let penumbra = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    // A registered but unavailable device must fail admission. Do not select
+    // the old progressive renderer just because it is available.
+    if requested || executors.iter().any(|e| e.id.as_str() == penumbra) {
+        executors.retain(|e| e.id.as_str() == penumbra);
+        return true;
+    }
+    false
+}
+
 fn requests_progressive_frames(
     explicit_penumbra: bool,
     mode: solidcraft_render::RenderMode,
@@ -1179,18 +1190,13 @@ fn prepare_progressive(
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let explicit_settings_camera = has_explicit_settings_camera(params);
-    let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
-    let require_gpu_path = require_gpu_path && !explicit_v2;
     let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
     let mut backend = s.render_backend();
-    if explicit_v2 {
-        backend.executors.retain(|executor| executor.id.as_str() == v2);
-        if backend.executors.is_empty() {
-            return Err(bad(command, "experimental Wavefront V2 image executor is not installed"));
-        }
-    } else {
-        // Registration permits explicit requests only, never automatic promotion or fallback.
-        backend.executors.retain(|executor| executor.id.as_str() != v2);
+    let requested = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
+    let use_penumbra = pin_progressive_executor(requested, &mut backend.executors);
+    let require_gpu_path = require_gpu_path && !use_penumbra;
+    if use_penumbra && backend.executors.is_empty() {
+        return Err(bad(command, "Penumbra image executor is not installed"));
     }
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     let inline_optics = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.optics));
@@ -1386,7 +1392,7 @@ fn prepare_progressive(
         features.push(solidcraft_render::RenderFeature::Hdri);
     }
     if input.progressive {
-        if requests_progressive_frames(explicit_v2, settings.mode, &backend.executors) {
+        if requests_progressive_frames(use_penumbra, settings.mode, &backend.executors) {
             features.push(solidcraft_render::RenderFeature::Progressive);
         }
         if scene.has_transmission() {
@@ -1416,11 +1422,11 @@ fn prepare_progressive(
     if require_gpu_path && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "saved gpu_path method requires the gpu-path executor; another progressive executor cannot substitute for it"));
     }
-    if explicit_v2 && resolved.executor.as_str() != v2 {
-        return Err(bad(command, "another executor cannot substitute for explicit Wavefront V2"));
+    if use_penumbra && resolved.executor.as_str() != v2 {
+        return Err(bad(command, "another executor cannot substitute for Penumbra"));
     }
-    if options.denoise && resolved.executor.as_str() != "gpu-path" {
-        return Err(bad(command, "denoise requires the native gpu-path executor"));
+    if options.denoise && resolved.executor.as_str() != "gpu-path" && resolved.executor.as_str() != v2 {
+        return Err(bad(command, "denoise requires a compatible native GPU executor"));
     }
     if options.clamp_indirect.is_some() && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "clamp_indirect requires the native gpu-path executor"));
@@ -1507,7 +1513,18 @@ fn prepare_progressive(
         refraction,
         dielectric_boundaries,
         coats: (!coats.is_empty()).then(|| retyped(command, &coats)).transpose()?,
-        denoising: options.denoise.then(|| denoising_reply(command, &options.denoise_settings, options.denoise_diagnostics, false)).transpose()?,
+        denoising: if options.denoise {
+            let mut report = denoising_reply(command, &options.denoise_settings, options.denoise_diagnostics, false)?;
+            if resolved.executor.as_str() == v2 {
+                report.backend = Some("penumbra_gpu");
+                report.optical_policy = "opaque primary surfaces only, no reflected or transmitted endpoint guides";
+                report.bypass = "background and partial coverage";
+                report.limitation = "default pinhole denoise only, no texture maps, transmission or subsurface transport";
+            }
+            Some(report)
+        } else {
+            None
+        },
         param_warnings: Vec::new(),
     };
     let indirect_clamp = options.clamp_indirect.map(|limit| IndirectClamp {
@@ -2146,6 +2163,22 @@ mod capture_cache_tests {
 mod tiled_final_profile_tests {
     use super::requests_progressive_frames;
     use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, RenderMode};
+
+    #[test]
+    fn penumbra_registration_excludes_legacy_even_when_unavailable() {
+        let mut old = solidcraft_render::builtin_backend().executors.remove(0);
+        old.id = ExecutorId::new("gpu-path").unwrap();
+        let mut penumbra = old.clone();
+        penumbra.id = ExecutorId::new(EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+        penumbra.availability = solidcraft_render::Availability::Unavailable { reason: "device lost".into() };
+        let mut choices = vec![old.clone(), penumbra];
+        assert!(super::pin_progressive_executor(false, &mut choices));
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id.as_str(), EXPERIMENTAL_WAVEFRONT_V2_ID);
+        let mut missing = vec![old];
+        assert!(super::pin_progressive_executor(true, &mut missing));
+        assert!(missing.is_empty());
+    }
 
     #[test]
     fn only_explicit_penumbra_final_can_use_a_final_only_profile() {

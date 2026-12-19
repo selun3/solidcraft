@@ -55,7 +55,7 @@ pub(super) fn validate(
     if !gpu.supports_texture_storage() {
         return Err(invalid("Penumbra texture maps require seven compute storage buffers"));
     }
-    if options.texture_filtering || maps.filtering() || options.lens.is_some() {
+    if options.texture_filtering || maps.filtering() || options.lens.is_some_and(|lens| lens.aperture_radius_mm != 0.0) {
         return Err(invalid("Penumbra planar maps do not yet support anisotropic filtering or lens blur"));
     }
     let (binding_limit, message) = policy.bindings();
@@ -164,7 +164,7 @@ pub(super) fn select_maps(
         match validate(gpu, &trial, scene, origin, options, policy) {
             Ok(_) => {}
             Err(e) if acceptable(&e) => {
-                let dropped = retained.pop().unwrap();
+                let dropped = retained.pop().ok_or_else(|| invalid("missing pending map binding"))?;
                 log::warn!("Penumbra omitted map atlas entry for {}", dropped.body_name);
             }
             Err(e) => return Err(e),

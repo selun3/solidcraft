@@ -1,4 +1,4 @@
-//! Opt-in Render v2 image executor. Not registered by any app or used as a fallback.
+//! Penumbra GPU image executor with explicit request selection.
 mod bond_probe;
 mod bonded_support;
 mod caustic_receiver;
@@ -19,7 +19,7 @@ mod core;
 mod film;
 mod geometry_admission;
 mod sample_batch;
-pub use automatic::{automatic_host, automatic_host_layout_diagnostics, strict_automatic_host};
+pub use automatic::{automatic_host, automatic_host_layout_diagnostics, final_host, final_host_on_adapter, strict_automatic_host};
 mod hdr_environment;
 mod light_tree;
 mod surface_emission;
@@ -1207,6 +1207,12 @@ fn nested_mesh_pair(a: &OpticalVolume, b: &OpticalVolume) -> bool {
     eligible(a) && eligible(b) && (nested_contains(a.lo, a.hi, b.lo, b.hi) || nested_contains(b.lo, b.hi, a.lo, a.hi))
 }
 
+// TiledFinal already transports GGX at both closed interfaces. Keep
+// dispersion, topology and camera admission independent of roughness.
+fn supports_rough_shell(workload: Workload) -> bool {
+    matches!(workload, Workload::TiledFinal | Workload::RoughClosedMesh)
+}
+
 fn optical_volume(
     scene: &ProductScene,
     index: usize,
@@ -1256,10 +1262,9 @@ fn optical_volume(
     let scattering_final = workload == Workload::TiledFinal && scattering.is_some();
     if mesh
         && !scattering_final
-        && ((model.roughness != 0.0 && workload != Workload::RoughClosedMesh)
-            || (indices[0] != indices[2] && workload != Workload::DispersiveClosedMesh))
+        && ((model.roughness != 0.0 && !supports_rough_shell(workload)) || (indices[0] != indices[2] && workload != Workload::DispersiveClosedMesh))
     {
-        return Err(scene_error("Penumbra closed mesh currently requires polished nondispersive glass"));
+        return Err(scene_error("Penumbra closed mesh roughness or dispersion unsupported by this profile"));
     }
     let finite_slab = workload == Workload::FiniteSlabTransmission;
     let mut subsurface = [0.0; 2];
@@ -1280,7 +1285,7 @@ fn optical_volume(
     }
     if request.transparent_background
         || (request.camera.fov <= 0.0 && !extended_placement)
-        || o.lens.is_some()
+        || o.lens.is_some_and(|lens| lens.aperture_radius_mm != 0.0)
         || o.max_depth < 3
         || dielectric.thin_wall_thickness_mm().is_some()
         || (dielectric.shadow_transmission()
@@ -1464,7 +1469,7 @@ fn lower_scene_profile(
                 }
                 let (finish, sheet) = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or((base, base_sheet));
                 let mut shading = [[0.0; 3]; 3];
-                if finish.ggx_alpha > 0.0 {
+                if finish.ggx_alpha > 0.0 || glass_here.is_some_and(|g| g.alpha == 0.0) {
                     let ng = n.map(|x| x / dot(n, n).sqrt());
                     let authored =
                         corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(UnitVec3::new).map(|normal| vec(normal.vec())));
@@ -1716,7 +1721,7 @@ fn prepare_scene_geometry(
                 }
                 let parents = retained_separation::containment_parents(ids.len(), &relations)?;
                 for (i, parent) in parents.into_iter().enumerate() {
-                    let g = glass.iter_mut().find(|g| g.body == ids[i]).expect("certified mesh identity");
+                    let g = glass.iter_mut().find(|g| g.body == ids[i]).ok_or_else(|| scene_error("missing certified mesh identity"))?;
                     g.certified_mesh_parent = parent.map(|p| ids[p]);
                 }
                 for t in &mut geometry {
@@ -1941,9 +1946,7 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     let Some(s) = o.lighting else {
         return Ok((Studio { environment: [0.08; 3], lights: Vec::new(), glossy_direct_mis: false }, [0.0, 0.6, 0.8], [1.4; 3]));
     };
-    if s.sun.is_some() || s.directional_lights.iter().count() > 1 {
-        return Err(invalid("Penumbra supports one hard directional light alongside finite emitters; no sun disk"));
-    }
+    s.validate()?;
     let mut lights = s
         .area_lights
         .iter()
@@ -1983,7 +1986,9 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     if lights.len() > core::LIGHT_CAP {
         return Err(invalid("Penumbra supports at most 16 finite emitters"));
     }
-    let (direction, rgb) = if let Some(l) = s.directional_lights.iter().next() {
+    let (direction, rgb) = if let Some(disk) = s.sun {
+        (vec(disk.direction()), disk.radiance.map(|v| v as f32))
+    } else if let Some(l) = s.directional_lights.iter().next() {
         let d = UnitVec3::new(Vec3::new(l.direction[0], l.direction[1], l.direction[2])).ok_or_else(|| invalid("invalid directional light"))?;
         (vec(d.vec()), l.color.map(|c| (c * l.intensity) as f32))
     } else {
@@ -2160,14 +2165,33 @@ fn camera_window_aspect(
     for value in aging.into_iter().flatten() {
         b.extend_from_slice(&value.to_le_bytes());
     }
+    // Keep the first directional in the original fast path. Extra slots
+    // are always present so tiled camera updates retain the same layout.
+    let rig = o.lighting.unwrap_or_default();
+    // A disk occupies the first slot when present. Its radiance is
+    // integrated over solid angle only when sampling direct illumination.
+    let skip = usize::from(rig.sun.is_none());
+    let extra = rig.directional_lights.iter().count().saturating_sub(skip);
+    if extra > 7 {
+        return Err(invalid("Penumbra supports at most eight directional lights"));
+    }
     for value in [
         shadow_slots[1],
         u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),
         u32::from(glass.iter().any(|g| nested_parent(glass, g).is_some())),
-        0,
+        extra as u32,
     ] {
         b.extend_from_slice(&value.to_le_bytes());
     }
+    for light in rig.directional_lights.iter().skip(skip) {
+        let [x, y, z] = light.direction;
+        let d = UnitVec3::new(Vec3::new(x, y, z)).ok_or_else(|| invalid("invalid directional light"))?;
+        vec4(&mut b, vec(d.vec()), 0.0);
+        vec4(&mut b, light.color.map(|c| (c * light.intensity) as f32), 0.0);
+    }
+    b.resize(b.len() + (7 - extra) * 32, 0);
+    let omega = rig.sun.map_or(0.0, |disk| disk.solid_angle());
+    vec4(&mut b, [omega as f32, (omega / std::f64::consts::TAU) as f32, 0.0], 0.0);
     Ok(b)
 }
 
@@ -2779,6 +2803,14 @@ impl ImageWork for Work {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rough_shell_final_keeps_qualification_boundaries() {
+        assert!(supports_rough_shell(Workload::TiledFinal));
+        assert!(supports_rough_shell(Workload::RoughClosedMesh));
+        assert!(!supports_rough_shell(Workload::Standard));
+        assert!(!supports_rough_shell(Workload::DispersiveClosedMesh));
+    }
+
     #[test]
     fn orthographic_optical_origin_guard_rejects_an_overlapping_plane() {
         let lo = [-4.0, -512.0, -4.0];
