@@ -14028,8 +14028,18 @@ fn native_preparation_rejects_changed_sources_and_keeps_capture_until_worker_ack
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+#[ignore = "requires a queued hardware GPU"]
 fn native_preparation_cancel_from_render_button_does_not_open_failure_or_start_a_job() {
     let (mut h, host, gate, ready, retired) = native_preparation_fixture(false);
+    // Exercise the same explicit Penumbra route as the Shots strip.
+    let penumbra = solidcraft_gpu::wavefront::automatic_host().unwrap();
+    h.app.render_workspace.penumbra_host = PathHost::Ready(penumbra.clone());
+    h.app.render_workspace.view.explicit_penumbra = true;
+    h.app.render_workspace.view.automatic_shot = None;
+    penumbra::sync(&mut h.app);
+    h.frames(3);
+    job_ready(&h.app, "render.start").unwrap();
+    assert_eq!(single_image_params(&h.app).unwrap()["experimental_executor"], "wavefront_v2");
     h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     prepare::tick(&mut h.app, &h.ctx);
     assert!(ready.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
@@ -14044,6 +14054,8 @@ fn native_preparation_cancel_from_render_button_does_not_open_failure_or_start_a
     assert!(h.app.render_workspace.view.failure_notice.is_none());
     assert!(h.app.render_workspace.view.job.is_none());
     assert!(h.app.session.render_retained_results().unwrap().is_empty());
+    assert_eq!(penumbra.admitted_bytes(), 0);
+    assert!(penumbra.close(std::time::Duration::from_secs(5)));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
