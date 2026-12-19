@@ -1,0 +1,32 @@
+{
+  "en": {
+    "animation.selection.marquee_hint": "Shift-drag to select keys across tracks. Control-Shift-drag adds to the selection."
+  },
+  "es": {
+    "animation.selection.marquee_hint": "Arrastra con Mayús para seleccionar claves en varias pistas. Con Ctrl+Mayús se añaden a la selección."
+  },
+  "ca": {
+    "animation.selection.marquee_hint": "Arrossega amb Maj per seleccionar claus en diverses pistes. Amb Ctrl+Maj s'afegeixen a la selecció."
+  },
+  "de": {
+    "animation.selection.marquee_hint": "Mit Umschalt ziehen, um Schlüssel über mehrere Spuren auszuwählen. Strg+Umschalt fügt sie zur Auswahl hinzu."
+  },
+  "ar": {
+    "animation.selection.marquee_hint": "اسحب مع Shift لتحديد المفاتيح عبر المسارات. اسحب مع Ctrl+Shift لإضافتها إلى التحديد."
+  },
+  "he": {
+    "animation.selection.marquee_hint": "גררו עם Shift לבחירת מפתחות במספר מסלולים. Ctrl+Shift מוסיף לבחירה."
+  },
+  "ja": {
+    "animation.selection.marquee_hint": "Shift を押しながらドラッグして複数トラックのキーを選択します。Ctrl+Shift で選択に追加します。"
+  },
+  "ko": {
+    "animation.selection.marquee_hint": "Shift를 누르고 드래그하여 여러 트랙의 키를 선택합니다. Ctrl+Shift로 선택에 추가합니다."
+  },
+  "vi": {
+    "animation.selection.marquee_hint": "Giữ Shift và kéo để chọn khóa trên nhiều rãnh. Ctrl+Shift và kéo để thêm vào vùng chọn."
+  },
+  "zh": {
+    "animation.selection.marquee_hint": "按住 Shift 拖动可跨轨道选择关键帧。按住 Ctrl+Shift 拖动可添加到选择。"
+  }
+}
