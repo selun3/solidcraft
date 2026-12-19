@@ -361,6 +361,12 @@ impl Document {
         }
         for study in &mut assembly.studies {
             study.keys.retain(|k| !joints.contains(&k.joint));
+            if let Some(track) = &mut study.explode {
+                track.moves.retain(|(o, _)| !occurrences.contains(o));
+                if track.moves.is_empty() {
+                    study.explode = None;
+                }
+            }
         }
         for view in &mut assembly.exploded {
             view.moves.retain(|(o, _)| !occurrences.contains(o));

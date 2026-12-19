@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "render.failure.host_pool": "يتجاوز التصيير ميزانية ذاكرة البرنامج. قلل حجم الصورة أو حرر النتائج غير المستخدمة.",
+    "render.failure.host_ram": "يتجاوز التصيير ذاكرة النظام المسموح بها. أغلق التطبيقات الأخرى أو قلل حجم الصورة."
+  },
+  "ca": {
+    "render.failure.host_pool": "Aquest renderitzat supera el pressupost de memòria del motor. Redueix la mida de la imatge o allibera resultats que ja no facis servir.",
+    "render.failure.host_ram": "Aquest renderitzat supera la RAM permesa del sistema. Tanca altres aplicacions o redueix la mida de la imatge."
+  },
+  "de": {
+    "render.failure.host_pool": "Der Renderauftrag überschreitet das Speicherbudget der Software. Verkleinern Sie das Bild oder geben Sie ungenutzte Ergebnisse frei.",
+    "render.failure.host_ram": "Der Renderauftrag überschreitet den zulässigen Arbeitsspeicher. Schließen Sie andere Anwendungen oder verkleinern Sie das Bild."
+  },
+  "en": {
+    "render.failure.host_pool": "This render exceeds the software memory budget. Reduce the image size or release unused results.",
+    "render.failure.host_ram": "This render exceeds the system RAM allowance. Close other applications or reduce the image size."
+  },
+  "es": {
+    "render.failure.host_pool": "Este render supera el presupuesto de memoria del motor. Reduce el tamaño de imagen o libera resultados que ya no uses.",
+    "render.failure.host_ram": "Este render supera la RAM permitida del sistema. Cierra otras aplicaciones o reduce el tamaño de imagen."
+  },
+  "fr": {
+    "render.failure.host_pool": "Le rendu dépasse le budget mémoire du moteur. Réduisez la taille de l’image ou libérez les résultats inutilisés.",
+    "render.failure.host_ram": "Le rendu dépasse la mémoire vive autorisée. Fermez d’autres applications ou réduisez la taille de l’image."
+  },
+  "he": {
+    "render.failure.host_pool": "הרינדור חורג מתקציב הזיכרון של התוכנה. יש להקטין את התמונה או לשחרר תוצאות שאינן בשימוש.",
+    "render.failure.host_ram": "הרינדור חורג ממגבלת זיכרון המערכת. יש לסגור יישומים אחרים או להקטין את התמונה."
+  },
+  "it": {
+    "render.failure.host_pool": "Il rendering supera il limite di memoria del motore. Riduci le dimensioni dell’immagine o libera i risultati inutilizzati.",
+    "render.failure.host_ram": "Il rendering supera la RAM consentita dal sistema. Chiudi altre applicazioni o riduci le dimensioni dell’immagine."
+  },
+  "ja": {
+    "render.failure.host_pool": "レンダリングがソフトウェアのメモリ上限を超えています。画像を小さくするか、不要な結果を解放してください。",
+    "render.failure.host_ram": "レンダリングがシステム RAM の許容量を超えています。他のアプリを閉じるか、画像を小さくしてください。"
+  },
+  "ko": {
+    "render.failure.host_pool": "렌더링이 소프트웨어 메모리 한도를 초과합니다. 이미지 크기를 줄이거나 사용하지 않는 결과를 해제하세요.",
+    "render.failure.host_ram": "렌더링이 시스템 RAM 허용량을 초과합니다. 다른 앱을 닫거나 이미지 크기를 줄이세요."
+  },
+  "pt-BR": {
+    "render.failure.host_pool": "A renderização excede o limite de memória do mecanismo. Reduza o tamanho da imagem ou libere resultados que não usa mais.",
+    "render.failure.host_ram": "A renderização excede a RAM permitida pelo sistema. Feche outros aplicativos ou reduza o tamanho da imagem."
+  },
+  "pt-PT": {
+    "render.failure.host_pool": "A renderização excede o limite de memória do motor. Reduza o tamanho da imagem ou liberte resultados que já não utiliza.",
+    "render.failure.host_ram": "A renderização excede a RAM permitida pelo sistema. Feche outras aplicações ou reduza o tamanho da imagem."
+  },
+  "vi": {
+    "render.failure.host_pool": "Kết xuất vượt quá giới hạn bộ nhớ của phần mềm. Hãy giảm kích thước ảnh hoặc giải phóng các kết quả không dùng.",
+    "render.failure.host_ram": "Kết xuất vượt quá dung lượng RAM hệ thống cho phép. Hãy đóng các ứng dụng khác hoặc giảm kích thước ảnh."
+  },
+  "zh": {
+    "render.failure.host_pool": "渲染超出软件内存限制。请缩小图像或释放不用的结果。",
+    "render.failure.host_ram": "渲染超出系统允许的内存用量。请关闭其他应用或缩小图像。"
+  }
+}

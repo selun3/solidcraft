@@ -86,6 +86,11 @@ fn budget(assembly: &Assembly) -> Result<()> {
     }
     for study in &assembly.studies {
         text(&study.name)?;
+        if let Some(track) = &study.explode {
+            study.validate_editor_metadata().map_err(invalid)?;
+            add_references(&mut references, track.moves.len())?;
+            add_references(&mut references, track.keys.len())?;
+        }
         add_references(&mut references, study.keys.len())?;
         for key in &study.keys {
             add_references(&mut references, key.points.len())?;
@@ -444,15 +449,21 @@ pub(super) fn clone_assembly_with_joint_ids(
     }
     let mut study_names = a.studies.iter().map(|x| x.name.clone()).collect();
     for old in &source.assembly.studies {
-        if !old.keys.iter().any(|k| touched_joints.contains(&k.joint)) {
+        let moves = old.explode.as_ref().map_or(&[][..], |track| track.moves.as_slice());
+        if !old.keys.iter().any(|k| touched_joints.contains(&k.joint)) && !moves.iter().any(|(id, _)| occurrences.contains_key(id)) {
             continue;
         }
-        if old.keys.iter().all(|k| joints.contains_key(&k.joint)) {
+        if old.keys.iter().all(|k| joints.contains_key(&k.joint)) && moves.iter().all(|(id, _)| occurrences.contains_key(id)) {
             let mut item = old.clone();
             item.id = next_id(&mut item_id)?;
             item.name = unique_name(&old.name, &mut study_names)?;
             if let Some(film) = &mut item.camera_clips {
                 film.study = item.id;
+            }
+            if let Some(track) = &mut item.explode {
+                for (id, _) in &mut track.moves {
+                    *id = *occurrences.get(id).ok_or_else(|| invalid("missing copied explosion occurrence"))?;
+                }
             }
             for key in &mut item.keys {
                 key.joint = *joints.get(&key.joint).ok_or_else(|| invalid("missing copied study joint"))?;
