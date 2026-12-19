@@ -9325,6 +9325,63 @@ fn live_mode_switch_is_available_before_first_frame_without_mutating_the_shot() 
     assert!(h.app.session.render_retained_results().unwrap().is_empty());
 }
 
+#[test]
+fn preview_mode_result_leaves_comparison_without_changing_result_identity_or_shot() {
+    let mut h = output_viewer_fixture();
+    let job = completed_preview(&mut h, [20, 40, 60]);
+    sync_results(&mut h.app);
+    h.app.run("render.compare", json!({"left":"live","right":0})).unwrap();
+    h.frames(3);
+    assert!(comparison_active(&h.app));
+    assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    let doc = h.app.session.doc.clone();
+    let history = (h.app.session.revision, h.app.session.undo.len());
+    let camera = h.app.cam;
+    let draft = setups::draft(&h.app).unwrap();
+    h.step(&json!({"click":{"handle":"render:preview:mode"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"render:preview:mode:final"}})).unwrap();
+    assert!(!comparison_active(&h.app));
+    assert!(result_active(&h.app));
+    assert_eq!(h.app.session.render_selected_result(), Some(job));
+    assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    assert_eq!(h.app.cam, camera);
+    assert_eq!(setups::draft(&h.app).unwrap(), draft);
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!(history, (h.app.session.revision, h.app.session.undo.len()));
+}
+
+#[test]
+fn appearance_canvas_tools_leave_image_or_comparison_without_losing_retained_render() {
+    let mut h = output_viewer_fixture();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.frames(3);
+    let job = completed_preview(&mut h, [20, 40, 60]);
+    sync_results(&mut h.app);
+    h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let camera = h.app.cam;
+    h.app.run("render.result.view", json!({"view":"image"})).unwrap();
+    h.app.start("appearance.pick_up");
+    assert!(h.app.render_workspace.view.assign.sampling);
+    assert!(!result_active(&h.app));
+    assert!(!comparison_active(&h.app));
+    assert_eq!(h.app.session.render_selected_result(), Some(job));
+    assign::stop(&mut h.app);
+    h.app.run("render.compare", json!({"left":"live","right":0})).unwrap();
+    assert!(comparison_active(&h.app));
+    assign::arm(&mut h.app, json!({"appearance":"ABS - Red"})).unwrap();
+    assert!(h.app.render_workspace.view.assign.painting);
+    assert!(!result_active(&h.app));
+    assert!(!comparison_active(&h.app));
+    assert!(h.app.session.render_comparison().is_none());
+    assert_eq!(h.app.session.render_selected_result(), Some(job));
+    assert_eq!(h.app.cam, camera);
+    assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+    assert_eq!(undo, h.app.session.undo.len());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_settings() {

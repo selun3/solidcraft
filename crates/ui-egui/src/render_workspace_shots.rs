@@ -144,7 +144,9 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
             crate::scenario::publish_target("render:shots:render-all", action.rect);
             render_all = action.clicked();
             if let Err(reason) = ready {
-                action.backing_on_disabled_hover_text(reason);
+                action.backing_on_disabled_hover_text(format!("{reason}\n\n{}", tr!(app, "render.batch_current_settings_help")));
+            } else {
+                action.backing_on_hover_text(tr!(app, "render.batch_current_settings_help"));
             }
         });
         let actions = tr!(app, "render.shots_actions");
@@ -178,6 +180,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
                 }
             }
         });
+        let response = response.backing_on_hover_text(tr!(app, "render.shots_size_draft_help"));
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         crate::scenario::publish_target("render:shots:size", response.rect);
         if !compact {

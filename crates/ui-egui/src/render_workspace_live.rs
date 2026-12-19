@@ -667,7 +667,7 @@ impl PreviewMode {
         match self {
             Self::Interactive => "render.preview_mode.interactive",
             Self::Live => "render.preview_mode.live",
-            Self::Final => "render.preview_mode.final",
+            Self::Final => "render.result_title",
         }
     }
 }
@@ -695,8 +695,11 @@ fn choose_mode(app: &mut SolveApp, mode: PreviewMode) -> Result<(), String> {
         }
         PreviewMode::Live => return Err(tr!(app, "render.method_limit_raster").to_string()),
         PreviewMode::Final => {
-            // The currently selected retained result is the same owner used by
-            // the result viewer and export. Never substitute live scratch pixels.
+            // A comparison is a separate presentation, not the single image.
+            // Close it explicitly without changing the selected retained job.
+            if super::comparison_active(app) {
+                app.run("render.compare", json!({"off":true}))?;
+            }
             app.run("render.result.view", json!({"view":"image"}))?;
         }
     }
@@ -708,14 +711,33 @@ pub(crate) fn mode_control(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut chosen = None;
     let live_available = enabled(app);
     let final_available = app.render_workspace.view.completed.is_some() || super::result_active(app);
-    let label = app.tr_by_id(current.label()).to_string();
+    let comparing = super::comparison_active(app);
+    let label = app
+        .tr_by_id(if comparing {
+            "cmd.render_compare"
+        } else if current == PreviewMode::Final && super::displayed_image(app).is_some_and(|image| image.preview.is_some()) {
+            "render.result_provisional"
+        } else {
+            current.label()
+        })
+        .to_string();
     let response = ui_kit::compact_dropdown_menu(ui, "render_preview_mode", &label, |ui| {
         for (mode, key, available) in [
             (PreviewMode::Interactive, "interactive", true),
             (PreviewMode::Live, "live", live_available),
             (PreviewMode::Final, "final", final_available),
         ] {
-            let item = ui.add_enabled_ui(available, |ui| ui_kit::list_picker(ui, key, app.tr_by_id(mode.label()), current == mode)).inner;
+            let item =
+                ui.add_enabled_ui(available, |ui| ui_kit::list_picker(ui, key, app.tr_by_id(mode.label()), current == mode && !comparing)).inner;
+            let item = if available {
+                item
+            } else {
+                item.backing_on_disabled_hover_text(app.tr_by_id(if mode == PreviewMode::Live {
+                    "render.preview_unavailable_help"
+                } else {
+                    "render.shots_no_result"
+                }))
+            };
             crate::scenario::publish_target(&format!("render:preview:mode:{key}"), item.rect);
             if item.clicked() {
                 chosen = Some(mode);

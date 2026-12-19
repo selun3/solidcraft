@@ -242,7 +242,12 @@ fn browse_button(app: &mut SolveApp, ui: &mut egui::Ui, kind: &str, key: &str) {
 fn all_shots_button(app: &mut SolveApp, ui: &mut egui::Ui, label: &str, target: &str) {
     let ready = super::ribbon::action_ready(app, "render.batch");
     let button = ui_kit::button(ui, label, ui_kit::Button::Enabled(ready.is_ok()));
-    let button = if let Err(reason) = ready { button.backing_on_disabled_hover_text(reason) } else { button };
+    let help = tr!(app, "render.batch_current_settings_help");
+    let button = if let Err(reason) = ready {
+        button.backing_on_disabled_hover_text(format!("{reason}\n\n{help}"))
+    } else {
+        button.backing_on_hover_text(help)
+    };
     crate::scenario::publish_target(target, button.rect);
     if button.clicked()
         && let Err(error) = super::ribbon::perform_job(app, "render.batch")
@@ -1328,11 +1333,15 @@ pub(super) fn size_presets(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 pub(super) fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (size, _) = super::output_summary(app);
+    let current = (app.render_workspace.view.draft.width, app.render_workspace.view.draft.height);
+    let custom = app.render_workspace.view.inspector.resolution.custom || !SIZE_PRESETS.iter().any(|(_, _, size)| *size == Some(current));
     let dropdown = ui_kit::compact_dropdown_menu(ui, "render_stage_size", &size, |ui| {
         for (key, label, size) in SIZE_PRESETS {
             let enabled = size.is_none_or(|(w, h)| size_available(app, w, h));
             let mark = size_mark(app, app.tr_by_id(label), size.map(|(w, h)| (u64::from(w), u64::from(h))));
-            let response = ui.add_enabled_ui(enabled, |ui| ui_kit::list_picker(ui, key, mark.as_deref().unwrap_or(app.tr_by_id(label)), false)).inner;
+            let selected = size.map_or(custom, |candidate| !custom && candidate == current);
+            let response =
+                ui.add_enabled_ui(enabled, |ui| ui_kit::list_picker(ui, key, mark.as_deref().unwrap_or(app.tr_by_id(label)), selected)).inner;
             crate::scenario::publish_target(&format!("render:stage:size:{key}"), response.rect);
             let reason = size.map_or_else(String::new, |(w, h)| size_limit_reason(app, w, h));
             if response.backing_on_disabled_hover_text(reason).clicked() {
