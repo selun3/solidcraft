@@ -106,7 +106,7 @@ impl State {
             if let Some(packet) = self.explode_controls(app, ui, study, enabled) {
                 return Some(packet);
             }
-        } else if study.keys.is_empty() && !study.has_model_keys() && app.session.doc.occurrences.len() >= 2 {
+        } else if app.session.can_add_study_explosion(study) {
             for (op, label) in [
                 ("sequence", tr!(app, "animation.quick_create.explode")),
                 ("reassemble", tr!(app, "animation.quick_create.explode_return")),
