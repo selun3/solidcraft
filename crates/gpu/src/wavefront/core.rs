@@ -1643,7 +1643,25 @@ impl Run {
         let mut scratch = Vec::new();
         let (image, mut band) = match target {
             ReadTarget::Image(v) => (v, None),
-            ReadTarget::Band { rows, stride } => (&mut scratch, Some((rows, stride))),
+            ReadTarget::Band { rows, stride } => {
+                let Some([x, _, width, 1]) = region else {
+                    drop(mapped);
+                    buffer.unmap();
+                    return Err("direct film output requires a 1x tile".into());
+                };
+                let (x, width) = (x as usize, width as usize);
+                if width == 0
+                    || x > stride
+                    || width > stride - x
+                    || !(pixel_count as usize).is_multiple_of(width)
+                    || pixel_count as usize / width > rows.len() / stride
+                {
+                    drop(mapped);
+                    buffer.unmap();
+                    return Err("tile exceeds its output band".into());
+                }
+                (&mut scratch, Some((rows, stride, x, width)))
+            }
         };
         let pixels = mapped[..image_bytes].as_chunks::<16>().0;
 
@@ -1669,10 +1687,8 @@ impl Run {
                 pixels.par_iter().enumerate().with_min_len(4096).map(decode).collect_into_vec(image);
                 image.par_iter().with_min_len(4096).position_first(invalid).map(|i| (i, image[i]))
             })
-        } else if let Some((rows, stride)) = &mut band {
-            let [x, _, width, scale] = region.expect("band requires a tile");
-            debug_assert_eq!(scale, 1);
-            decode_band(rows, *stride, x as usize, width as usize, pixels, decode, invalid)
+        } else if let Some((rows, stride, x, width)) = &mut band {
+            decode_band(rows, *stride, *x, *width, pixels, decode, invalid)
         } else {
             image.try_reserve_exact(pixel_count as usize)?;
             let mut bad = None;
@@ -1723,12 +1739,11 @@ impl Run {
             t.decoded(std::time::Instant::now());
         }
         // Only the opt-in parallel decoder materializes a separate 1× tile.
-        if let Some((rows, stride)) = band
+        if let Some((rows, stride, x, width)) = band
             && !image.is_empty()
         {
-            let [x, _, width, _] = region.expect("band requires a tile");
-            for (j, row) in image.chunks_exact(width as usize).enumerate() {
-                let start = j * stride + x as usize;
+            for (j, row) in image.chunks_exact(width).enumerate() {
+                let start = j * stride + x;
                 rows[start..start + row.len()].copy_from_slice(row);
             }
         }
