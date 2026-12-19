@@ -7161,6 +7161,11 @@ fn render_failure_shows_and_dismisses_host_refusal_at_compact_sizes() {
             &json!({"settings":{"width":1280,"height":720}}),
         );
         h.frames(3);
+        let size = crate::scenario::rect_of("dialog:report:render-failure-size").unwrap();
+        let help = crate::scenario::rect_of("dialog:report:render-failure-help").unwrap();
+        let detail = crate::scenario::rect_of("dialog:report:render-failure-detail").unwrap();
+        assert!(help.height() > size.height() && detail.height() > size.height(), "wrap both messages instead of eliding recovery and byte counts");
+        assert!(size.bottom() <= help.top() && help.bottom() <= detail.top());
         render_workspace_capture(&mut h, width, height, "refusal");
         h.frames(3);
         h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();

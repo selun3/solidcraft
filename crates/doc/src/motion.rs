@@ -4,6 +4,7 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::Vec3Geom;
 
 /// The motion retained by an associative trace. Joint bounds keep their expressions, in
 /// command units (degrees or millimetres); studies are referenced by their stable identity.
@@ -553,7 +554,7 @@ impl StudyExplode {
             || self.keys.iter().any(|&(at, amount)| !(0.0..=f64::from(steps)).contains(&at) || !(0.0..=1.0).contains(&amount))
             || self.keys.windows(2).any(|pair| pair[0].0 >= pair[1].0)
             || !(1..=10_000).contains(&self.moves.len())
-            || self.moves.iter().any(|(id, delta)| *id == 0 || !(0.0..1e7).contains(&delta.len()))
+            || self.moves.iter().any(|(id, delta)| *id == 0 || !(0.0..1e7).contains(&delta.length()))
             || self.moves.iter().map(|(id, _)| id).collect::<std::collections::BTreeSet<_>>().len() != self.moves.len()
         {
             return Err("invalid explode track");
