@@ -4,6 +4,7 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::Vec3Geom;
 
 /// The motion retained by an associative trace. Joint bounds keep their expressions, in
 /// command units (degrees or millimetres); studies are referenced by their stable identity.
