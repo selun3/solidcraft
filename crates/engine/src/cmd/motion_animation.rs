@@ -221,15 +221,27 @@ pub(super) fn export_with_budget(
     let default_max = MAX_FRAMES.min(if format == OutputFormat::Gif { DEFAULT_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
     let n = sample_count(p, default.min(default_max), max, cmd)
         .map_err(|_| bad(cmd, format!("`samples` must be 2…{max} for {width} × {height} frames")))?;
-    let camera_moving = camera_keys.is_some();
-    let camera_zooming = camera_keys.as_deref().is_some_and(|keys| {
-        let Some(first) = keys.first() else { return false };
-        keys.iter().skip(1).any(|k| {
-            (k.cam.half_height() - first.cam.half_height()).abs() > 1e-9
-                || (k.cam.distance - first.cam.distance).abs() > 1e-9
-                || (k.cam.fov - first.cam.fov).abs() > 1e-9
-        })
-    });
+    let authored = p
+        .get("study")
+        .and_then(|_| super::study_index(s, p, cmd).ok())
+        .and_then(|i| s.doc.assembly.studies.get(i))
+        .filter(|study| study.has_camera_track());
+    let saved = authored.filter(|_| camera_keys.is_none());
+    let frame_camera = |k: usize, n: usize| {
+        saved
+            .and_then(|study| study.camera_at(k as f64 / n.saturating_sub(1).max(1) as f64))
+            .unwrap_or_else(|| camera_at(&cam, camera_keys.as_deref(), k, n))
+    };
+    let camera_moving = camera_keys.is_some() || saved.is_some();
+    let camera_zooming = saved.is_some()
+        || camera_keys.as_deref().is_some_and(|keys| {
+            let Some(first) = keys.first() else { return false };
+            keys.iter().skip(1).any(|k| {
+                (k.cam.half_height() - first.cam.half_height()).abs() > 1e-9
+                    || (k.cam.distance - first.cam.distance).abs() > 1e-9
+                    || (k.cam.fov - first.cam.fov).abs() > 1e-9
+            })
+        });
     let can_reuse_seq = !(guides.grid && camera_moving) && !(guides.axes && camera_zooming);
     if renderer.is_none() && (seq_renderer.is_none() || !can_reuse_seq || !s.section.is_empty()) {
         return Err(bad(cmd, "no renderer is installed to draw pictures in this process"));
@@ -273,7 +285,7 @@ pub(super) fn export_with_budget(
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
                         advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop)?;
                         if sample {
-                            let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                            let frame_cam = frame_camera(k, n);
                             let pic = ctx.render_frame(&t1, &frame_cam)?;
                             drawn_by = pic.renderer;
                             builder.add_rgba_strided(&pic.rgba, pixel_stride);
@@ -287,7 +299,7 @@ pub(super) fn export_with_budget(
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
                     advance_frame(&mut t2, &mut motion, k, n, &mut stop)?;
-                    let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                    let frame_cam = frame_camera(k, n);
                     let pic = ctx.render_frame(&t2, &frame_cam)?;
                     drawn_by = pic.renderer;
                     encoder.push_frame(&pic.rgba, delay).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
@@ -299,7 +311,7 @@ pub(super) fn export_with_budget(
                 t.clear_pending_moves();
                 for k in 0..n {
                     advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
-                    let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                    let frame_cam = frame_camera(k, n);
                     let pic = ctx.render_frame(&t, &frame_cam)?;
                     drawn_by = pic.renderer;
                     frames.push(pic.rgba);
@@ -320,7 +332,7 @@ pub(super) fn export_with_budget(
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
-                let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                let frame_cam = frame_camera(k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
                 encoder.push_frame(&pic.rgba, delay, 100).ok_or_else(|| bad(cmd, "APNG encoding failed"))?;
@@ -336,7 +348,7 @@ pub(super) fn export_with_budget(
             t.clear_pending_moves();
             for k in 0..n {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
-                let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                let frame_cam = frame_camera(k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
                 if k == 0 {

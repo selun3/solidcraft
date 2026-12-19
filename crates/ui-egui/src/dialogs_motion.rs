@@ -509,6 +509,9 @@ impl StudyPreview {
 /// The placed world shown by the open Motion Study dialog when it previews configuration or
 /// parameter keyframes, `None` when the viewport should draw the live session.
 pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    if let Some(pose) = &app.animation_preview {
+        return Some(pose.world.clone());
+    }
     shown_study_frame(app).map(|frame| frame.world.clone())
 }
 
@@ -573,6 +576,9 @@ pub(crate) fn playing(app: &SolveApp) -> bool {
 
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
+    if let Some(pose) = &app.animation_preview {
+        return Some(pose.doc.clone());
+    }
     shown_study_frame(app).map(|frame| frame.doc.clone())
 }
 
@@ -1119,6 +1125,9 @@ fn study_model_preview(
     let mut sorted_params = model_params.to_vec();
     sorted_params.sort_by_key(|p| p.step);
     let probe = solidcraft_engine::doc::motion::MotionStudy {
+        camera_keys: Vec::new(),
+        camera_clips: None,
+        markers: Vec::new(),
         id: 0,
         name: String::new(),
         steps: 0,
@@ -1178,8 +1187,38 @@ fn study_model_preview(
 /// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
 /// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
+    save_animation(app, name, None, move |sc| sc.execute("motion.study", &params).map(|r| json!({"study":r["study"]})));
+}
+
+pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: &str, size: (u32, u32)) {
+    save_animation(app, name, Some(size), move |_| Ok(selector));
+}
+
+/// Keep the exact document that owned the export request, without extending its lifetime.
+struct AnimationExportSource {
+    design: u64,
+    document: std::sync::Weak<Document>,
+}
+
+impl AnimationExportSource {
+    fn capture(session: &Session) -> Self {
+        Self { design: session.uid, document: Arc::downgrade(&session.doc) }
+    }
+
+    fn matches(&self, session: &Session) -> bool {
+        self.design == session.uid && std::sync::Weak::ptr_eq(&self.document, &Arc::downgrade(&session.doc))
+    }
+}
+
+fn save_animation(
+    app: &mut SolveApp,
+    name: &str,
+    size: Option<(u32, u32)>,
+    motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static,
+) {
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
-    let (camera, guides) = (app.cam, crate::control::window_guides(app));
+    let camera = if crate::animation_workspace::active(app) { crate::viewport::inspection_camera(app) } else { app.cam };
+    let guides = crate::control::window_guides(app);
     let bg = match app.preferences.viewport_background_colours() {
         Some(b) if b.middle.is_none() && b.top == b.bottom => json!(b.top),
         Some(b) => match b.middle {
@@ -1190,8 +1229,16 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         None => json!("light"),
     };
     let file = format!("{}.gif", Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or("Motion Study"));
+    let source = AnimationExportSource::capture(&app.session);
+    let section = app.session.section_state();
     app.pick_save(&file, &["gif", "apng"], move |app, path| {
         let Some(mut path) = path else { return };
+        // A state change while the native file chooser is open must not export
+        // a different design or a newer interpretation of the selected clip.
+        if !source.matches(&app.session) {
+            app.set_localized_status(tr!(app, "animation.workspace.export_source_changed").to_owned(), true);
+            return;
+        }
         // A name typed without an animation extension is still a GIF (not a folder of frames).
         let lower = path.to_ascii_lowercase();
         if !lower.ends_with(".gif") && !lower.ends_with(".apng") {
@@ -1199,13 +1246,17 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         }
         let mut sc = app.session.scratch();
         // Cut as the viewport is (a copy leaves the section out).
-        sc.set_section_state(app.session.section_state());
-        let made = sc.execute("motion.study", &params).and_then(|r| {
-            sc.execute(
-                "motion.export_animation",
-                // At the rate the dialog plays it, so the animation lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
-            )
+        sc.set_section_state(section);
+        let made = motion(&mut sc).and_then(|mut request| {
+            let mut capture = json!({"path":path,"camera":camera,"grid":guides.grid,"axes":guides.axes,"fps":STEPS_PER_S,"background":bg});
+            if let Some((width, height)) = size {
+                capture["width"] = json!(width);
+                capture["height"] = json!(height);
+            }
+            if let (Some(request), Some(capture)) = (request.as_object_mut(), capture.as_object()) {
+                request.extend(capture.clone());
+            }
+            sc.execute("motion.export_animation", &request)
         });
         match made {
             Ok(_) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
@@ -1739,6 +1790,20 @@ pub fn commands(app: &SolveApp, k: &Mo, inputs: &[SelInput]) -> Result<Vec<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_export_requires_same_design_and_document_snapshot() {
+        let mut session = Session::default();
+        let source = AnimationExportSource::capture(&session);
+        assert!(source.matches(&session));
+        let original = Arc::clone(&session.doc);
+        session.doc = Arc::new((*original).clone());
+        assert!(!source.matches(&session), "an edited replacement with the same design id was accepted");
+        session.doc = original;
+        assert!(source.matches(&session));
+        session.uid = session.uid.wrapping_add(1);
+        assert!(!source.matches(&session), "the same document under another design id was accepted");
+    }
 
     #[test]
     fn contact_set_rows_edit_the_selected_id_when_names_repeat() {

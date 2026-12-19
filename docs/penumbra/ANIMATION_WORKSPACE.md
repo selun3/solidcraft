@@ -72,3 +72,63 @@ Animation Workspace design.
 Run `node --test tools/penumbra/animation_workspace.test.mjs`. The transport-neutral model in `tools/penumbra/animation_workspace.mjs` uses exact integer frame/fps pairs and a half-open sequence. Explode-open ends at full separation; open-and-return requires an even frame count, reaches full separation at its exact middle frame, and omits the duplicate assembled endpoint. The model rejects a stale document/track/render revision, ambiguous selections and unnecessary Final export. The Final qualification record is an adapter seam, **not** a new RPC or a capability request: the trusted adapter must obtain the scoped grant from actual native preflight. It is not safe to accept the record from untrusted input. The separate receipt check refuses partial, misordered, wrong-revision, wrong-format or hash-mismatched sequences.
 
 There is no new workspace registration, timeline widget, document serialization, motion evaluator adapter, encoder, or delivered video in this slice. Native pose/lights integration, per-frame job binding, disk/renderer preflight and real cancellation need desktop wiring and an authentic short Opus proof before the 4K run. Keep image quality gates separate from storyboard checks.
+
+## Experimental desktop entry
+
+Start with `SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1` and the normal focused-view workspace layout enabled. The workspace switcher shows Animation with the existing `ws_animate` icon. Select a saved motion study to open its native timeline, play/pause, scrub and edit the existing joint keys. The native Exploded View tool supplies its editable preview. Export uses the existing viewport GIF/APNG path on a scratch copy; it selects saved studies or named exploded views by ID, and the latter can come apart and back together. The original design is not modified by export and a file chooser cannot silently change the source design.
+
+The fork consolidation adds an Export ribbon tab with CAD and Penumbra output choices, shared resolution and quality identities, and searchable native Render Studios. CAD keeps the existing viewport export. Penumbra MP4 evaluates saved native motion on a scratch copy, uses the shared native image host and stages an atomic video file. Pause occurs at completed frame boundaries; cancellation does not publish an incomplete file. The experimental flags remain required. Camera and light authoring, clip composition, resumable frame sequences and the film remain separate work. The initial 800 × 500 output size is retained by default.
+
+For Penumbra MP4, the Start and End marks select an inclusive-In/exclusive-Out interval at the existing 24 fps. The solver retains the original timeline duration. Clear the marks to export the whole clip. The preset-generated Studio ground is fitted once to the swept visible product bounds of the selected output frames; Scene lighting and its authored stage are unchanged. During the initial host preparation the Export ribbon shows the pending operation and its cancel control. CAD viewport export retains its existing full-clip behavior.
+
+The consolidated candidate is a draft. Source-level integration does not qualify the native export, performance, or image quality on its own; exact-head native tests, captures and GitHub checks must be recorded separately.
+
+The workspace timeline includes play/pause, loop, start/end and single-step navigation, time display, and scrubbing for saved studies and named explosions. Edit joint keys opens the existing native Motion Study editor at the selected time. The foreground timeline reuses the native evaluator on a scratch session, coalesces outstanding requests and rejects stale poses. Playback uses up to 121 samples while retaining source duration. Paused inspection requests the exact source frame for clips up to 3,600 frames; longer clips retain sampled inspection. The monitor reports resolving, exact or sampled status and displayed/requested time. These preview policies do not change native export limits or the solver. The workflow reference is the [Fusion Animation overview](https://help.autodesk.com/cloudhelp/ENU/Fusion-Animate/files/GUID-25E6D2E0-8057-4BFF-93B3-E7AEE2C4404A.htm); SolidCraft retains its own icons and assembly semantics.
+
+
+### Editor layout and key editing
+
+The experimental Animation view owns one native monitor in its upper-right area,
+with an aspect-fitted picture, adjustable splitter, maximize/restore control
+and a lower timeline spanning the editor width. The upper-left reuses the
+native Browser and contextual Properties; narrow layouts combine them as tabs.
+While a native tool or dialog is active, the ordinary host layout remains
+available. No second viewport or renderer is instantiated.
+
+The Animate, Edit and Export tabs share the same workspace state. The timeline
+has a single vertical lane scroller, fixed transport and ruler, and a bottom
+time navigator. Drag either navigator end to change the visible time span,
+drag its body to pan, and double-click or press Home to fit. Arrow keys pan;
+Shift/Ctrl with arrows move the ends, and Alt with arrows changes zoom.
+The navigation interval is independent of the MP4 export In/Out marks.
+
+Movement keys support pointer selection, Ctrl/Cmd toggling and Shift range
+selection on the same track. Drag a selected key to offset selected keys;
+the Edit tab and Properties provide frame-offset and scale fields. Snap rounds
+drag offsets to whole frames. The native retime command validates the source
+study, key identities, bounds, collisions and order, preserves payloads and
+commits one undoable transaction. The local track lock prevents retiming
+through these controls; it does not mute motion or disable the separate native
+Motion Study editor. A track can be selected in the lane gutter or Properties.
+Escape cancels an uncommitted drag. The export tab retains its existing
+backends, shows disabled-action reasons and identifies the range and duration;
+the monitor exposes an active MP4 job link.
+
+This is the first editor implementation, not a finished authoring system.
+Camera/light/visibility authoring, camera cuts, markers, muting, marquee and
+clipboard operations, and a guarded native interpolation/curve editor remain
+separate integration work. The native study format and solver are not silently
+extended by UI-only controls. Source tests and compiler checks must be reported
+separately from desktop screenshots, runtime interaction, GPU export and CI.
+
+### Compact editing and interpolation
+
+The Edit ribbon owns movement track Add/Edit/Delete. Export exposes the MP4 In/Out controls through the effective range summary dropdown. The timeline reserves the scrolling body for tracks, with a compact Movement disclosure in the header. Dense key clusters use the same representative for paint and pointer hit testing; a selected exact key replaces its bin representative and hover identifies clustered keys. Focused lanes support Enter/Space nearest-key selection and Shift+Arrow native key range selection. Fractional cursor positions report sampled rather than exact poses. Small monitors omit the full CAD orientation gizmo but retain navigation. Properties shows the existing native outgoing easing curve and can edit one exact segment through the guarded motion.study transaction; formula segments are displayed but never overwritten.
+
+### Authored camera keys
+
+A Motion Study can store named full-camera keys at normalized times. Edit opens Camera keys in Properties; capture uses the inspection view, and Insert cut holds the previous key until the new key. The inspector supports exact time, target, yaw/pitch/roll, distance, FOV, outgoing easing and removal. The monitor can review the output camera without overwriting the inspection view; playback follows the saved track. The CAD animation exporter uses saved cameras unless explicit transient camera_keys are supplied. Penumbra uses saved cameras instead of the selected shot's fixed camera (the shot still supplies lighting and other render settings), sampling by absolute frame/full timeline including trims. Projection/frame changes require Step. Format additions omit empty tracks on legacy studies. Camera placement clips, transitions and light tracks are separate work.
+
+### Camera clips and markers
+
+Edit camera metadata opens Camera keys, Camera clips or Markers in Properties. Convert authored keys to an immutable camera source across the full study, or place a frozen inspection-view clip of a chosen duration. The shared timeline supports dragging the clip body and start/end grips; split at the playhead preserves source coordinates. Delete removes the placement and releases unused sources; gaps restore the base output view, adjacent clips are half-open, and the final full-study endpoint retains the terminal camera. Stable clip/source IDs are never recycled. Named markers are persisted annotations with exact frame positions, independent of export range; they participate in key navigation but do not modify geometry or exports. Native study edit commands validate ownership, revision, duration, conflicts and metadata on save/reopen.

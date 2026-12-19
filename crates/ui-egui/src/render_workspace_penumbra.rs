@@ -12,7 +12,7 @@ pub(super) fn enabled() -> bool {
     opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA")
 }
 
-fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
+pub(super) fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
     let host = if opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_TILED_FINAL") {
         solidcraft_gpu::wavefront::tiled_final_host()
     } else {
@@ -130,5 +130,88 @@ pub(super) fn sync(app: &mut SolveApp) {
             *host = PathHost::failed(error.clone());
             app.set_status(error, true);
         }
+    }
+}
+
+fn request_video_with(
+    app: &mut SolveApp,
+    enabled: bool,
+    create: impl FnOnce() -> Result<super::ImageHost, String> + Send + 'static,
+) -> Result<super::ImageHost, &'static str> {
+    if !enabled {
+        return Err("render.gpu_unavailable");
+    }
+    if app.render_workspace.setup_crashed() {
+        return Err("render.gpu_path_crashed");
+    }
+    let host = &mut app.render_workspace.penumbra_host;
+    // Use the workspace's existing, polled host even when Export is the
+    // first feature to need it. start() cannot open a second device.
+    host.start(create);
+    match host {
+        PathHost::Ready(host) if host.is_available() => Ok(host.clone()),
+        PathHost::Preparing(..) => Err("render.gpu_path_preparing"),
+        _ => Err("render.gpu_unavailable"),
+    }
+}
+
+pub(super) fn request_video(app: &mut SolveApp) -> Result<super::ImageHost, &'static str> {
+    request_video_with(app, enabled(), make_host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::Harness;
+    use solidcraft_engine::render::{ExecutorDescriptor, ExecutorId, ProductScene, RenderFeature, job};
+    use std::{sync::Arc, time::Duration};
+
+    struct TestHost(bool);
+    impl job::ImageExecutor for TestHost {
+        fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
+            let mut result = job::CpuHost::cooperative().descriptor()?;
+            result.id = ExecutorId::new("test-penumbra-default").unwrap();
+            for profile in &mut result.profiles {
+                profile.features.retain(|f| f != &RenderFeature::Progressive);
+                if self.0 {
+                    profile.features.push(RenderFeature::Progressive);
+                }
+            }
+            Ok(result)
+        }
+
+        fn admit(&self, _: &ProductScene, _: &job::ImageRequest, _: job::JobOptions) -> job::Result<job::Admission> {
+            panic!("default policy tests must not open a device")
+        }
+
+        fn begin(&self, _: ProductScene, _: job::ImageRequest, _: job::JobOptions, _: job::CancelToken) -> job::Result<Box<dyn job::ImageWork>> {
+            panic!("default policy tests must not submit jobs")
+        }
+    }
+
+    #[test]
+    fn first_video_request_starts_the_shared_host_and_reuses_it_after_warmup() {
+        let mut h = Harness::new();
+        assert!(!super::super::active(&h.app));
+        let never = || panic!("disabled or already-started host cannot open a device");
+        assert_eq!(request_video_with(&mut h.app, false, never).err(), Some("render.gpu_unavailable"));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let host = job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap();
+        let expected = host.clone();
+        let first = request_video_with(&mut h.app, true, move || {
+            blocked.recv().unwrap();
+            Ok(host)
+        });
+        assert_eq!(first.err(), Some("render.gpu_path_preparing"));
+        assert_eq!(request_video_with(&mut h.app, true, never).err(), Some("render.gpu_path_preparing"));
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while matches!(h.app.render_workspace.penumbra_host, PathHost::Preparing(..)) {
+            assert!(std::time::Instant::now() < deadline, "test worker did not finish");
+            super::sync(&mut h.app);
+            std::thread::yield_now();
+        }
+        let ready = request_video_with(&mut h.app, true, never).unwrap();
+        assert!(ready.same_host(&expected));
     }
 }

@@ -497,6 +497,74 @@ const MAX_STUDY_PARAMS: usize = 1024;
 /// A point's step, and a value given as a number, are read only while smaller than this in size.
 const MAX_POINT_MAGNITUDE: f64 = 1e9;
 
+/// Schema adapter for the document's strongly typed camera track.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[allow(dead_code)]
+pub struct StudyCameraKeySchema {
+    #[schemars(range(min = 0, max = 1))]
+    at: f64,
+    #[schemars(with = "super::types::CameraParam")]
+    camera: solidcraft_viewport::Camera,
+    #[schemars(schema_with = "study_camera_easing_schema")]
+    easing: Option<StudyEasing>,
+    name: Option<String>,
+}
+
+fn study_camera_easing_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"], "default": "linear"})
+}
+
+/// An edit against the caught revision. Exactly one journal atom is written.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraClipEdit {
+    pub revision: u64,
+    pub operation: CameraClipOperation,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CameraClipOperation {
+    Insert {
+        at: f64,
+        duration: f64,
+        name: String,
+        #[schemars(with = "Vec<StudyCameraKeySchema>")]
+        keys: Vec<solidcraft_doc::study_camera::StudyCameraKey>,
+    },
+    Trim {
+        clip: u64,
+        start: f64,
+        end: f64,
+    },
+    Move {
+        clip: u64,
+        start: f64,
+    },
+    Cut {
+        clip: u64,
+        at: f64,
+    },
+    Delete {
+        clip: u64,
+    },
+    ConvertKeys,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyMarkerSchema {
+    pub step: f64,
+    pub name: String,
+}
+fn present_markers<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::motion::StudyMarker>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+fn present_camera_clip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CameraClipEdit>, D::Error> {
+    CameraClipEdit::deserialize(d).map(Some)
+}
+
 /// Make a motion study, which drives joints along a timeline of steps: each key gives one value of
 /// one joint at some steps, linear in between and held before the first and after the last, with
 /// optional step-keyed configuration switches (`configs`) and parameter overrides (`params`). With
@@ -519,6 +587,33 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_keys_schema")]
     pub keys: Option<Vec<Value>>,
+    /// Remove exactly one saved (joint, degree of freedom) track; cannot be combined with `keys`.
+    #[serde(default, deserialize_with = "present_study_joint_track", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudyJointTrack")]
+    pub remove_joint_track: Option<MotionStudyJointTrack>,
+    /// Atomic affine retime of explicitly addressed native Movement keys.
+    #[serde(default, deserialize_with = "present_retime", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudyRetime")]
+    pub retime_movement: Option<MotionStudyRetime>,
+    /// Copy the selected Movement keys to an offset on their original tracks.
+    #[serde(default, deserialize_with = "present_duplicate_movement", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudyDuplicate")]
+    pub duplicate_movement: Option<MotionStudyDuplicate>,
+    /// Set easing on one existing segment, addressed by exact endpoints.
+    #[serde(default, deserialize_with = "present_segment_easing", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MotionStudySegmentEasing")]
+    pub segment_easing: Option<MotionStudySegmentEasing>,
+    /// Replace the saved camera track. Omission preserves it; an empty array clears it.
+    #[serde(default, deserialize_with = "present_camera_keys", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<StudyCameraKeySchema>")]
+    pub camera_keys: Option<Vec<solidcraft_doc::study_camera::StudyCameraKey>>,
+    #[serde(default, deserialize_with = "present_camera_clip", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CameraClipEdit")]
+    pub camera_clip: Option<CameraClipEdit>,
+    #[serde(default, deserialize_with = "present_markers", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<StudyMarkerSchema>")]
+    pub markers: Option<Vec<solidcraft_doc::motion::StudyMarker>>,
+
     /// Step-keyed configuration row switches `[{step, config}]`, replacing any the study has.
     #[serde(default, deserialize_with = "study_configs", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_configs_schema")]
@@ -527,6 +622,76 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_params", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_params_schema")]
     pub params: Option<Vec<Value>>,
+}
+
+/// Stable identity of a joint track, not its order or display label.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyJointTrack {
+    pub joint: u64,
+    pub index: usize,
+}
+// Omission is valid; explicit null is not a joint track and the handler rejects it.
+fn present_study_joint_track<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudyJointTrack>, D::Error> {
+    MotionStudyJointTrack::deserialize(d).map(Some)
+}
+
+/// Address each authored key by stable joint/DOF and exact fractional step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyRetimeKey {
+    pub joint: u64,
+    pub index: usize,
+    pub step: f64,
+}
+
+/// Retime relative to the earliest selected key (adding offset after scaling).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyRetime {
+    #[schemars(length(min = 1, max = 10000))]
+    pub keys: Vec<MotionStudyRetimeKey>,
+    pub offset: f64,
+    pub scale: f64,
+}
+
+fn present_retime<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MotionStudyRetime>, D::Error> {
+    MotionStudyRetime::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudyDuplicate {
+    #[schemars(length(min = 1, max = 10000))]
+    pub keys: Vec<MotionStudyRetimeKey>,
+    pub offset: f64,
+}
+
+fn present_duplicate_movement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MotionStudyDuplicate>, D::Error> {
+    MotionStudyDuplicate::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStudySegmentEasing {
+    pub joint: u64,
+    pub index: usize,
+    pub start: f64,
+    pub end: f64,
+    #[schemars(schema_with = "segment_easing_schema")]
+    pub easing: StudyEasing,
+}
+fn segment_easing_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum":["linear","ease_in","ease_out","ease_in_out","step"]})
+}
+fn present_segment_easing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudySegmentEasing>, D::Error> {
+    MotionStudySegmentEasing::deserialize(d).map(Some)
+}
+
+fn present_camera_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::study_camera::StudyCameraKey>>, D::Error> {
+    let keys = Vec::deserialize(d)?;
+    solidcraft_doc::study_camera::validate(&keys).map_err(serde::de::Error::custom)?;
+    Ok(Some(keys))
 }
 
 /// List the design's motion studies, each with its keys in the units `motion.study` takes, and its
@@ -895,6 +1060,15 @@ pub struct MotionStudyInfo {
     /// expression evaluates cleanly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<StudyCameraKeySchema>")]
+    pub camera_keys: Vec<solidcraft_doc::study_camera::StudyCameraKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub camera_clips: Option<solidcraft_doc::motion_camera_clip::CameraClips>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<StudyMarkerSchema>")]
+    pub markers: Vec<solidcraft_doc::motion::StudyMarker>,
 }
 
 /// One step-keyed configuration switch of a motion study.
