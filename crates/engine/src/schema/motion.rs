@@ -561,6 +561,21 @@ pub struct StudyMarkerSchema {
 fn present_markers<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::motion::StudyMarker>>, D::Error> {
     Vec::deserialize(d).map(Some)
 }
+/// Add one editable out-and-back movement to a previously unused joint axis.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DemonstrateMovement {
+    pub revision: u64,
+    pub joint: u64,
+    pub index: usize,
+    pub at: f64,
+    pub duration: f64,
+}
+
+fn present_demonstration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DemonstrateMovement>, D::Error> {
+    DemonstrateMovement::deserialize(d).map(Some)
+}
+
 fn present_camera_clip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CameraClipEdit>, D::Error> {
     CameraClipEdit::deserialize(d).map(Some)
 }
@@ -591,6 +606,10 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_study_joint_track", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudyJointTrack")]
     pub remove_joint_track: Option<MotionStudyJointTrack>,
+    /// Demonstrate a free joint axis from the playhead without replacing existing tracks.
+    #[serde(default, deserialize_with = "present_demonstration", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DemonstrateMovement")]
+    pub demonstrate_movement: Option<DemonstrateMovement>,
     /// Atomic affine retime of explicitly addressed native Movement keys.
     #[serde(default, deserialize_with = "present_retime", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudyRetime")]
