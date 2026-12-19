@@ -12,6 +12,9 @@ macro_rules! graphics_preferences {
             adaptive_mesh_detail: bool = true, PAGE_GRAPHICS => check_tr("prefs.graphics_page.adaptive_mesh_detail");
             /// Soft contact shading in the GPU viewport; optional and applied immediately.
             ambient_occlusion: bool = false, PAGE_GRAPHICS;
+            /// Start new Animation workspaces at the previous 800 × 500 export resolution.
+            /// Never alters an existing workspace selection or command defaults.
+            animation_legacy_export_resolution: bool = true, PAGE_GRAPHICS => check_id("prefs.animation_legacy_export_resolution");
             /// A preview that removes material shows the removed shape as a red see-through ghost. Off:
             /// the ghost is fully transparent and only its outline is drawn (`preview::Colors::cut_tint`).
             /// A Combine's preview always shows its ghosts.
@@ -73,6 +76,8 @@ macro_rules! graphics_preferences {
             /// Draw reference geometry such as inactive sketches and datum planes through shaded bodies.
             /// Off by default to preserve the depth-tested viewport behaviour.
             reference_geometry_through_bodies: bool = false, PAGE_GRAPHICS => check_id("prefs.graphics_page.reference_geometry_through_bodies");
+            /// Start the live ray-traced preview on the first visit to a Render view.
+            render_automatic_live_preview: bool = false, PAGE_GRAPHICS => check_id("prefs.render_automatic_live_preview");
             /// Restore Raster for new Render setups, fixed CPU sampling and its mode selector.
             /// Refit on entry and keep shot activation camera-neutral, with the previous preview
             /// framing, navigation, picking and selection overlays. Disable automatic live feedback

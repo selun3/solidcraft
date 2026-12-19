@@ -285,8 +285,21 @@ pub(crate) fn projection_rect(app: &SolveApp, rect: Rect) -> Rect {
 
 /// Build a separate, labelled live-size request. Final size, AA and saved intent are restored
 /// before returning, including on refusal. Effects are never removed to obtain a preview.
-fn request(app: &mut SolveApp) -> Result<Value, String> {
-    super::image_host(app, app.render_workspace.view.method)?;
+/// A Penumbra final request contains the complete transient settings, not a
+/// saved setup name. Scale only its camera film; keep material/light/transport
+/// intent and leave the authored shot untouched.
+#[cfg(not(target_arch = "wasm32"))]
+fn scale_penumbra_request(mut request: Value, size: [u32; 2]) -> Result<Value, String> {
+    if request["experimental_executor"] != "wavefront_v2" || size.contains(&0) || size.iter().any(|side| *side > LONGEST_EDGE) {
+        return Err(tr!("render.live.invalid_size").into());
+    }
+    let settings = request.get_mut("settings").and_then(Value::as_object_mut).ok_or_else(|| tr!("render.live.invalid_size").to_string())?;
+    settings.insert("width".into(), json!(size[0]));
+    settings.insert("height".into(), json!(size[1]));
+    Ok(request)
+}
+
+pub(super) fn request(app: &mut SolveApp) -> Result<Value, String> {
     if app.session.model.is_stale() {
         return Err(tr!(app, "render.image_scene_stale").into());
     }
@@ -308,6 +321,14 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
         app.viewport.rect.filter(|rect| rect.is_finite() && rect.is_positive()).ok_or_else(|| tr!(app, "render.live.waiting_canvas").to_string())?;
     let canvas = super::shot::render_rect(app, viewport);
     let live_size = size(app, canvas);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(final_request) = super::penumbra::selected_request(app).or_else(|| super::penumbra::automatic_request(app)) {
+        // Both explicit and automatic routes use the same host registered with
+        // the session. Scratch copies keep that host and their own job owner.
+        // Do not fall back on refusal or rewrite a CPU-only authored option.
+        return scale_penumbra_request(final_request?, live_size);
+    }
+    super::image_host(app, app.render_workspace.view.method)?;
     app.render_workspace.view.draft.width = live_size[0];
     app.render_workspace.view.draft.height = live_size[1];
     if app.render_workspace.view.method == ImageMethod::CpuRaytrace && old_sampling.is_none() {
@@ -481,7 +502,7 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
 }
 
 pub(crate) fn set_paused(app: &mut SolveApp, paused: bool) {
-    app.render_workspace.view.live_paused = paused;
+    app.render_workspace.view.set_live_preview_paused(paused);
     if paused {
         app.render_workspace.live.cancel_work();
     } else {
@@ -491,7 +512,7 @@ pub(crate) fn set_paused(app: &mut SolveApp, paused: bool) {
 }
 /// Show the fast model preview while keeping explicit render jobs and results.
 pub(super) fn show_model_preview(app: &mut SolveApp) {
-    app.render_workspace.view.live_paused = true;
+    app.render_workspace.view.set_live_preview_paused(true);
     app.render_workspace.live.reset();
     app.render_workspace.live.suspended = true;
 }
@@ -541,7 +562,7 @@ fn picture_current(app: &SolveApp) -> bool {
     // Navigation runs after the frame's lifecycle tick. Check geometry/camera again before
     // picking or painting feedback, so this frame cannot overlay a new camera on old pixels.
     enabled(app)
-        && state.picture.as_ref().is_some_and(|picture| picture.generation == state.generation)
+        && state.picture.as_ref().is_some_and(|picture| picture.generation == state.generation && picture.executor.as_str() == expected_executor(app))
         && state.error.is_none()
         && Weak::ptr_eq(&identity.document, &Arc::downgrade(&app.session.doc))
         && identity.revision == app.session.revision
@@ -605,16 +626,26 @@ pub(crate) fn source_note(app: &SolveApp) -> (String, &'static str) {
     let Some(picture) = app.render_workspace.live.picture.as_ref().filter(|_| has_picture(app)) else {
         return (tr!(app, "render.stage_preview_note").into(), "render.preview_lighting_help");
     };
-    let method_matches = matches!(
-        (picture.executor.as_str(), app.render_workspace.view.method),
-        ("cpu-raytrace", ImageMethod::CpuRaytrace) | ("gpu-path", ImageMethod::GpuRaytrace)
-    );
+    let method_matches = picture.executor.as_str() == expected_executor(app);
     let current = method_matches && picture_current(app);
     (source_text(app, picture.executor.as_str(), current), if current { "render.live.quality_help" } else { "render.live.source_outdated_help" })
 }
 
+fn expected_executor(app: &SolveApp) -> &'static str {
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::penumbra::selected(app) {
+        return solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    }
+    match app.render_workspace.view.method {
+        ImageMethod::CpuRaytrace => "cpu-raytrace",
+        ImageMethod::GpuRaytrace => "gpu-path",
+        ImageMethod::Raster => "raster",
+    }
+}
+
 pub(super) fn source_text(app: &SolveApp, executor: &str, current: bool) -> String {
     let method = match executor {
+        solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID => "Penumbra",
         "cpu-raytrace" => tr!(app, "render.method_cpu"),
         "gpu-path" => tr!(app, "render.method_gpu"),
         _ => executor,
@@ -622,8 +653,109 @@ pub(super) fn source_text(app: &SolveApp, executor: &str, current: bool) -> Stri
     solidcraft_ui_text::format(if current { "render.live.source_current" } else { "render.live.source_outdated" }, &[("method", method)])
 }
 
+/// A compact, permanent switch between the existing canvas owners. Changing
+/// mode must not cancel an explicit final job or mutate the saved shot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    Interactive,
+    Live,
+    Final,
+}
+
+impl PreviewMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interactive => "render.preview_mode.interactive",
+            Self::Live => "render.preview_mode.live",
+            Self::Final => "render.result_title",
+        }
+    }
+}
+
+fn current_mode(app: &SolveApp) -> PreviewMode {
+    if super::result_active(app) || super::comparison_active(app) {
+        PreviewMode::Final
+    } else if enabled(app) && (!app.render_workspace.view.live_paused || has_picture(app)) {
+        PreviewMode::Live
+    } else {
+        PreviewMode::Interactive
+    }
+}
+
+fn choose_mode(app: &mut SolveApp, mode: PreviewMode) -> Result<(), String> {
+    match mode {
+        PreviewMode::Interactive => {
+            app.run("render.result.view", json!({"view":"model"}))?;
+        }
+        PreviewMode::Live if enabled(app) => {
+            if super::result_active(app) || super::comparison_active(app) {
+                app.run("render.result.view", json!({"view":"model"}))?;
+            }
+            app.run("view.render_live", json!({"paused":false}))?;
+        }
+        PreviewMode::Live => return Err(tr!(app, "render.method_limit_raster").to_string()),
+        PreviewMode::Final => {
+            // A comparison is a separate presentation, not the single image.
+            // Close it explicitly without changing the selected retained job.
+            if super::comparison_active(app) {
+                app.run("render.compare", json!({"off":true}))?;
+            }
+            app.run("render.result.view", json!({"view":"image"}))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn mode_control(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let current = current_mode(app);
+    let mut chosen = None;
+    let live_available = enabled(app);
+    let final_available = app.render_workspace.view.completed.is_some() || super::result_active(app);
+    let comparing = super::comparison_active(app);
+    let label = app
+        .tr_by_id(if comparing {
+            "cmd.render_compare"
+        } else if current == PreviewMode::Final && super::displayed_image(app).is_some_and(|image| image.preview.is_some()) {
+            "render.result_provisional"
+        } else {
+            current.label()
+        })
+        .to_string();
+    let response = ui_kit::compact_dropdown_menu(ui, "render_preview_mode", &label, |ui| {
+        for (mode, key, available) in [
+            (PreviewMode::Interactive, "interactive", true),
+            (PreviewMode::Live, "live", live_available),
+            (PreviewMode::Final, "final", final_available),
+        ] {
+            let item =
+                ui.add_enabled_ui(available, |ui| ui_kit::list_picker(ui, key, app.tr_by_id(mode.label()), current == mode && !comparing)).inner;
+            let item = if available {
+                item
+            } else {
+                item.backing_on_disabled_hover_text(app.tr_by_id(if mode == PreviewMode::Live {
+                    "render.preview_unavailable_help"
+                } else {
+                    "render.shots_no_result"
+                }))
+            };
+            crate::scenario::publish_target(&format!("render:preview:mode:{key}"), item.rect);
+            if item.clicked() {
+                chosen = Some(mode);
+                ui.close();
+            }
+        }
+    });
+    crate::scenario::publish_target("render:preview:mode", response.rect);
+    if let Some(mode) = chosen
+        && let Err(error) = choose_mode(app, mode)
+    {
+        app.set_status(error, true);
+    }
+    ui_kit::StageBar::separator(ui);
+}
+
 pub(crate) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if !enabled(app) {
+    if !enabled(app) || current_mode(app) != PreviewMode::Live {
         return;
     }
     let state = &app.render_workspace.live;
@@ -662,11 +794,24 @@ pub(crate) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         tr!(app, "render.live.updating").into()
     };
     let paused = app.render_workspace.view.live_paused;
-    let label = (if paused { tr!(app, "render.live.resume") } else { tr!(app, "render.live.pause") }).to_string();
-    let response = ui_kit::button(ui, &label, ui_kit::Button::Normal);
+    let retry = !paused && state.error.is_some();
+    let label = (if retry {
+        tr!(app, "render.preview_retry")
+    } else if paused {
+        tr!(app, "render.live.resume")
+    } else {
+        tr!(app, "render.live.pause")
+    })
+    .to_string();
+    let t = solidcraft_theme::Tokens::get();
+    let response = if ui_kit::ContentWidth::label(ui, &label) + t.control_height * 4.0 > ui.available_width() {
+        ui_kit::icon_action(ui, &label, if paused || retry { "play" } else { "pause" }, true, false)
+    } else {
+        ui_kit::button(ui, &label, ui_kit::Button::Normal)
+    };
     crate::scenario::publish_target("render:live:pause", response.rect);
     if response.clicked() {
-        let _ = app.run("view.render_live", json!({"paused":!paused}));
+        let _ = app.run("view.render_live", json!({"paused":!paused && !retry}));
     }
     let max_width = ui.available_width().min(solidcraft_theme::Tokens::get().control_height * 10.0);
     let mut help = format!("{status}\n\n{}", tr!(app, "render.live.quality_help"));
@@ -693,4 +838,23 @@ pub(super) fn inspect(app: &SolveApp) -> Value {
 #[cfg(test)]
 pub(super) fn advance(app: &mut SolveApp, ctx: &Context, now: f64) {
     tick_at(app, ctx, now);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn penumbra_live_scales_only_film_and_preserves_every_other_field() {
+    let original = json!({
+        "experimental_executor":"wavefront_v2", "settings":{"width":3840,"height":2160,"camera":{"yaw":0.5},"background":[140,151,164],"stage":[]},
+        "samples":64,"max_depth":8,"seed":123,"linear_exr":true,"lighting":{"ambient":0.2},"environment":{"kind":"embedded_hdr"}
+    });
+    let mut expected = original.clone();
+    expected["settings"]["width"] = json!(512);
+    expected["settings"]["height"] = json!(288);
+    assert_eq!(scale_penumbra_request(original.clone(), [512, 288]).unwrap(), expected);
+    assert_eq!(original["settings"]["width"], 3840);
+    for size in [[0, 1], [1, 0], [513, 1], [1, 513]] {
+        assert!(scale_penumbra_request(original.clone(), size).is_err());
+    }
+    assert!(scale_penumbra_request(json!({"setup":"Hero","experimental_executor":"wavefront_v2"}), [512, 288]).is_err());
+    assert!(scale_penumbra_request(json!({"settings":{"width":16,"height":16}}), [16, 16]).is_err());
 }

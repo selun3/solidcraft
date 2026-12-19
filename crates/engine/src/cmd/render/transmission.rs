@@ -13,6 +13,8 @@ pub(super) struct Raytrace {
     pub dielectrics: Vec<Override>,
     pub clear_coats: Vec<super::clear_coat::Override>,
     pub textures: Vec<super::textures::Override>,
+    #[serde(deserialize_with = "solidcraft_render::job::bounded_emissions")]
+    pub emissions: Option<Vec<solidcraft_render::job::SurfaceEmission>>,
 }
 fn bounded_dielectrics<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Override>, D::Error> {
     struct Inputs;

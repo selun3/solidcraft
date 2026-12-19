@@ -183,9 +183,10 @@ impl Product {
             return false;
         }
         let render = crate::render_workspace::active(app);
+        let animate = crate::animation_workspace::owns_editor_layout(app);
         match self {
-            Self::Browser => !render && !crate::render_ui::focused(app),
-            Self::History => !render && !crate::drawing_workspace::active(app) && !app.preferences.history_in_browser,
+            Self::Browser => !render && !animate && !crate::render_ui::focused(app),
+            Self::History => !render && !animate && !crate::drawing_workspace::active(app) && !app.preferences.history_in_browser,
             Self::Timeline2d => false,
             Self::Assistant => crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped,
             Self::RenderBrowser | Self::RenderLibrary | Self::RenderInspector | Self::RenderShots => render && !crate::render_ui::focused(app),
@@ -290,9 +291,13 @@ impl Product {
         if self == Self::Browser && crate::drawing_workspace::active(app) && app.session.drawing("drawing.inspect").is_ok() {
             presentation.status = Some(tr!(app, "ui.drawing_browser_one_drawing").into());
         }
+        // In Animation the visible transport belongs to motion, not to the CAD feature history.
+        // Keep History, its settings and design editing available without a second set of playback buttons.
+        let show_history_transport = !crate::animation_workspace::active(app);
         presentation.actions = match self {
             Self::History | Self::Timeline2d => crate::ui_kit::HistoryTransport::shown(app.preferences.history_play_button)
                 .iter()
+                .filter(|_| show_history_transport)
                 .map(|control| {
                     let availability = crate::timeline::transport_availability(app, *control);
                     RuntimeAction {

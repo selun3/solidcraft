@@ -95,6 +95,13 @@ pub struct StudyKey {
     pub curves: Vec<Option<String>>,
 }
 
+/// Reasons the preset editor cannot update a segment in the current study.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentEasingError {
+    MissingSegment,
+    FormulaSegment,
+}
+
 impl StudyKey {
     pub fn expr(&self, i: usize) -> Option<&str> {
         self.exprs.get(i).and_then(Option::as_deref)
@@ -110,6 +117,33 @@ impl StudyKey {
             self.exprs.pop();
         }
         self.normalize_segments();
+    }
+
+    /// Change one authored segment using both exact endpoint steps as a stale edit guard.
+    /// Formula segments are never overwritten by the preset easing editor.
+    pub fn set_segment_easing(&mut self, start: f64, end: f64, easing: StudyEasing) -> Result<(), SegmentEasingError> {
+        if !start.is_finite() || !end.is_finite() || end - start < 1e-12 || !(end - start).is_finite() {
+            return Err(SegmentEasingError::MissingSegment);
+        }
+        let seg = self
+            .points
+            .windows(2)
+            .position(|w| w[0].0.to_bits() == start.to_bits() && w[1].0.to_bits() == end.to_bits())
+            .ok_or(SegmentEasingError::MissingSegment)?;
+        if self.curve(seg).is_some() {
+            return Err(SegmentEasingError::FormulaSegment);
+        }
+        if easing == self.easing(seg) {
+            return Ok(());
+        }
+        if self.easings.len() <= seg {
+            self.easings.resize(seg + 1, StudyEasing::Linear);
+        }
+        self.easings[seg] = easing;
+        while self.easings.last().is_some_and(|e| e.is_linear()) {
+            self.easings.pop();
+        }
+        Ok(())
     }
 
     pub fn easing(&self, seg: usize) -> StudyEasing {
@@ -403,9 +437,67 @@ pub struct MotionStudy {
     pub configs: Vec<StudyConfigKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<StudyParamKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::study_camera::deserialize")]
+    pub camera_keys: Vec<crate::study_camera::StudyCameraKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_clips: Option<crate::motion_camera_clip::CameraClips>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<StudyMarker>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyMarker {
+    pub step: f64,
+    pub name: String,
+}
+pub fn validate_markers(steps: u32, markers: &[StudyMarker]) -> Result<(), &'static str> {
+    if markers.len() > 1000 {
+        return Err("too many study markers");
+    }
+    if markers.iter().any(|m| {
+        !m.step.is_finite()
+            || !(0.0..=f64::from(steps)).contains(&m.step)
+            || m.name.trim().is_empty()
+            || m.name.chars().count() > 80
+            || m.name.chars().any(char::is_control)
+    }) || markers.windows(2).any(|p| p[0].step >= p[1].step)
+    {
+        return Err("markers require sorted distinct valid steps and names");
+    }
+    Ok(())
+}
 impl MotionStudy {
+    pub fn has_camera_track(&self) -> bool {
+        !self.camera_keys.is_empty() || self.camera_clips.as_ref().is_some_and(|film| !film.clips.is_empty())
+    }
+    pub fn validate_editor_metadata(&self) -> Result<(), &'static str> {
+        if let Some(film) = &self.camera_clips {
+            if film.study != self.id || (!film.clips.is_empty() && !self.camera_keys.is_empty()) {
+                return Err("invalid camera clip owner or conflicting camera keys");
+            }
+            film.validate(self.steps)?;
+        }
+        validate_markers(self.steps, &self.markers)
+    }
+
+    pub fn camera_at(&self, fraction: f64) -> Option<solidcraft_viewport::Camera> {
+        self.camera_clips
+            .as_ref()
+            .and_then(|film| {
+                let tick = fraction * f64::from(self.steps);
+                film.camera_at(tick).or_else(|| {
+                    if fraction != 1.0 {
+                        return None;
+                    }
+                    let clip = film.clips.iter().find(|clip| clip.visible.end == f64::from(self.steps))?;
+                    let source = film.sources.iter().find(|src| src.id == clip.source_id)?;
+                    crate::study_camera::sample(&source.keys, clip.terminal_tick()? / source.duration)
+                })
+            })
+            .or_else(|| crate::study_camera::sample(&self.camera_keys, fraction))
+    }
+
     /// Whether this study keys configuration switches or parameter overrides alongside/instead of joints.
     pub fn has_model_keys(&self) -> bool {
         !self.configs.is_empty() || !self.params.is_empty()
@@ -542,7 +634,17 @@ mod tests {
 
         // Adding the study referencing `stroke` and local `t`: `used_params` includes `stroke` (via curve_exprs)
         // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
-        doc.assembly.studies.push(MotionStudy { id: 1, name: "S".into(), steps: 10, keys: vec![curve_key], configs: Vec::new(), params: Vec::new() });
+        doc.assembly.studies.push(MotionStudy {
+            camera_keys: Vec::new(),
+            camera_clips: None,
+            markers: Vec::new(),
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: vec![curve_key],
+            configs: Vec::new(),
+            params: Vec::new(),
+        });
         assert!(doc.rename_param("t", "thick").is_ok());
         assert_eq!(doc.assembly.studies[0].keys[0].curve(0), Some("stroke * t^2 + step"));
         assert!(doc.rename_param("stroke", "travel").is_ok());
@@ -566,6 +668,9 @@ mod tests {
         assert!(saved.get("params").is_none());
 
         let study = MotionStudy {
+            camera_keys: Vec::new(),
+            camera_clips: None,
+            markers: Vec::new(),
             id: 2,
             name: "Modes".into(),
             steps: 20,
@@ -598,5 +703,31 @@ mod tests {
         assert_eq!(doc.assembly.studies[0].params[0].value, "root_span * 1");
         assert!(doc.rename_param("gap", "clearance").is_ok());
         assert_eq!(doc.assembly.studies[0].params[0].name, "clearance");
+    }
+}
+
+#[cfg(test)]
+mod guarded_segment_easing_tests {
+    use super::*;
+    #[test]
+    fn exact_endpoints_and_formula_guard_preserve_payload() {
+        let mut track = StudyKey {
+            joint: 7,
+            index: 0,
+            points: vec![(0., 0.), (2.125, 2.), (5.5, 4.), (8., 4.)],
+            exprs: vec![None, Some("travel".into())],
+            easings: vec![StudyEasing::Linear, StudyEasing::Step],
+            curves: vec![None, Some("t * 2 mm".into())],
+        };
+        let before = track.clone();
+        assert_eq!(track.set_segment_easing(2.125, 5.5, StudyEasing::EaseOut), Err(SegmentEasingError::FormulaSegment));
+        assert_eq!(track.set_segment_easing(0., 2.125_f64.next_up(), StudyEasing::EaseOut), Err(SegmentEasingError::MissingSegment));
+        assert_eq!(track, before);
+        track.set_segment_easing(0., 2.125, StudyEasing::EaseInOut).unwrap();
+        let mut expected = before.clone();
+        expected.easings[0] = StudyEasing::EaseInOut;
+        assert_eq!(track, expected);
+        track.set_segment_easing(0., 2.125, StudyEasing::Linear).unwrap();
+        assert_eq!(track, before);
     }
 }

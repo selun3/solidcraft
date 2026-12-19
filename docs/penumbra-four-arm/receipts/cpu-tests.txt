@@ -1,0 +1,19 @@
+running 16 tests
+test core::parallel_layout::benchmark_cached_order_packing ... ignored, CPU microbenchmark; run serially with --nocapture
+test core::parallel_layout::benchmark_parallel_packing ... ignored, CPU microbenchmark; run serially with --nocapture
+test core::parallel_layout::benchmark_runtime_preparation ... ignored, CPU microbenchmark; run serially with --nocapture
+test core::parallel_layout::indexed_busy_and_small_fallback ... ok
+test core::parallel_layout::indexed_packing_matches_canonical_permutation_and_current_appearance ... ok
+test core::parallel_layout::parallel_packing_preserves_every_abi_word ... ok
+test core::parallel_layout::runtime_route_exact_and_busy_fallback ... ok
+test core::parallel_layout::tests::benchmark_parallel_layout ... ignored, CPU microbenchmark; run serially with --nocapture
+test core::parallel_layout::tests::exact_reserved_node_counts ... ok
+test core::parallel_layout::tests::parallel_preserves_canonical_layout_and_appearance ... ok
+test core::scanline_layout_tests::default_budget_and_optical_bypass_remain_separate ... ok
+test core::scanline_layout_tests::dense_reuse_and_refit_match_fresh_packing ... ok
+test core::scanline_layout_tests::expanded_cap_does_not_evict_on_oversize ... ok
+test core::threaded_bvh::tests::actual_shader_markers_are_unique ... ok
+test core::threaded_bvh::tests::exact_actual_builder_order_and_pruning ... ok
+test core::threaded_bvh::tests::malformed_tree_falls_back ... ok
+
+test result: ok. 12 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.91s

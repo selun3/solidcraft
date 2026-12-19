@@ -8881,6 +8881,10 @@ impl Document {
             return Err(why);
         }
         let mut d = crate::format::read(s)?;
+        for study in &d.assembly.studies {
+            study.validate_editor_metadata().map_err(|why| DocError::Invalid(why.into()))?;
+        }
+
         d.plugin_data.read_omissions(std::mem::take(&mut d.plugin_data_omissions));
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));

@@ -285,11 +285,18 @@ pub(super) fn persist_editor(app: &mut SolveApp, before: &RenderSetup) -> Result
     Ok(())
 }
 
+/// The workspace's initial sRGB image backplate, not a UI theme token or
+/// a change to the serialized/API default of RenderSetup.
+pub(super) const NEW_SHOT_BACKGROUND: [u8; 3] = [140, 151, 164];
+
 /// A missing setup uses the same transient baseline for initial loading and later model edits.
 /// Existing entries, including a legacy job-less setup, retain their saved interpretation.
 fn saved_or_initial(app: &SolveApp) -> RenderSetup {
     app.session.doc.render.setups.get(&app.render_workspace.view.name).cloned().unwrap_or_else(|| {
         let mut setup = RenderSetup::default();
+        if !app.preferences.render_legacy_image_defaults {
+            setup.background = NEW_SHOT_BACKGROUND;
+        }
         // Only a new, unsaved setup adopts the useful native image route. Discovery is read-only;
         // saved Raster, fixed CPU and legacy job-less setups keep their exact interpretation.
         if !app.preferences.render_legacy_image_defaults && super::image_host(app, ImageMethod::CpuRaytrace).is_ok() {
@@ -305,12 +312,33 @@ fn saved_or_initial(app: &SolveApp) -> RenderSetup {
 /// A setup switch/reload replaces its numeric editor draft, never a completed image or camera.
 pub(super) fn load(app: &mut SolveApp) {
     let persisted = app.session.doc.render.setups.contains_key(&app.render_workspace.view.name);
+    if app.render_workspace.view.clean_name != app.render_workspace.view.name {
+        app.render_workspace.view.explicit_image_method = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.render_workspace.view.explicit_penumbra = false;
+        }
+    }
     let setup = saved_or_initial(app);
     load_values(&mut app.render_workspace.view, setup);
     app.render_workspace.view.dirty = false;
     app.render_workspace.revision = app.session.revision;
     // Keep the explicit Restore Saved Camera action: loading options does not navigate.
     app.render_workspace.view.clean_setup = draft(app).ok();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let view = &mut app.render_workspace.view;
+        if view.automatic_shot.as_ref().is_some_and(|(name, _)| name != &view.name) {
+            view.automatic_shot = None;
+        }
+        if !persisted
+            && !view.explicit_image_method
+            && view.automatic_shot.is_none()
+            && let Some(clean) = &view.clean_setup
+        {
+            view.automatic_shot = Some((view.name.clone(), Box::new(clean.clone())));
+        }
+    }
     app.render_workspace.view.clean_persisted = persisted;
     app.render_workspace.view.clean_name = app.render_workspace.view.name.clone();
     super::light::loaded(app);

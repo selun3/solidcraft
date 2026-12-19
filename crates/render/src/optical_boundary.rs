@@ -6,9 +6,12 @@ use solidcraft_geom::prelude::*;
 fn invalid(message: &str) -> job::JobError {
     job::JobError::new(job::ErrorCode::InvalidScene, message)
 }
+#[doc(hidden)]
+pub const PREDICATE_MAX_COORDINATE: f64 = 1e12;
+
 pub(crate) fn predicate_domain(points: &[Vec3]) -> job::Result<()> {
     let minimum = f64::from_bits((1023 - 128) << 52);
-    if points.iter().flat_map(|p| [p.x, p.y, p.z]).any(|v| !v.is_finite() || v.abs() > 1e12 || (v != 0.0 && v.abs() < minimum)) {
+    if points.iter().flat_map(|p| [p.x, p.y, p.z]).any(|v| !v.is_finite() || v.abs() > PREDICATE_MAX_COORDINATE || (v != 0.0 && v.abs() < minimum)) {
         return Err(invalid("CPU exact glass certificate requires zero or coordinate magnitudes at least 2^-128 mm within the existing world bound"));
     }
     Ok(())

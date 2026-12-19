@@ -1,0 +1,122 @@
+{
+  "en": {
+    "animation.camera.capture": "Capture view",
+    "animation.camera.cut": "Insert cut",
+    "animation.camera.distance": "Distance",
+    "animation.camera.edit": "Camera keys",
+    "animation.camera.frame": "Frame",
+    "animation.camera.inspection": "Inspection view",
+    "animation.camera.name": "Camera key name",
+    "animation.camera.output": "Output camera",
+    "animation.camera.reframe": "Use inspection view",
+    "animation.camera.target": "Target"
+  },
+  "es": {
+    "animation.camera.capture": "Capturar vista",
+    "animation.camera.cut": "Insertar corte",
+    "animation.camera.distance": "Distancia",
+    "animation.camera.edit": "Claves de cámara",
+    "animation.camera.frame": "Fotograma",
+    "animation.camera.inspection": "Vista de inspección",
+    "animation.camera.name": "Nombre de la clave",
+    "animation.camera.output": "Cámara de salida",
+    "animation.camera.reframe": "Usar vista de inspección",
+    "animation.camera.target": "Objetivo"
+  },
+  "ca": {
+    "animation.camera.capture": "Captura la vista",
+    "animation.camera.cut": "Insereix un tall",
+    "animation.camera.distance": "Distància",
+    "animation.camera.edit": "Claus de càmera",
+    "animation.camera.frame": "Fotograma",
+    "animation.camera.inspection": "Vista d'inspecció",
+    "animation.camera.name": "Nom de la clau",
+    "animation.camera.output": "Càmera de sortida",
+    "animation.camera.reframe": "Usa la vista d'inspecció",
+    "animation.camera.target": "Objectiu"
+  },
+  "de": {
+    "animation.camera.capture": "Ansicht erfassen",
+    "animation.camera.cut": "Schnitt einfügen",
+    "animation.camera.distance": "Abstand",
+    "animation.camera.edit": "Kameraschlüssel",
+    "animation.camera.frame": "Einzelbild",
+    "animation.camera.inspection": "Inspektionsansicht",
+    "animation.camera.name": "Schlüsselname",
+    "animation.camera.output": "Ausgabekamera",
+    "animation.camera.reframe": "Inspektionsansicht verwenden",
+    "animation.camera.target": "Ziel"
+  },
+  "ar": {
+    "animation.camera.capture": "التقاط العرض",
+    "animation.camera.cut": "إدراج قطع",
+    "animation.camera.distance": "المسافة",
+    "animation.camera.edit": "مفاتيح الكاميرا",
+    "animation.camera.frame": "الإطار",
+    "animation.camera.inspection": "عرض الفحص",
+    "animation.camera.name": "اسم المفتاح",
+    "animation.camera.output": "كاميرا الإخراج",
+    "animation.camera.reframe": "استخدام عرض الفحص",
+    "animation.camera.target": "الهدف"
+  },
+  "he": {
+    "animation.camera.capture": "לכידת תצוגה",
+    "animation.camera.cut": "הוספת חיתוך",
+    "animation.camera.distance": "מרחק",
+    "animation.camera.edit": "מפתחות מצלמה",
+    "animation.camera.frame": "פריים",
+    "animation.camera.inspection": "תצוגת בדיקה",
+    "animation.camera.name": "שם המפתח",
+    "animation.camera.output": "מצלמת פלט",
+    "animation.camera.reframe": "שימוש בתצוגת בדיקה",
+    "animation.camera.target": "יעד"
+  },
+  "ja": {
+    "animation.camera.capture": "ビューをキャプチャ",
+    "animation.camera.cut": "カットを挿入",
+    "animation.camera.distance": "距離",
+    "animation.camera.edit": "カメラキー",
+    "animation.camera.frame": "フレーム",
+    "animation.camera.inspection": "検査ビュー",
+    "animation.camera.name": "キー名",
+    "animation.camera.output": "出力カメラ",
+    "animation.camera.reframe": "検査ビューを使用",
+    "animation.camera.target": "ターゲット"
+  },
+  "ko": {
+    "animation.camera.capture": "뷰 캡처",
+    "animation.camera.cut": "컷 삽입",
+    "animation.camera.distance": "거리",
+    "animation.camera.edit": "카메라 키",
+    "animation.camera.frame": "프레임",
+    "animation.camera.inspection": "검사 뷰",
+    "animation.camera.name": "키 이름",
+    "animation.camera.output": "출력 카메라",
+    "animation.camera.reframe": "검사 뷰 사용",
+    "animation.camera.target": "대상"
+  },
+  "vi": {
+    "animation.camera.capture": "Chụp góc nhìn",
+    "animation.camera.cut": "Chèn cắt cảnh",
+    "animation.camera.distance": "Khoảng cách",
+    "animation.camera.edit": "Khóa camera",
+    "animation.camera.frame": "Khung hình",
+    "animation.camera.inspection": "Góc nhìn kiểm tra",
+    "animation.camera.name": "Tên khóa",
+    "animation.camera.output": "Camera đầu ra",
+    "animation.camera.reframe": "Dùng góc nhìn kiểm tra",
+    "animation.camera.target": "Mục tiêu"
+  },
+  "zh": {
+    "animation.camera.capture": "捕获视图",
+    "animation.camera.cut": "插入切换",
+    "animation.camera.distance": "距离",
+    "animation.camera.edit": "相机关键帧",
+    "animation.camera.frame": "帧",
+    "animation.camera.inspection": "检查视图",
+    "animation.camera.name": "关键帧名称",
+    "animation.camera.output": "输出相机",
+    "animation.camera.reframe": "使用检查视图",
+    "animation.camera.target": "目标"
+  }
+}

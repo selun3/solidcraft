@@ -36,6 +36,9 @@ mod compare;
 #[path = "render_workspace_cpu.rs"]
 mod cpu;
 
+#[path = "render_workspace_failure.rs"]
+mod failure;
+
 #[path = "render_workspace_hdr.rs"]
 mod hdr;
 
@@ -152,7 +155,7 @@ pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
     penumbra_host: PathHost,
     #[cfg(not(target_arch = "wasm32"))]
-    penumbra_manual: bool,
+    penumbra_crashed_setup: Option<String>,
     /// How long the last path tracer setup took, in seconds, per viewport adapter
     /// ([`adapter_key`]); kept in the preferences to estimate the next one.
     pub setup_seconds: std::collections::BTreeMap<String, f64>,
@@ -193,6 +196,7 @@ pub struct State {
     product_cache: ProductCache,
     scene: Option<ProductScene>,
     scene_error: Option<String>,
+    preview_stage_error: Option<String>,
     preview_upload_bytes: Option<usize>,
     image: Option<(solidcraft_engine::render::job::JobId, Result<egui::TextureHandle, String>)>,
     image_info: Option<solidcraft_engine::render::job::FrameInfo>,
@@ -441,6 +445,8 @@ pub struct ViewState {
     draft: RenderSetup,
     dirty: bool,
     live_paused: bool,
+    // Apply the saved default once; explicit job actions and tab restoration win.
+    live_preview_initialized: bool,
     /// Product framing retained across Design/Render visits, never a saved setting.
     pub(crate) render_camera: Option<Camera>,
     /// The working framing belongs to this view; authored shots and results stay shared.
@@ -448,6 +454,14 @@ pub struct ViewState {
     framings: std::collections::BTreeMap<u64, ViewFraming>,
     /// The CPU sampling choice was initialised or explicitly selected in this draft.
     cpu_sampling_initialized: bool,
+    /// An explicit method choice also counts when it equals the opening method.
+    explicit_image_method: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    explicit_penumbra: bool,
+    paused_render_source: Option<ribbon::PausedSource>,
+    /// The supported numerical baseline of a genuinely new shot in this document session.
+    #[cfg(not(target_arch = "wasm32"))]
+    automatic_shot: Option<(String, Box<RenderSetup>)>,
     clean_setup: Option<RenderSetup>,
     /// Whether the clean baseline existed in the design, distinguishing Undo removal from
     /// an unsaved initial choice that must survive preference or host changes.
@@ -459,6 +473,8 @@ pub struct ViewState {
     follow_job: bool,
     /// Only a UI Render action that opened the viewer may automatically return to live.
     auto_result_job: Option<AutoResultJob>,
+    explicit_failure_watch: Option<failure::Watch>,
+    failure_notice: Option<failure::Notice>,
     compare: Option<compare::View>,
     transparent: bool,
     method: ImageMethod,
@@ -577,11 +593,18 @@ impl Default for ViewState {
             object_query: String::new(),
             draft: RenderSetup::default(),
             dirty: false,
-            live_paused: false,
+            live_paused: true,
+            live_preview_initialized: false,
             render_camera: None,
             framing_view: None,
             framings: Default::default(),
             cpu_sampling_initialized: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            explicit_penumbra: false,
+            paused_render_source: None,
+            explicit_image_method: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            automatic_shot: None,
             clean_setup: None,
             clean_persisted: false,
             clean_name: "Studio".into(),
@@ -590,6 +613,8 @@ impl Default for ViewState {
             retained: Vec::new(),
             follow_job: true,
             auto_result_job: None,
+            explicit_failure_watch: None,
+            failure_notice: None,
             compare: None,
             transparent: false,
             method: ImageMethod::Raster,
@@ -626,7 +651,7 @@ impl Default for State {
             #[cfg(not(target_arch = "wasm32"))]
             penumbra_host: PathHost::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            penumbra_manual: false,
+            penumbra_crashed_setup: None,
             pending_setup: None,
             setup_seconds: Default::default(),
             setup_key: None,
@@ -652,6 +677,7 @@ impl Default for State {
             product_cache: ProductCache::default(),
             scene: None,
             scene_error: None,
+            preview_stage_error: None,
             preview_upload_bytes: None,
             image: None,
             image_info: None,
@@ -689,6 +715,7 @@ impl State {
         if let Some(key) = &self.crashed_setup {
             log::warn!("the last GPU path tracer setup on {key} did not finish: the app stopped during it");
         }
+        self.penumbra_crashed_setup = path.as_deref().and_then(penumbra::setup_marker_path).as_deref().and_then(marker_adapter);
         self.setup_marker = path;
     }
 
@@ -804,6 +831,8 @@ pub(crate) fn retry_crashed_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// The app is closing normally: a setup still running did not stop it, and a GPU path render
 /// still running, or just cancelled, ends before the GPU is torn down.
 pub fn close(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra::close_setup(&app.render_workspace);
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
         app.render_workspace.clear_setup_marker();
     }
@@ -954,6 +983,12 @@ pub(crate) fn comparison_active(app: &SolveApp) -> bool {
     active(app) && app.render_workspace.view.compare.is_some()
 }
 
+/// Escape belongs to the transient Render canvas operation before ordinary
+/// selection clearing. Neither cancellation edits the saved document.
+pub(crate) fn cancel_canvas_tool(app: &mut SolveApp) -> bool {
+    (active(app) && light::cancel_aim(app)) || assign::cancel(app)
+}
+
 pub(crate) fn fit_result(app: &mut SolveApp) {
     app.render_workspace.view.result_scale = ResultScale::Fit;
     app.render_workspace.view.result_domain = None;
@@ -1067,6 +1102,7 @@ pub fn sync_backend(app: &mut SolveApp) {
 /// Cooperative work belongs to the frame loop, never to a status/control request. Keep
 /// scheduling frames even after leaving Render so a browser job can finish in Design.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    crate::animation_video::tick(app, ctx);
     library::poll_import(app, ctx);
     if let Some(text) = app.render_workspace.clipboard_text.take() {
         ctx.copy_text(text);
@@ -1102,9 +1138,14 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         cache_render_images(app, ctx);
     }
     prepare::tick(app, ctx);
+    failure::poll(app, ctx);
     if active(app) || tiled(app) || !app.view_windows.has_render() {
         tick_live(app, ctx);
     }
+}
+
+pub(crate) fn show_failure(app: &mut SolveApp, ctx: &egui::Context) {
+    failure::show(app, ctx);
 }
 
 pub(crate) fn tick_live(app: &mut SolveApp, ctx: &egui::Context) {
@@ -1143,6 +1184,8 @@ pub fn reset_document(app: &mut SolveApp) {
     let path_host = std::mem::take(&mut app.render_workspace.path_host);
     #[cfg(not(target_arch = "wasm32"))]
     let penumbra_host = std::mem::take(&mut app.render_workspace.penumbra_host);
+    #[cfg(not(target_arch = "wasm32"))]
+    let penumbra_crashed_setup = app.render_workspace.penumbra_crashed_setup.take();
     let setup_seconds = std::mem::take(&mut app.render_workspace.setup_seconds);
     let setup_key = app.render_workspace.setup_key.take();
     let pending_setup = app.render_workspace.pending_setup.take();
@@ -1158,6 +1201,7 @@ pub fn reset_document(app: &mut SolveApp) {
     {
         // The running-setup marker is the application's, like the setup itself.
         app.render_workspace.penumbra_host = penumbra_host;
+        app.render_workspace.penumbra_crashed_setup = penumbra_crashed_setup;
         app.render_workspace.setup_marker = setup_marker;
         app.render_workspace.crashed_setup = crashed_setup;
     }
@@ -1184,6 +1228,7 @@ pub fn invalidate_scene(app: &mut SolveApp) {
     app.render_workspace.scene_sources = None;
     app.render_workspace.scene = None;
     app.render_workspace.scene_error = None;
+    app.render_workspace.preview_stage_error = None;
     app.render_workspace.preview_upload_bytes = None;
     app.render_workspace.key = None;
     if let Ok(mut slot) = app.render_workspace.slot.lock() {
@@ -1195,6 +1240,19 @@ pub fn invalidate_scene(app: &mut SolveApp) {
 /// no work, and a running one does not hold the Render workspace closed (#14993).
 const LOOK_ONLY_TOOLS: &[&str] =
     &["inspect.center_of_mass", "inspect.continuity", "inspect.control_net", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
+
+impl ViewState {
+    fn initialize_live_preview(&mut self, automatic: bool) {
+        if !self.live_preview_initialized {
+            self.set_live_preview_paused(!automatic);
+        }
+    }
+
+    fn set_live_preview_paused(&mut self, paused: bool) {
+        self.live_paused = paused;
+        self.live_preview_initialized = true;
+    }
+}
 
 /// Whether the Render workspace can be entered now: no sketch, dialog or file load is open and
 /// no tool is running, except a look-only Inspect tool, which [`enter`] ends as Esc does.
@@ -1274,6 +1332,7 @@ pub fn enter(app: &mut SolveApp, render: bool) -> Result<(), String> {
         if wants_path_host(app) {
             app.render_workspace.start_deferred_path_host();
         }
+        app.render_workspace.view.initialize_live_preview(app.preferences.render_automatic_live_preview);
     } else {
         app.render_workspace.displayed.clear();
         assign::stop(app);
@@ -1373,6 +1432,9 @@ fn apply_stage(app: &mut SolveApp, key: &str, reveal: bool) {
         "output" => Stage::Output,
         _ => return,
     };
+    if stage != Stage::Light {
+        light::cancel_aim(app);
+    }
     app.render_workspace.view.stage = stage;
     if reveal {
         reveal_inspector(app);
@@ -1435,8 +1497,6 @@ pub(crate) fn job_busy(app: &SolveApp) -> bool {
 }
 pub(crate) fn output_stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     inspector::stage_tools(app, ui);
-    #[cfg(not(target_arch = "wasm32"))]
-    penumbra::controls(app, ui);
 }
 
 pub(crate) fn job_ready(app: &SolveApp, id: &str) -> Result<(), String> {
@@ -1556,6 +1616,15 @@ fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
         return Err(tr!(app, "render.image_scene_stale").to_string());
     }
     image_request(app)
+}
+
+/// Only an ordinary single-shot Check / Render can use the new-shot default.
+fn single_image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(request) = penumbra::selected_request(app).or_else(|| penumbra::automatic_request(app)) {
+        return request;
+    }
+    image_params(app)
 }
 
 /// Pure request construction is shared with offline setup editing; host checks stay above.
@@ -1706,6 +1775,10 @@ fn switch_volume_method(app: &mut SolveApp, method: ImageMethod, enable_indirect
 }
 
 fn select_image_method(app: &mut SolveApp, method: ImageMethod) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.render_workspace.view.explicit_penumbra = false;
+    }
     if method != app.render_workspace.view.method
         && method != ImageMethod::Raster
         && app.render_workspace.view.method != ImageMethod::Raster
@@ -1721,6 +1794,7 @@ fn select_image_method(app: &mut SolveApp, method: ImageMethod) {
         }
         return;
     }
+    app.render_workspace.view.explicit_image_method = true;
     app.render_workspace.view.method = method;
     if method == ImageMethod::CpuRaytrace && !app.render_workspace.view.cpu_sampling_initialized {
         let options = &mut app.render_workspace.view.raytrace;
@@ -1753,10 +1827,36 @@ fn method_selector(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn method_dropdown(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
     let current = app.render_workspace.view.method;
     let label = app.tr_by_id(current.label()).to_string();
+    #[cfg(not(target_arch = "wasm32"))]
+    let label = if app.render_workspace.view.explicit_penumbra { "Penumbra".into() } else { penumbra::automatic_label(app).unwrap_or(label) };
     let bounded =
         celestial_switch_active(app) || app.render_workspace.view.studio.volume.is_some() || app.render_workspace.view.studio.caustics.is_some();
     let width = ui.available_width().min(solidcraft_theme::Tokens::get().form_card_width);
     let choices = |ui: &mut egui::Ui| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if penumbra::enabled() || penumbra::automatic_label(app).is_some() || app.render_workspace.view.explicit_penumbra {
+            let option = crate::ui_kit::list_picker(ui, "render:method-penumbra", "Penumbra", penumbra::selected(app));
+            crate::scenario::publish_handle("render:method-penumbra", option.rect.center());
+            if option.clicked() {
+                let v = &mut app.render_workspace.view;
+                // The explicit renderer is a launch choice, not a legacy
+                // method conversion or a rewrite of the saved shot.
+                v.explicit_image_method = false;
+                v.explicit_penumbra = true;
+                ui.close();
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if penumbra::offer_setup_retry(app) {
+            let retry = crate::ui_kit::button(ui, tr!(app, "render.gpu_path_retry"), crate::ui_kit::Button::Normal)
+                .backing_on_hover_text(tr!(app, "render.gpu_path_crashed"));
+            crate::scenario::publish_handle("render:penumbra-retry", retry.rect.center());
+            if retry.clicked() {
+                penumbra::retry_setup(app);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+        }
         for (method, handle) in [
             (ImageMethod::Raster, "render:method-raster"),
             (ImageMethod::CpuRaytrace, "render:method-cpu"),
@@ -1764,7 +1864,12 @@ fn method_dropdown(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
         ] {
             let capability = image_host(app, method).map(|_| ());
             let label = app.tr_by_id(method.label()).to_string();
-            let response = crate::ui_kit::list_picker(ui, handle, &label, method == current);
+            let mut selected = method == current;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                selected &= !penumbra::selected(app);
+            }
+            let response = crate::ui_kit::list_picker(ui, handle, &label, selected);
             crate::scenario::publish_handle(handle, response.rect.center());
             if response.clicked() {
                 select_image_method(app, method);
@@ -2410,6 +2515,7 @@ fn remember_displayed_job(app: &mut SolveApp, preserve_view: bool) {
 }
 
 fn cache_render_images(app: &mut SolveApp, ctx: &egui::Context) {
+    ribbon::discard_paused_on_source_change(app, ctx);
     let preserve_view = app.render_workspace.preview_image.as_ref().is_some_and(|preview| {
         app.render_workspace.view.result_job == Some(preview.info.frame.job) && app.render_workspace.view.job == Some(preview.info.frame.job)
     });
@@ -3010,6 +3116,14 @@ fn preview_signature(app: &mut SolveApp) -> (u64, usize, u64) {
     let v = &app.session.visibility;
     (&v.hidden_bodies, &v.hidden_occurrences, &v.hidden_folders, app.session.sketching_view, crate::sketch_view::active_sketch(app))
         .hash(&mut visibility);
+    let stage = &app.render_workspace.view.draft.stage;
+    stage.len().hash(&mut visibility);
+    for panel in stage.iter() {
+        panel.id.hash(&mut visibility);
+        for value in panel.center_mm.into_iter().chain(panel.half_u_mm).chain(panel.half_v_mm).chain(panel.reflectance_linear) {
+            value.to_bits().hash(&mut visibility);
+        }
+    }
     let (doc, world) = (app.session.doc.clone(), crate::open_meshing::session_world(&app.session));
     let signature = (Arc::as_ptr(&doc) as usize as u64, Arc::as_ptr(&world) as usize, visibility.finish());
     app.render_workspace.scene_sources = Some((doc, world));
@@ -3025,6 +3139,16 @@ pub(super) fn adaptive_preview_label(_app: &SolveApp, progress: solidcraft_engin
         },
         &[("current", &progress.completed.to_string()), ("target", &progress.target.to_string())],
     )
+}
+
+/// Reuse the final renderer's passive stage capture. These are render-only
+/// meshes, never modelling bodies or selectable CAD geometry. On clearance
+/// refusal keep the subject visible so the user can repair the stage.
+fn preview_stage(scene: &mut ProductScene, stage: &solidcraft_engine::render::stage::Stage) -> Option<String> {
+    if scene.bounds.is_empty() || stage.is_empty() {
+        return None;
+    }
+    stage.append_to(scene, &solidcraft_engine::render::job::CancelToken::default()).err().map(|error| error.to_string())
 }
 
 impl State {
@@ -3772,6 +3896,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     focus_view_framing(app, painted);
     app.render_workspace.result_navigation = None;
     if app.render_workspace.view.compare.is_some() {
+        light::cancel_aim(app);
         app.render_workspace.view.environment_ring = environment::RingView::default();
         assign::stop(app);
         compare::show(app, ui);
@@ -3781,6 +3906,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         return;
     }
     if app.render_workspace.view.result {
+        light::cancel_aim(app);
         app.render_workspace.view.environment_ring = environment::RingView::default();
         assign::stop(app);
         show_result(app, ui);
@@ -3843,7 +3969,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         if !(hover_frozen && image_inside) {
             app.viewport.hover = candidate.as_ref().map(|(hit, _)| hit.clone());
         }
-        let assigning = assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
+        let aiming = light::aim_input(app, ui, &response, &hits, image_inside && !navigating && geometry_current);
+        let assigning = aiming || assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
         if !assigning && image_inside && !navigating {
             assign::hover_tooltip(app, &response, candidate.as_ref());
         }
@@ -3854,7 +3981,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             );
             crate::viewport::select(app, candidate.as_ref().map(|(_, sel)| sel.clone()), add, toggle);
         }
-        if response.secondary_clicked()
+        if !aiming
+            && response.secondary_clicked()
             && let Some((crate::viewport::Hit::Face { body, .. }, _)) = &candidate
         {
             if let Some(candidate) = &candidate {
@@ -3896,6 +4024,35 @@ fn product_projection(camera: Camera, radius: f64, canvas: egui::Rect, image: Op
     solidcraft_viewport::Mat4([[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [tx, ty, 0.0, 1.0]]).mul(&projection)
 }
 
+/// A bounded screen-space mesh samples the same linear-display backdrop as
+/// final presentation. It is not geometry, illumination or an HDR environment.
+fn camera_backdrop_mesh(rect: egui::Rect, backdrop: solidcraft_engine::render::job::finishing::Backdrop) -> egui::Mesh {
+    use solidcraft_engine::render::job::finishing::BackdropMode;
+    const STEPS: u32 = 32;
+    let (nx, ny) = match backdrop.mode {
+        BackdropMode::Vertical => (1, STEPS),
+        BackdropMode::Horizontal => (STEPS, 1),
+        BackdropMode::Radial => (STEPS, STEPS),
+    };
+    let mut mesh = egui::Mesh::default();
+    for y in 0..=ny {
+        for x in 0..=nx {
+            let (u, v) = (f64::from(x) / f64::from(nx), f64::from(y) / f64::from(ny));
+            let [r, g, b] = backdrop.color([u, v]).map(solidcraft_color::srgb::encode8);
+            mesh.colored_vertex(
+                egui::pos2(rect.left() + rect.width() * u as f32, rect.top() + rect.height() * v as f32),
+                egui::Color32::from_rgb(r, g, b),
+            );
+            if x < nx && y < ny {
+                let i = y * (nx + 1) + x;
+                mesh.add_triangle(i, i + 1, i + nx + 2);
+                mesh.add_triangle(i, i + nx + 2, i + nx + 1);
+            }
+        }
+    }
+    mesh
+}
+
 fn paint_product(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, camera: Camera, image: Option<egui::Rect>) {
     paint_product_kind(app, ui, rect, camera, image, false);
 }
@@ -3912,6 +4069,13 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             background.viewport_middle,
             background.viewport_bottom,
         );
+        let view = &app.render_workspace.view;
+        if view.studio.backdrop_enabled && !view.transparent && view.method != ImageMethod::Raster && view.studio.backdrop.validate().is_ok() {
+            let image = image.unwrap_or(rect);
+            if image.is_positive() && image.is_finite() {
+                ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(camera_backdrop_mesh(image, view.studio.backdrop)));
+            }
+        }
     }
     let result = (|| -> Result<(), String> {
         if app.viewport.gpu.is_none() {
@@ -3951,12 +4115,22 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let signature = (doc, world, visibility ^ assign::preview_key(app), budget);
         let preview = assign::preview(app);
         let previous_key = app.render_workspace.key;
-        app.render_workspace.prepare_preview(signature, || {
+        let mut stage_error = None;
+        let stage = app.render_workspace.view.draft.stage.clone();
+        let prepared = app.render_workspace.prepare_preview(signature, || {
             let mut scene = solidcraft_engine::product_scene::extract(&app.session).map_err(|error| error.to_string())?;
             assign::preview_scene(&mut scene, preview.as_ref())?;
+            stage_error = Some(preview_stage(&mut scene, &stage));
             let placements = solidcraft_engine::product_scene::placements(&app.session, &scene);
             Ok((scene, placements))
-        })?;
+        });
+        if let Some(error) = stage_error {
+            if let Some(message) = &error {
+                app.set_status(message.clone(), true);
+            }
+            app.render_workspace.preview_stage_error = error;
+        }
+        prepared?;
         if app.render_workspace.key != previous_key {
             ui.ctx().request_repaint();
         }
@@ -4198,7 +4372,7 @@ pub(crate) fn show_shader_preparation(app: &mut SolveApp, ctx: &egui::Context) -
         return false;
     };
     let Ok(status) = handle.status() else { return false };
-    if status.progress.phase != Phase::Preparing || status.resolved.executor.as_str() != "gpu-path" {
+    if status.progress.phase != Phase::Preparing || status.pause_requested || status.resolved.executor.as_str() != "gpu-path" {
         return false;
     }
     let mut cancel = false;
@@ -4221,6 +4395,22 @@ pub(crate) fn show_shader_preparation(app: &mut SolveApp, ctx: &egui::Context) -
     true
 }
 
+/// A phase describes work, while pause acknowledgement describes whether it is
+/// actually parked. Never infer a pause from an unchanged sample count.
+fn progress_phase_key(phase: solidcraft_engine::render::job::Phase, pause_requested: bool, paused: bool) -> Option<&'static str> {
+    use solidcraft_engine::render::job::Phase;
+    match phase {
+        Phase::Cancelled | Phase::Completed | Phase::Failed => None,
+        Phase::Cancelling => Some("render.image_cancelling"),
+        _ if paused => Some("render.image_paused"),
+        _ if pause_requested => Some("render.image_pausing"),
+        Phase::Queued => Some("render.image_queued"),
+        Phase::Preparing => Some("render.image_preparing"),
+        Phase::Running => Some("render.image_running"),
+        Phase::Encoding => Some("render.image_encoding"),
+    }
+}
+
 /// `key` names the row's scenario handles (`ui_kit::progress_action`).
 pub(crate) fn progress_pill(app: &mut SolveApp, ui: &mut egui::Ui, key: &str) -> bool {
     if prepare::progress(app, ui) {
@@ -4241,19 +4431,24 @@ pub(crate) fn progress_pill(app: &mut SolveApp, ui: &mut egui::Ui, key: &str) ->
     let Some(job) = app.render_workspace.view.job else {
         return false;
     };
-    let Ok(status) = app.session.execute("render.status", &json!({"job":job})) else {
+    let Ok(handle) = app.session.render_job_handle(job) else {
         return false;
     };
-    let phase = status["progress"]["phase"].as_str().unwrap_or("unknown");
-    if !matches!(phase, "queued" | "preparing" | "running" | "encoding" | "cancelling") {
+    let Ok(status) = handle.status() else {
         return false;
-    }
-    let done = status["progress"]["done"].as_u64().unwrap_or(0);
-    let total = status["progress"]["total"].as_u64().unwrap_or(1).max(1);
-    let fraction = (done as f64 / total as f64).clamp(0.0, 1.0) as f32;
-    let phase_key = format!("render.image_{phase}");
+    };
+    let Some(phase_key) = progress_phase_key(status.progress.phase, status.pause_requested, status.paused) else {
+        return false;
+    };
+    let fraction = (status.progress.done as f64 / status.progress.total.max(1) as f64).clamp(0.0, 1.0) as f32;
     let name = app.render_workspace.view.job_shot.as_ref().unwrap_or(&app.render_workspace.view.name).clone();
-    let message = format!("· {} · {:.0}%", app.tr_by_id(&phase_key), fraction * 100.0);
+    let label = app.tr_by_id(phase_key);
+    // Preparation and queueing do not have a meaningful image completion ratio.
+    let message = if status.progress.phase == solidcraft_engine::render::job::Phase::Running && status.progress.total != 0 {
+        format!("· {label} · {:.0}%", fraction * 100.0)
+    } else {
+        format!("· {label}")
+    };
     let cancel = crate::ui_kit::progress_action(ui, key, &name, &message, fraction, app.tr_label("Cancel"));
     crate::scenario::publish_target("render:progress-cancel", cancel.rect);
     if cancel.clicked() {
@@ -4301,4 +4496,39 @@ pub(crate) fn ribbon_starts(id: &str) -> bool {
 
 pub(crate) fn start_interactive(app: &mut SolveApp, id: &str) -> bool {
     assign::start(app, id) || ribbon::start(app, id)
+}
+
+/// Video uses the same native host as still images, never a CAD fallback.
+pub(crate) fn animation_video_available(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        penumbra::enabled() && !app.render_workspace.setup_crashed()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
+
+pub(crate) fn request_animation_video_host(app: &mut SolveApp) -> Result<ImageHost, &'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        penumbra::request_video(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        Err("render.gpu_unavailable")
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn animation_video_host_not_started(app: &SolveApp) -> bool {
+    matches!(&app.render_workspace.penumbra_host, PathHost::NotStarted)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn animation_video_new_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
+    penumbra::make_host()
 }

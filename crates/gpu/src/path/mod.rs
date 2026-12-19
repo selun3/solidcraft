@@ -26,6 +26,7 @@ mod dispatch;
 mod image_pages;
 mod media_hierarchy;
 mod photons;
+mod primary_media;
 mod scene;
 #[cfg(test)]
 mod tests;
@@ -233,6 +234,7 @@ struct Context {
     // The same two with the indirect clamp compiled in, built by the first clamped job needing one.
     clamped_glass: std::sync::OnceLock<GlassPipelines>,
     clamped_photon_glass: std::sync::OnceLock<GlassPipelines>,
+    certified_glass: [std::sync::OnceLock<GlassPipelines>; 2],
     // Single-entry immutable geometry + BVH preparation cache, evicted on mismatch, error, or device loss.
     scene_cache: Arc<std::sync::Mutex<scene::PreparedSceneCache<PreparedScene>>>,
     layout: wgpu::BindGroupLayout,
@@ -453,6 +455,7 @@ impl Executor {
             photon_glass: std::sync::OnceLock::new(),
             clamped_glass: std::sync::OnceLock::new(),
             clamped_photon_glass: std::sync::OnceLock::new(),
+            certified_glass: Default::default(),
             scene_cache,
             warm,
             scene_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
@@ -479,6 +482,7 @@ fn needs_glass_lighting(scene: &ProductScene) -> bool {
 
 #[derive(Clone)]
 struct GlassPipelines {
+    primary_media: Option<wgpu::ComputePipeline>,
     camera: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
 }
@@ -495,51 +499,75 @@ fn glass_tile_bytes(scene: &ProductScene, request: &ImageRequest) -> u64 {
     }
 }
 
-fn glass_pipeline(context: &Context, layout: &wgpu::BindGroupLayout, caustics: bool, clamp: bool, cancel: &CancelToken) -> Result<GlassPipelines> {
+fn glass_pipeline(
+    context: &Context,
+    layout: &wgpu::BindGroupLayout,
+    caustics: bool,
+    clamp: bool,
+    nested_media: bool,
+    cancel: &CancelToken,
+) -> Result<GlassPipelines> {
     cancel.check()?;
-    let slot = match (caustics, clamp) {
-        (false, false) => &context.glass,
-        (true, false) => &context.photon_glass,
-        (false, true) => &context.clamped_glass,
-        (true, true) => &context.clamped_photon_glass,
+    let primary_media = caustics && nested_media;
+    let slot = match (caustics, clamp, primary_media) {
+        (false, false, _) => &context.glass,
+        (true, false, false) => &context.photon_glass,
+        (false, true, _) => &context.clamped_glass,
+        (true, true, false) => &context.clamped_photon_glass,
+        (true, clamp, true) => &context.certified_glass[usize::from(clamp)],
     };
     if let Some(pipeline) = slot.get() {
         return Ok(pipeline.clone());
     }
     let source = if caustics { std::borrow::Cow::Owned(photons::shader_source()?) } else { std::borrow::Cow::Borrowed(SHADER) };
+    // Do not add source text or an override to an unaffected program: equivalent
+    // WGSL restructures have changed unrelated optical output on native RADV.
+    let certified_source = primary_media.then(|| primary_media::certified_shader(&source)).transpose()?;
     let compiling = one_compile_at_a_time();
     cancel.check()?;
     let device = &context.device;
     let scopes = scopes(device);
     let module = device
         .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu-path optical hard lights"), source: wgpu::ShaderSource::Wgsl(source) });
+    let certified_module = certified_source.map(|source| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu-path certified nested photon optics"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
+    });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("gpu-path optical hard lights"),
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
     let mut constants = vec![("GLASS_DELTA_LIGHTS", 1.0), ("OPAQUE_SCENE", 0.0), ("HAS_TEXTURES", 1.0)];
+
     if clamp {
         constants.extend_from_slice(CLAMP_INDIRECT);
     }
-    let pipeline = |entry| {
+    let pipeline = |module, entry| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("gpu-path optical hard lights"),
             layout: Some(&pipeline_layout),
-            module: &module,
+            module,
             entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
             cache: None,
         })
     };
-    let camera = pipeline("main");
+    let camera = pipeline(certified_module.as_ref().unwrap_or(&module), "main");
     checked(scopes)?;
     cancel.check()?;
-    let resolve = checked_creation(device, || Ok(pipeline("optical_resolve")))?;
-    let pipelines = GlassPipelines { camera, resolve };
+    let resolve = checked_creation(device, || Ok(pipeline(&module, "optical_resolve")))?;
+    let primary_media =
+        certified_module.as_ref().map(|module| checked_creation(device, || Ok(pipeline(module, "primary_media_certificate")))).transpose()?;
+    let pipelines = GlassPipelines { primary_media, camera, resolve };
     cancel.check()?;
     drop(compiling);
     let placeholder = placeholder_bind(device, layout, if caustics { 8 } else { 7 })?;
+    if let Some(primary_media) = &pipelines.primary_media {
+        warm_up(device, &context.queue, primary_media, &placeholder, &context.healthy)?;
+    }
     warm_up(device, &context.queue, &pipelines.camera, &placeholder, &context.healthy)?;
     cancel.check()?;
     warm_up(device, &context.queue, &pipelines.resolve, &placeholder, &context.healthy)?;
@@ -1104,6 +1132,7 @@ struct Task {
     bind: wgpu::BindGroup,
     render_pipeline: wgpu::ComputePipeline,
     optical_resolve: Option<wgpu::ComputePipeline>,
+    primary_media: Option<wgpu::ComputePipeline>,
     photons: Option<photons::Resources>,
     denoiser: Option<denoise::Resources>,
     denoise_diagnostics: Option<solidcraft_render::job::DenoiseDiagnostics>,
@@ -1226,6 +1255,7 @@ impl Task {
                 photons.as_ref().map_or(&context.layout, |resources| &resources.layout),
                 photons.is_some(),
                 clamp,
+                options.nested_media,
                 &cancel,
             )?)
         } else {
@@ -1238,6 +1268,7 @@ impl Task {
         } else {
             context.prepare_scene_pipeline(opaque_scene, has_textures, clamp, &cancel)?.clone()
         };
+        let primary_media = optical_pipelines.as_ref().and_then(|p| p.primary_media.clone());
         let optical_resolve = optical_pipelines.map(|pipelines| pipelines.resolve);
         cancel.check()?;
         let cache_hit = cached_scene.is_some();
@@ -1391,6 +1422,7 @@ impl Task {
             bind,
             render_pipeline,
             optical_resolve,
+            primary_media,
             photons,
             denoiser,
             denoise_diagnostics: None,
@@ -1627,6 +1659,13 @@ impl Task {
         let scoped = !self.validated_pages.get(page_index).copied().unwrap_or(false);
         let scopes = scoped.then(|| scopes(&context.device));
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path tile") });
+        if let Some(primary_media) = &self.primary_media {
+            let mut pass =
+                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path primary medium certificate"), timestamp_writes: None });
+            pass.set_pipeline(primary_media);
+            pass.set_bind_group(0, &page.bind, &[]);
+            pass.dispatch_workgroups(count.div_ceil(PATH_WORKGROUP_SIZE), 1, 1);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path tile"), timestamp_writes: None });
             pass.set_pipeline(&self.render_pipeline);

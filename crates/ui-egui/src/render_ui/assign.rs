@@ -112,7 +112,9 @@ fn apply(app: &mut SolveApp, look: &Value, targets: Value) -> Result<(), String>
 pub(crate) fn arm(app: &mut SolveApp, look: Value) -> Result<(), String> {
     let look = app.run("appearance.paint", look)?["look"].clone();
     app.tool = None;
-    app.render_workspace.view.result = false;
+    if super::result_active(app) || super::comparison_active(app) {
+        app.run("render.result.view", json!({"view":"model"}))?;
+    }
     app.render_workspace.view.assign.look = Some(look);
     app.render_workspace.view.assign.painting = true;
     app.render_workspace.view.assign.sampling = false;
@@ -184,6 +186,9 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) -> bool {
             arm(app, look)
         } else if id == "appearance.pick_up" {
             app.run(id, json!({}))?;
+            if super::result_active(app) || super::comparison_active(app) {
+                app.run("render.result.view", json!({"view":"model"}))?;
+            }
             stop(app);
             app.tool = None;
             app.render_workspace.view.assign.sampling = true;

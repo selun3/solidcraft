@@ -1,0 +1,11 @@
+{
+  "en": {
+    "animation.selection.marquee_hint": "Shift-drag to select keys in an area. Also hold Ctrl or Command to add to the selection."
+  },
+  "es": {
+    "animation.selection.marquee_hint": "Arrastra con Mayús para seleccionar claves en un área. Mantén también Ctrl o Comando para añadirlas a la selección."
+  },
+  "ca": {
+    "animation.selection.marquee_hint": "Arrossega amb Maj per seleccionar claus dins una àrea. Mantén també Ctrl o Ordre per afegir-les a la selecció."
+  }
+}

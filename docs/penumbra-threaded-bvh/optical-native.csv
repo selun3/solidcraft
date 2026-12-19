@@ -1,0 +1,5 @@
+example,arm,pass,output_files,wall_s,peak_child_rss_kib
+penumbra_crossing_contact,A,True,32,0.751465,73748
+penumbra_crossing_contact,B,True,32,0.751071,70112
+penumbra_absorbing_contact,A,True,12,0.501139,59564
+penumbra_absorbing_contact,B,True,12,0.500810,59188

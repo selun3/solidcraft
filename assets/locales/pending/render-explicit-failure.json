@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "render.failure.capacity_help": "إذا كانت المشكلة في ذاكرة الصورة، فخفّض الدقة في التصيير ← الإعداد السريع. قد لا يفيد ذلك إذا كان الحد متعلقًا بالهندسة.",
+    "render.failure.no_detail": "توقف التصيير دون الإبلاغ عن السبب."
+  },
+  "ca": {
+    "render.failure.capacity_help": "Si falta memòria per a la imatge, baixa la resolució a Render → Configuració ràpida. Si el límit és de geometria, reduir la resolució pot no ajudar.",
+    "render.failure.no_detail": "El render s’ha aturat sense indicar-ne el motiu."
+  },
+  "de": {
+    "render.failure.capacity_help": "Verringern Sie bei einem Bildspeicherproblem die Auflösung in Rendern → Schnelleinrichtung. Bei Geometriegrenzen hilft eine kleinere Auflösung möglicherweise nicht.",
+    "render.failure.no_detail": "Das Rendern wurde ohne Angabe eines Grundes beendet."
+  },
+  "en": {
+    "render.failure.capacity_help": "Lower the resolution in Render → Quick Setup if this is an image memory issue. For geometry limits, a smaller image may not help.",
+    "render.failure.no_detail": "The render stopped without reporting a reason."
+  },
+  "es": {
+    "render.failure.capacity_help": "Si falta memoria para la imagen, baja la resolución en Render → Configuración rápida. Si el límite es de geometría, reducir la resolución puede no ayudar.",
+    "render.failure.no_detail": "El render se detuvo sin indicar el motivo."
+  },
+  "he": {
+    "render.failure.capacity_help": "אם הבעיה היא בזיכרון התמונה, הקטינו את הרזולוציה בעיבוד ← הגדרה מהירה. במקרה של מגבלת גאומטריה, הקטנת הרזולוציה עשויה שלא לעזור.",
+    "render.failure.no_detail": "העיבוד הופסק ללא דיווח על הסיבה."
+  },
+  "ja": {
+    "render.failure.capacity_help": "画像メモリの問題であれば、レンダー → クイック設定で解像度を下げてください。ジオメトリの上限が原因の場合、解像度を下げても改善しないことがあります。",
+    "render.failure.no_detail": "理由が報告されないままレンダリングが停止しました。"
+  },
+  "ko": {
+    "render.failure.capacity_help": "이미지 메모리 문제라면 렌더 → 빠른 설정에서 해상도를 낮추세요. 형상 제한이 원인이라면 해상도를 낮춰도 도움이 되지 않을 수 있습니다.",
+    "render.failure.no_detail": "렌더링이 이유를 보고하지 않고 중단되었습니다."
+  },
+  "vi": {
+    "render.failure.capacity_help": "Nếu vấn đề liên quan đến bộ nhớ hình ảnh, hãy giảm độ phân giải trong Kết xuất → Thiết lập nhanh. Nếu do giới hạn hình học, giảm độ phân giải có thể không hữu ích.",
+    "render.failure.no_detail": "Quá trình kết xuất dừng mà không báo lý do."
+  },
+  "zh": {
+    "render.failure.capacity_help": "如果是图像内存问题，请在渲染 → 快速设置中降低分辨率。如果受到几何体限制，降低分辨率可能无济于事。",
+    "render.failure.no_detail": "渲染已停止，未报告原因。"
+  }
+}

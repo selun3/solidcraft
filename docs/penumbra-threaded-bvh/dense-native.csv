@@ -1,0 +1,5 @@
+arm,all_six_opt_ins,wall_s,peak_child_rss_kib,device_vram_peak_bytes,threaded_conversions_final_device,exact_files,repeat_geometry_zero_bytes,changed_geometry_logical_bytes
+A1,False,2.252458,198988,1945595904,0,11,,
+B1,True,2.001218,217984,1994166272,5,11,true,10592104
+B2,True,0.751323,96416,1961365504,5,11,true,10592104
+A2,False,1.001178,71496,1945595904,0,11,,

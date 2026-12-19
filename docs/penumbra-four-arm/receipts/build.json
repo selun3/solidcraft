@@ -1,0 +1,37 @@
+{
+  "pr_base": "1a6aca7b9b8219dc95f1da745f62d42110ba1270",
+  "implementation": "57432613fc9a44e2155faffc6e78af4c53ba4c76",
+  "instrumented_source": "7cb27c321310fce2d6564e86e2b85ead87e51e8c",
+  "binary_sha256": "68b8e803382b0b529f18d5d30b4723b5f3af1e9bcf01f6213b9454163a5f93c9",
+  "reference": "same instrumented executable; scanline layout and parallel preparation off",
+  "candidate": "same instrumented executable; flags varied independently",
+  "build": "Cargo locked offline ci-profile library and dependency artifacts, direct rustc 1.99.1 link of example with opt-level=1; redundant Cargo example dev dependency build canceled after actual GPU library was produced",
+  "artifacts": {
+    "solidcraft_render": {
+      "artifact": "libsolidcraft_render-3b4cea776942c532.rlib",
+      "sha256": "8d64bd94ea09ae373b552c8d85f67259735173ee7c621d7fc118f6f2c0ffea20"
+    },
+    "solidcraft_geom": {
+      "artifact": "libsolidcraft_geom-c763f8237d1ec761.rlib",
+      "sha256": "0b4230c76302907776edd1c6756c629767271987c27979dae9430a0f4302445c"
+    },
+    "solidcraft_viewport": {
+      "artifact": "libsolidcraft_viewport-1d7d62f0eba2e152.rlib",
+      "sha256": "c69fd20667589383602d5fd9025c921e2bdd3990238bdcbc4e77bca12e49bd66"
+    },
+    "solidcraft_kernel_api": {
+      "artifact": "libsolidcraft_kernel_api-1cb30e3833ccf252.rlib",
+      "sha256": "c60f00acc52d8b0926cc3941d4853b5969417235431418cff30f15b6d917af9b"
+    },
+    "solidcraft_gpu": {
+      "artifact": "libsolidcraft_gpu-6833712190be3db2.rlib",
+      "sha256": "d5b959da7f5325504e92d336f5071ff807151a1dc25b36ee07f49f14ea1253a7"
+    },
+    "image": {
+      "artifact": "libimage-b669e9ec03a20fd4.rlib",
+      "sha256": "1e56d1551df7ff2cbb98fdff445f485704f00e55de712dda0ead962ef38275e4"
+    }
+  },
+  "installed_before": "releases/56c22b55333b441bca366160176c2e38efb6f47b",
+  "installed_after": "releases/56c22b55333b441bca366160176c2e38efb6f47b"
+}

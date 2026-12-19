@@ -1,0 +1,44 @@
+{
+  "ar": {
+    "render.shots_size_draft_help": "يغيّر حجم التصيير الحالي فقط. احفظ اللقطة لتحديث إعداداتها المحفوظة."
+  },
+  "ca": {
+    "render.shots_size_draft_help": "Canvia només la mida del render actual. Desa la presa per actualitzar-ne els ajustos desats."
+  },
+  "de": {
+    "render.shots_size_draft_help": "Ändert nur die Größe des aktuellen Renderings. Speichere die Aufnahme, um ihre gespeicherten Einstellungen zu aktualisieren."
+  },
+  "en": {
+    "render.shots_size_draft_help": "Changes the current render size only. Save the shot to update its saved settings."
+  },
+  "es": {
+    "render.shots_size_draft_help": "Solo cambia el tamaño del render actual. Guarda la toma para actualizar sus ajustes guardados."
+  },
+  "fr": {
+    "render.shots_size_draft_help": "Modifie uniquement la taille du rendu actuel. Enregistrez la prise de vue pour actualiser ses paramètres enregistrés."
+  },
+  "he": {
+    "render.shots_size_draft_help": "משנה רק את גודל הרינדור הנוכחי. שמרו את השוט כדי לעדכן את ההגדרות השמורות שלו."
+  },
+  "it": {
+    "render.shots_size_draft_help": "Modifica solo le dimensioni del rendering corrente. Salva l'inquadratura per aggiornare le impostazioni salvate."
+  },
+  "ja": {
+    "render.shots_size_draft_help": "現在のレンダーサイズのみ変更します。保存済みの設定を更新するにはショットを保存してください。"
+  },
+  "ko": {
+    "render.shots_size_draft_help": "현재 렌더 크기만 변경합니다. 저장된 설정을 업데이트하려면 샷을 저장하세요."
+  },
+  "pt-BR": {
+    "render.shots_size_draft_help": "Altera apenas o tamanho da renderização atual. Salve a tomada para atualizar as configurações salvas."
+  },
+  "pt-PT": {
+    "render.shots_size_draft_help": "Altera apenas o tamanho da renderização atual. Guarde a tomada para atualizar as definições guardadas."
+  },
+  "vi": {
+    "render.shots_size_draft_help": "Chỉ thay đổi kích thước kết xuất hiện tại. Lưu góc chụp để cập nhật các thiết lập đã lưu."
+  },
+  "zh": {
+    "render.shots_size_draft_help": "仅更改当前渲染尺寸。保存镜头以更新其已保存的设置。"
+  }
+}

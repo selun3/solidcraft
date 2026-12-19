@@ -446,6 +446,9 @@ mod native {
             }
         }
         if let Err(error) = &result {
+            if pending.kind == Kind::Start && matches!(pending.origin, Some(Origin::Ui)) && pending.cancelled.is_none() {
+                super::super::failure::preparation(app, error);
+            }
             app.set_status(error.clone(), true)
         }
         pending.completion = Some(result);
@@ -455,6 +458,9 @@ mod native {
     fn report_failure(app: &mut SolveApp, pending: &Pending, error: &str) {
         if pending.kind == Kind::Check {
             super::super::inspector::record_check(app, &pending.unfiltered, &json!({"error":error}));
+        }
+        if pending.kind == Kind::Start && matches!(pending.origin, Some(Origin::Ui)) && pending.cancelled.is_none() {
+            super::super::failure::preparation(app, error);
         }
         app.set_status(error.to_string(), pending.cancelled.is_none());
     }

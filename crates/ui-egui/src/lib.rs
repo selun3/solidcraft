@@ -31,6 +31,9 @@ pub(crate) mod assemble_snap;
 #[doc(hidden)]
 pub mod bench_support;
 pub use solidcraft_ui_kit::blur;
+mod animation_export_settings;
+mod animation_video;
+mod animation_workspace;
 pub mod bom_panel;
 mod boundary_curves;
 pub mod broken_view_preview;
@@ -146,6 +149,7 @@ mod finish_field;
 mod font_literals_tests;
 pub mod fonts;
 pub mod forms_prototype;
+mod render_quick_catalog;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod gizmo;
@@ -1067,6 +1071,9 @@ pub struct SolveApp {
     pub(crate) ink_diameter: f64,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
+    animation_workspace_state: animation_workspace::State,
+    animation_preview: Option<animation_workspace::Pose>,
+    animation_output_camera: Option<solidcraft_viewport::Camera>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
@@ -1621,6 +1628,9 @@ impl SolveApp {
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
             ink_sketches: Default::default(),
             dialog: None,
+            animation_workspace_state: Default::default(),
+            animation_preview: None,
+            animation_output_camera: None,
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
@@ -6588,6 +6598,7 @@ impl SolveApp {
         plugin_menu::show(self, ui.ctx());
         stand_up::show(self, ui.ctx());
         prefs_notice::show(self, ui.ctx());
+        render_workspace::show_failure(self, ui.ctx());
         file_load::show_refusal(self, ui.ctx());
         context_menu::show(self, ui.ctx());
         mouse_gesture::show(self, ui.ctx());
@@ -6634,6 +6645,7 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        let mut animation_shown = false;
         if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
@@ -6651,12 +6663,18 @@ impl SolveApp {
             self.viewport.rect = Some(ui.max_rect());
             let t = solidcraft_theme::Tokens::get();
             solidcraft_viewport_egui::paint_background(ui.painter(), ui.max_rect(), t.viewport_top, t.viewport_middle, t.viewport_bottom);
+        } else if animation_workspace::active(self) {
+            animation_shown = true;
+            animation_workspace::show(self, ui);
         } else if render_workspace::active(self) {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
         } else {
             viewport::show(self, ui);
+        }
+        if !animation_shown {
+            self.animation_workspace_state.cancel_preview();
         }
         view_window_drag::paint_hover_outline(self, ui);
     }

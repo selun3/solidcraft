@@ -1,0 +1,196 @@
+//! Persisted immutable camera source plus editable absolute placements.
+use crate::{
+    motion_preset_plan::{Channel, ClipPlacement, EditOperation, Interval, Owner, StoredPlacement, stage_edit},
+    study_camera::{self, StudyCameraKey},
+};
+use serde::{Deserialize, Serialize};
+use solidcraft_viewport::Camera;
+use std::collections::BTreeSet;
+
+const MAX_CLIPS: usize = 64;
+const MAX_SOURCE_KEYS: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub id: u64,
+    pub name: String,
+    pub duration: f64,
+    #[serde(deserialize_with = "study_camera::deserialize")]
+    pub keys: Vec<StudyCameraKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraClips {
+    pub study: u64,
+    /// Never recycle a formerly saved ID. A boundary keyed by two clip IDs must
+    /// not bind to a different placement after delete and reimport.
+    pub next: u64,
+    pub sources: Vec<Source>,
+    pub clips: Vec<ClipPlacement>,
+}
+
+impl CameraClips {
+    pub fn empty(study: u64) -> Self {
+        Self { study, next: 1, sources: Vec::new(), clips: Vec::new() }
+    }
+
+    pub fn validate(&self, steps: u32) -> Result<(), &'static str> {
+        if self.study == 0 || self.next == 0 || self.clips.len() > MAX_CLIPS || self.sources.len() > MAX_CLIPS {
+            return Err("invalid camera clip identities or capacity");
+        }
+        let mut ids = BTreeSet::new();
+        for src in &self.sources {
+            if src.id == 0
+                || src.id >= self.next
+                || !ids.insert(src.id)
+                || src.name.trim().is_empty()
+                || src.name.len() > 128
+                || src.name.chars().any(char::is_control)
+                || !(src.duration.is_finite() && src.duration > 0.0 && src.duration <= f64::from(steps))
+                || !(2..=MAX_SOURCE_KEYS).contains(&src.keys.len())
+                || src.keys[0].at != 0.0
+                || src.keys.last().is_none_or(|k| k.at != 1.0)
+            {
+                return Err("invalid authored camera clip source");
+            }
+            study_camera::validate(&src.keys)?;
+        }
+        if self.sources.iter().any(|src| !self.clips.iter().any(|clip| clip.source_id == src.id)) {
+            return Err("unreferenced camera clip source");
+        }
+        for (index, clip) in self.clips.iter().enumerate() {
+            if clip.id == 0
+                || clip.id >= self.next
+                || !ids.insert(clip.id)
+                || clip.visible.end > f64::from(steps)
+                || !self.sources.iter().any(|src| src.id == clip.source_id && src.duration == clip.source_duration)
+                || clip.resized_with_holds(clip.visible, &[]).is_err()
+                || self.clips[..index].iter().any(|old| clip.visible.start < old.visible.end && old.visible.start < clip.visible.end)
+            {
+                return Err("invalid, overlapping, or orphaned camera clip");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn insert(&self, steps: u32, at: f64, mut src: Source) -> Result<Self, &'static str> {
+        self.validate(steps)?;
+        let mut out = self.clone();
+        let id = out.next.checked_add(1).ok_or("camera clip IDs exhausted")?;
+        out.next = id.checked_add(1).ok_or("camera clip IDs exhausted")?;
+        src.id = self.next;
+        let clip = ClipPlacement {
+            id,
+            source_id: src.id,
+            source_origin: at,
+            source_duration: src.duration,
+            visible: Interval { start: at, end: at + src.duration },
+        };
+        out.sources.push(src);
+        out.clips.push(clip);
+        out.validate(steps)?;
+        Ok(out)
+    }
+
+    pub fn edit(&self, steps: u32, owner: Owner, id: u64, change: edit::Change) -> Result<Self, &'static str> {
+        self.validate(steps)?;
+        if owner.study != self.study {
+            return Err("camera clip owner changed");
+        }
+        let mut out = self.clone();
+        let placements: Vec<_> = self.clips.iter().map(|clip| StoredPlacement { clip: *clip, footprint: vec![Channel::Camera] }).collect();
+        let plan = match change {
+            edit::Change::Trim { start, end } => EditOperation::TrimOrHold { visible: Interval { start, end } },
+            edit::Change::Move { start } => EditOperation::Move { new_start: start },
+            edit::Change::Cut { at } => {
+                let fresh = out.next;
+                out.next = fresh.checked_add(1).ok_or("camera clip IDs exhausted")?;
+                EditOperation::Cut { at, new_right_id: fresh }
+            }
+        };
+        out.clips = stage_edit(owner, owner, &placements, &[], id, plan)
+            .map_err(|_| "camera clip edit exceeds its valid range or overlaps another camera clip")?
+            .into_iter()
+            .map(|item| item.clip)
+            .collect();
+        out.validate(steps)?;
+        Ok(out)
+    }
+
+    pub fn remove(&self, steps: u32, id: u64) -> Result<Self, &'static str> {
+        let mut out = self.clone();
+        let before = out.clips.len();
+        out.clips.retain(|clip| clip.id != id);
+        if out.clips.len() == before {
+            return Err("camera clip no longer exists");
+        }
+        out.sources.retain(|src| out.clips.iter().any(|clip| clip.source_id == src.id));
+        out.validate(steps)?;
+        Ok(out)
+    }
+
+    /// No clip output outside the owned half-open range; callers preserve the
+    /// exact existing base view, and sample another lane independently.
+    pub fn camera_at(&self, tick: f64) -> Option<Camera> {
+        self.clips.iter().find_map(|clip| {
+            let time = clip.playback_tick(tick)?;
+            let source = self.sources.iter().find(|source| source.id == clip.source_id)?;
+            study_camera::sample(&source.keys, time / source.duration)
+        })
+    }
+}
+
+pub mod edit {
+    #[derive(Clone, Copy, Debug)]
+    pub enum Change {
+        Trim { start: f64, end: f64 },
+        Move { start: f64 },
+        Cut { at: f64 },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::StudyEasing;
+
+    fn start() -> Source {
+        let start = Camera::default();
+        let other = Camera { yaw: start.yaw + 0.6, ..start };
+        Source {
+            id: 0,
+            name: "Orbit in place".into(),
+            duration: 7.5,
+            keys: vec![
+                StudyCameraKey { at: 0.0, camera: start, easing: StudyEasing::Step, name: String::new() },
+                StudyCameraKey { at: 0.45, camera: other, easing: StudyEasing::Linear, name: String::new() },
+                StudyCameraKey { at: 1.0, camera: start, easing: StudyEasing::Linear, name: String::new() },
+            ],
+        }
+    }
+
+    #[test]
+    fn local_native_camera_curve_round_trips_and_half_open_cut_is_identical() {
+        let before = CameraClips::empty(14).insert(24, 4.25, start()).unwrap();
+        let owner = Owner { document: 1, study: 14, revision: 3 };
+        let id = before.clips[0].id;
+        assert!(before.camera_at(4.0).is_none());
+        assert!(before.camera_at(11.75).is_none());
+        let cut = before.edit(24, owner, id, edit::Change::Cut { at: 7.625 }).unwrap();
+        assert_eq!(cut.clips.len(), 2);
+        assert_eq!(cut.sources, before.sources);
+        let reopened: CameraClips = serde_json::from_slice(&serde_json::to_vec(&cut).unwrap()).unwrap();
+        assert_eq!(reopened, cut);
+        for at in [4.25, 7.625_f64.next_down(), 7.625, 7.625_f64.next_up(), 9.5, 11.75] {
+            assert_eq!(reopened.camera_at(at), before.camera_at(at), "{at}");
+        }
+        let grown = before.edit(24, owner, id, edit::Change::Trim { start: 2.0, end: 14.0 }).unwrap();
+        assert_eq!(grown.camera_at(2.0), before.camera_at(5.0));
+        assert_eq!(grown.camera_at(13.0), before.camera_at(11.0));
+        let moved = before.edit(24, owner, id, edit::Change::Move { start: 5.25 }).unwrap();
+        assert_eq!(moved.camera_at(10.0), before.camera_at(9.0));
+        assert!(before.insert(24, 11.5, start()).is_err());
+    }
+}

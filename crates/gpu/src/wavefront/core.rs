@@ -2,7 +2,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -42,8 +42,7 @@ const SHADER: &str = concat!(
     include_str!("hdr_stub.wgsl")
 );
 pub(super) const LIGHT_CAP: usize = 16;
-pub(super) const TRIANGLE_BYTES: u64 = 144;
-pub(super) const NODE_BYTES: u64 = 32;
+use super::geometry_admission::{NODE_BYTES, TRIANGLE_BYTES};
 
 #[derive(Clone, Copy)]
 pub(super) enum Light {
@@ -96,10 +95,10 @@ pub(super) fn vec4(v: &mut Vec<u8>, a: V3, w: f32) {
     words(v, a.into_iter().chain([w]));
 }
 
-fn build_node(tri: &mut [Triangle], nodes: &mut Vec<Node>, at: usize, base: u32) {
+fn triangle_bounds<'a>(tri: impl IntoIterator<Item = &'a Triangle>) -> (V3, V3) {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    for t in tri.iter() {
+    for t in tri {
         for v in t.vertices {
             for k in 0..3 {
                 lo[k] = lo[k].min(v[k]);
@@ -107,18 +106,28 @@ fn build_node(tri: &mut [Triangle], nodes: &mut Vec<Node>, at: usize, base: u32)
             }
         }
     }
+    (lo, hi)
+}
+fn split_axis(lo: V3, hi: V3) -> usize {
+    let span = sub(hi, lo);
+    let mut axis = 0;
+    for i in 1..3 {
+        if span[i] > span[axis] {
+            axis = i;
+        }
+    }
+    axis
+}
+fn centroid(t: &Triangle, axis: usize) -> f32 {
+    t.vertices.iter().map(|v| v[axis]).sum::<f32>()
+}
+fn build_node(tri: &mut [Triangle], nodes: &mut Vec<Node>, at: usize, base: u32) {
+    let (lo, hi) = triangle_bounds(tri.iter());
     let mut node = Node { lo, hi, start: base, count: tri.len() as u32 };
     if tri.len() > 4 {
-        let span = sub(hi, lo);
-        let mut axis = 0;
-        for i in 1..3 {
-            if span[i] > span[axis] {
-                axis = i;
-            }
-        }
-        let centroid = |t: &Triangle| t.vertices.iter().map(|v| v[axis]).sum::<f32>();
+        let axis = split_axis(lo, hi);
         let m = tri.len() / 2;
-        tri.select_nth_unstable_by(m, |a, b| centroid(a).total_cmp(&centroid(b)));
+        tri.select_nth_unstable_by(m, |a, b| centroid(a, axis).total_cmp(&centroid(b, axis)));
         node.start = nodes.len() as u32;
         node.count = 0;
         nodes.extend([Node::default(); 2]);
@@ -173,7 +182,29 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
     }
     Ok(geom)
 }
-fn pack(mut triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
+// The bounded parallel route handles large captures only. Keep the explicit
+// serial override for A/B tests and recovery without changing a document.
+fn parallel_preparation_enabled() -> bool {
+    std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PARALLEL_PREPARATION").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
+fn pack_cached_order(triangles: &[Triangle], order: &[u32]) -> Result<Vec<u8>> {
+    let enabled = parallel_preparation_enabled();
+    if enabled && let Some(result) = parallel_layout::try_pack_indexed(triangles, order) {
+        return result;
+    }
+    pack_triangles(triangles.len(), order.iter().map(|&i| triangles[i as usize]))
+}
+
+fn pack(triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
+    let enabled = parallel_preparation_enabled();
+    pack_with_parallel_preparation(triangles, enabled)
+}
+
+fn pack_with_parallel_preparation(mut triangles: Vec<Triangle>, enabled: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    if enabled && let Some(result) = parallel_layout::try_pack(&mut triangles) {
+        return result;
+    }
     let tree = build_layout(&mut triangles)?;
     Ok((pack_triangles(triangles.len(), triangles)?, tree))
 }
@@ -188,14 +219,21 @@ pub(super) const LAYOUT_RESERVE_BYTES: u64 = 2 * LAYOUT_BYTES as u64;
 pub struct LayoutStats {
     pub bvh_builds: u64,
     pub layout_hits: u64,
+    pub refits: u64,
     pub bypasses: u64,
     pub triangle_records_packed: u64,
     pub tree_buffers_prepared: u64,
     pub retained_bytes: usize,
 }
-#[derive(Default)]
 pub struct LayoutCache {
     state: Mutex<LayoutState>,
+    max_triangles: usize,
+    max_bytes: usize,
+}
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self { state: Mutex::default(), max_triangles: LAYOUT_TRIANGLES, max_bytes: LAYOUT_BYTES }
+    }
 }
 #[derive(Default)]
 struct LayoutState {
@@ -206,6 +244,7 @@ struct LayoutEntry {
     key: Vec<[u32; 10]>,
     order: Vec<u32>,
     tree: Vec<u8>,
+    ranked: Option<[Vec<u32>; 3]>,
 }
 fn geometry_key(t: &Triangle) -> [u32; 10] {
     [
@@ -221,13 +260,119 @@ fn geometry_key(t: &Triangle) -> [u32; 10] {
         t.vertices[2][2].to_bits(),
     ]
 }
+// A refit is accepted only if it reproduces the fresh builder's traversal
+// order, not merely a valid geometric superset. Equal-distance opaque hits
+// can depend on that order, so the unstable median partition must see the
+// same comparisons (including ties), and each node must choose the same axis.
+// Constant-topology refit: Wald, Boulos & Shirley, ACM TOG 26(1), section 3.2.
+const SAME_CENTROID_AS_PREVIOUS: u32 = 1 << 31;
+
+fn rank_centroids(key: &[[u32; 10]]) -> Result<[Vec<u32>; 3]> {
+    let mut ranked = std::array::from_fn(|_| Vec::new());
+    for (axis, order) in ranked.iter_mut().enumerate() {
+        order.try_reserve_exact(key.len())?;
+        order.extend(0..key.len() as u32);
+        let value = |i: u32| -> f32 { [1, 4, 7].into_iter().map(|j| f32::from_bits(key[i as usize][j + axis])).sum() };
+        order.sort_unstable_by(|&a, &b| value(a).total_cmp(&value(b)));
+        for i in (1..order.len()).rev() {
+            if value(order[i - 1]).total_cmp(&value(order[i])).is_eq() {
+                order[i] |= SAME_CENTROID_AS_PREVIOUS;
+            }
+        }
+    }
+    Ok(ranked)
+}
+
+fn same_centroid_order(tri: &[Triangle], ranked: &[Vec<u32>; 3]) -> bool {
+    ranked.iter().enumerate().all(|(axis, order)| {
+        let mut previous: Option<f32> = None;
+        for &encoded in order {
+            let at = (encoded & !SAME_CENTROID_AS_PREVIOUS) as usize;
+            let value = centroid(&tri[at], axis);
+            if let Some(prior) = previous {
+                let relation = prior.total_cmp(&value);
+                let tied = encoded & SAME_CENTROID_AS_PREVIOUS != 0;
+                if if tied { !relation.is_eq() } else { !relation.is_lt() } {
+                    return false;
+                }
+            }
+            previous = Some(value);
+        }
+        true
+    })
+}
+
+fn compatible_capture(entry: &LayoutEntry, tri: &[Triangle]) -> bool {
+    !(tri.len() != entry.key.len()
+        || tri.iter().zip(&entry.key).any(|(t, key)| {
+            t.occurrence != key[0]
+                // Min/max of signed zero can depend on scan order. Fail closed
+                // instead of changing a bit of the canonical node buffer.
+                || t.vertices.iter().flatten().any(|v| v.to_bits() == (-0.0_f32).to_bits() || !v.is_finite())
+        }))
+}
+
+fn refit_same_splits(entry: &LayoutEntry, tri: &[Triangle], ranked: &[Vec<u32>; 3]) -> Result<Option<Vec<u8>>> {
+    if !same_centroid_order(tri, ranked) {
+        return Ok(None);
+    }
+    let mut tree = Vec::new();
+    tree.try_reserve_exact(entry.tree.len())?;
+    tree.extend_from_slice(&entry.tree);
+    let (nodes, _) = entry.tree.as_chunks::<{ NODE_BYTES as usize }>();
+    let (refitted, _) = tree.as_chunks_mut::<{ NODE_BYTES as usize }>();
+    let word = |node: &[u8; NODE_BYTES as usize], slot: usize| {
+        let i = slot * 4;
+        u32::from_le_bytes([node[i], node[i + 1], node[i + 2], node[i + 3]])
+    };
+    let bounds = |node: &[u8; NODE_BYTES as usize], slot: usize| -> V3 { std::array::from_fn(|axis| f32::from_bits(word(node, slot + axis))) };
+    // Parent indices are strictly below both child indices in build_node.
+    for i in (0..nodes.len()).rev() {
+        let old = &nodes[i];
+        let start = word(old, 3) as usize;
+        let count = word(old, 7) as usize;
+        let (lo, hi) = if count > 0 {
+            triangle_bounds(entry.order[start..start + count].iter().map(|&j| &tri[j as usize]))
+        } else {
+            let left = &refitted[start];
+            let right = &refitted[start + 1];
+            let low_l = bounds(left, 0);
+            let low_r = bounds(right, 0);
+            let high_l = bounds(left, 4);
+            let high_r = bounds(right, 4);
+            let lo = std::array::from_fn(|k| low_l[k].min(low_r[k]));
+            let hi = std::array::from_fn(|k| high_l[k].max(high_r[k]));
+            if split_axis(lo, hi) != split_axis(bounds(old, 0), bounds(old, 4)) {
+                return Ok(None);
+            }
+            (lo, hi)
+        };
+        let new = &mut refitted[i];
+        for k in 0..3 {
+            new[k * 4..k * 4 + 4].copy_from_slice(&lo[k].to_le_bytes());
+            new[(k + 4) * 4..(k + 4) * 4 + 4].copy_from_slice(&hi[k].to_le_bytes());
+        }
+    }
+    Ok(Some(tree))
+}
+
 impl LayoutCache {
+    /// Expanded cache only for an explicitly sequential scanline session.
+    /// The ordinary application-host cache keeps its original limits.
+    pub(super) fn scanline() -> Self {
+        Self { state: Mutex::default(), max_triangles: 131_072, max_bytes: 12 << 20 }
+    }
+    pub(super) fn reserve_bytes(&self) -> u64 {
+        // Old resident entry plus a bounded replacement, excluding current
+        // job data already charged by the ordinary admission estimate.
+        if self.max_bytes == LAYOUT_BYTES { LAYOUT_RESERVE_BYTES } else { 2 * self.max_bytes as u64 }
+    }
     pub fn snapshot(&self) -> std::result::Result<LayoutStats, &'static str> {
         self.state.lock().map(|s| s.stats).map_err(|_| "Penumbra layout cache poisoned")
     }
     fn pack(&self, mut triangles: Vec<Triangle>, eligible: bool) -> Result<(Vec<u8>, Vec<u8>)> {
         let n = triangles.len();
-        if !eligible || n > LAYOUT_TRIANGLES {
+        if !eligible || n > self.max_triangles {
             let data = pack(triangles)?;
             let mut s = self.state.lock().map_err(|_| "Penumbra layout cache poisoned")?;
             s.stats.bypasses += 1;
@@ -243,7 +388,7 @@ impl LayoutCache {
         {
             // No old appearance travels through the cache. Use the permutation
             // against the new capture and reserve this job's private BVH bytes.
-            let geom = pack_triangles(n, e.order.iter().map(|&i| triangles[i as usize]))?;
+            let geom = pack_cached_order(&triangles, &e.order)?;
             let mut tree = Vec::new();
             tree.try_reserve_exact(e.tree.len())?;
             tree.extend_from_slice(&e.tree);
@@ -252,25 +397,59 @@ impl LayoutCache {
             s.stats.tree_buffers_prepared += 1;
             return Ok((geom, tree));
         }
+        let retained_bytes = s.stats.retained_bytes;
+        if let Some(e) = s.entry.as_mut()
+            && compatible_capture(e, &triangles)
+        {
+            // Keep the exact static-cache path cheap. Only build the
+            // certificate on the first frame that actually changes vertices.
+            let new_ranks = if e.ranked.is_none() { Some(rank_centroids(&e.key)?) } else { None };
+            let extra_bytes = new_ranks.as_ref().map_or(0, |ranked| ranked.iter().map(|r| r.capacity() * std::mem::size_of::<u32>()).sum::<usize>());
+            if retained_bytes + extra_bytes <= self.max_bytes
+                && let Some(ranked) = e.ranked.as_ref().or(new_ranks.as_ref())
+                && let Some(tree) = refit_same_splits(e, &triangles, ranked)?
+            {
+                let geom = pack_cached_order(&triangles, &e.order)?;
+                if new_ranks.is_some() {
+                    e.ranked = new_ranks;
+                }
+                s.stats.retained_bytes += extra_bytes;
+                s.stats.refits += 1;
+                s.stats.triangle_records_packed += n as u64;
+                s.stats.tree_buffers_prepared += 1;
+                return Ok((geom, tree));
+            }
+        }
         let mut key = Vec::new();
         key.try_reserve_exact(n)?;
         key.extend(triangles.iter().map(geometry_key));
         for (i, t) in triangles.iter_mut().enumerate() {
             t.capture_index = i as u32;
         }
-        let tree = build_layout(&mut triangles)?;
+        // The parallel route leaves the canonical permutation in the input
+        // slice. Reuse its packed bytes and tree rather than packing twice.
+        let parallel = parallel_preparation_enabled();
+        let (parallel_geom, tree) = if parallel && let Some(result) = parallel_layout::try_pack(&mut triangles) {
+            let (geom, tree) = result?;
+            (Some(geom), tree)
+        } else {
+            (None, build_layout(&mut triangles)?)
+        };
         let mut order = Vec::new();
         order.try_reserve_exact(n)?;
         order.extend(triangles.iter().map(|t| t.capture_index));
-        let geom = pack_triangles(n, triangles)?;
+        let geom = match parallel_geom {
+            Some(geom) => geom,
+            None => pack_triangles(n, triangles)?,
+        };
         let bytes = key.capacity() * std::mem::size_of::<[u32; 10]>() + order.capacity() * 4 + tree.capacity();
-        if bytes <= LAYOUT_BYTES {
+        if bytes <= self.max_bytes {
             let mut retained_tree = Vec::new();
             retained_tree.try_reserve_exact(tree.len())?;
             retained_tree.extend_from_slice(&tree);
             let actual = key.capacity() * std::mem::size_of::<[u32; 10]>() + order.capacity() * 4 + retained_tree.capacity();
-            if actual <= LAYOUT_BYTES {
-                s.entry = Some(LayoutEntry { key, order, tree: retained_tree });
+            if actual <= self.max_bytes {
+                s.entry = Some(LayoutEntry { key, order, tree: retained_tree, ranked: None });
                 s.stats.retained_bytes = actual;
             }
         }
@@ -282,6 +461,13 @@ impl LayoutCache {
 }
 
 pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
+    pack_studio(studio, &[])
+}
+
+pub(super) fn pack_studio(studio: Option<&Studio>, emissions: &[super::surface_emission::Packed]) -> Result<Vec<u8>> {
+    if emissions.len() > super::surface_emission::CAP {
+        return Err("studio surface emission binding overflow".into());
+    }
     let mut data = Vec::new();
     if let Some(studio) = studio {
         let bounded = |v: V3| v.into_iter().all(|v| v.is_finite() && v.abs() <= 10_000.0);
@@ -337,6 +523,13 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
     }
     data.resize(64 * LIGHT_CAP, 0);
     data.extend_from_slice(include_bytes!("ggx-energy.bin"));
+    let end = data.len() + 16 * super::surface_emission::CAP;
+    for emission in emissions {
+        vec4(&mut data, emission.rgb, emission.signed_occurrence);
+    }
+    data.resize(end, 0);
+    data.extend_from_slice(&(emissions.len() as u32).to_le_bytes());
+    data.extend_from_slice(&[0; 12]);
     Ok(data)
 }
 
@@ -347,12 +540,39 @@ pub(super) struct BondDiagnosticHit {
     pub(super) bond_ordinal: Option<usize>,
 }
 
+#[path = "pipeline_cache.rs"]
+mod pipeline_cache;
+use pipeline_cache::{PipelineCache, Pipelines};
+#[path = "atlas_delta.rs"]
+mod atlas_delta;
+#[path = "scanline_atlas.rs"]
+mod scanline_atlas;
+use scanline_atlas::{AtlasEntry, ScanlineAtlas, ScanlineGeometry};
+pub use scanline_atlas::{ScanlineAtlasStats, ScanlineGeometryStats};
+#[path = "gpu_timestamps.rs"]
+mod gpu_timestamps;
+#[path = "sparse_tail.rs"]
+mod sparse_tail;
+#[path = "threaded_bvh.rs"]
+mod threaded_bvh;
+#[path = "traversal_specialization.rs"]
+mod traversal_specialization;
+
 pub(super) struct Device {
     importance_lights: bool,
     occlusion_hint: bool,
+    light_tree: bool,
+    scene_recovery: bool,
     pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
     pub(super) info: wgpu::AdapterInfo,
     healthy: Arc<AtomicBool>,
+    pipelines: PipelineCache,
+    scanline_atlas: Option<ScanlineAtlas>,
+    scanline_geometry: Option<ScanlineGeometry>,
+    tiled_final: bool,
+    threaded_bvh: bool,
+    sparse_tail: bool,
+    threaded_conversions: AtomicU64,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
@@ -371,12 +591,42 @@ impl Device {
         engine.importance_lights = true;
         Ok(engine)
     }
-    pub(super) fn open_panel_benchmark(panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool) -> Result<Self> {
+    pub(super) fn open_panel_benchmark(
+        panels: Box<[solidcraft_render::job::AreaLight]>,
+        weighted: bool,
+        occlusion_hint: bool,
+        light_tree: bool,
+    ) -> Result<Self> {
         let mut engine = Self::open_normal()?;
         engine.importance_lights = weighted;
         engine.occlusion_hint = weighted && occlusion_hint;
+        engine.light_tree = light_tree;
         engine.benchmark_panels = Some(panels);
         Ok(engine)
+    }
+    pub(super) fn uses_finite_tree(&self) -> bool {
+        self.light_tree && !self.importance_lights
+    }
+    pub(super) fn pack_studio(&self, studio: &Studio, emissions: &[super::surface_emission::Packed]) -> Result<Vec<u8>> {
+        let mut bytes = pack_studio(Some(studio), emissions)?;
+        if self.uses_finite_tree() {
+            super::light_tree::write(&studio.lights, &mut bytes);
+            if bytes.len() as u64 > u64::from(self.device.limits().max_uniform_buffer_binding_size) {
+                return Err("finite light tree exceeds the uniform binding envelope".into());
+            }
+        }
+        Ok(bytes)
+    }
+    pub(super) fn recovers_scene(&self) -> bool {
+        self.scene_recovery
+    }
+    pub(super) fn with_scene_recovery(mut self) -> Self {
+        self.scene_recovery = true;
+        self
+    }
+    pub(super) fn with_light_tree(mut self) -> Self {
+        self.light_tree = true;
+        self
     }
     pub(super) fn open_optical_fixture() -> Result<Self> {
         Self::open_with_storage_buffers(7)
@@ -391,16 +641,35 @@ impl Device {
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
         if tiled_final {
-            // Request a larger binding envelope only on the experimental Final
+            // Negotiate the binding envelope only on the experimental Final
             // device; this request does not allocate or relax job admission.
             let supported = adapter.limits();
-            let binding = supported.max_storage_buffer_binding_size.min(supported.max_buffer_size).min(256 << 20);
-            limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(binding);
-            limits.max_buffer_size = limits.max_buffer_size.max(binding);
+            let (buffer, storage) = super::geometry_admission::final_device_limits(
+                limits.max_buffer_size,
+                supported.max_buffer_size,
+                supported.max_storage_buffer_binding_size,
+            );
+            limits.max_buffer_size = buffer;
+            limits.max_storage_buffer_binding_size = storage;
         }
+        let sparse_tail = tiled_final
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_SPARSE_TAIL").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+        let requested_timestamps =
+            tiled_final && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_GPU_TIMESTAMPS").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let timestamp_feature = wgpu::Features::TIMESTAMP_QUERY;
+        let required_features = if requested_timestamps && adapter.features().contains(timestamp_feature) {
+            timestamp_feature
+        } else {
+            if requested_timestamps {
+                log::warn!("Penumbra GPU timestamp profiling unavailable on this adapter");
+            }
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SolidCraft experimental wavefront"),
             required_limits: limits,
+            required_features,
             ..Default::default()
         }))?;
         let healthy = Arc::new(AtomicBool::new(true));
@@ -414,7 +683,54 @@ impl Device {
             lost.store(false, Ordering::Release);
             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
         });
-        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+        Ok(Self {
+            info: adapter.get_info(),
+            device,
+            queue,
+            healthy,
+            pipelines: PipelineCache::default(),
+            scanline_atlas: None,
+            scanline_geometry: None,
+            threaded_conversions: AtomicU64::new(0),
+            sparse_tail,
+            tiled_final,
+            threaded_bvh: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").is_some_and(|v| v == "1"),
+            importance_lights: false,
+            occlusion_hint: false,
+            light_tree: false,
+            scene_recovery: false,
+            benchmark_panels: None,
+        })
+    }
+    // Only the sequential scanline session calls this before sharing the device.
+    pub(super) fn enable_scanline_atlas(&mut self) {
+        self.scanline_atlas = Some(ScanlineAtlas::default());
+    }
+    pub(super) fn enable_scanline_geometry(&mut self) {
+        self.scanline_geometry = Some(ScanlineGeometry::default());
+    }
+    pub(super) fn geometry_stats(&self) -> Option<ScanlineGeometryStats> {
+        self.scanline_geometry.as_ref().map(ScanlineGeometry::stats)
+    }
+    pub(super) fn threaded_conversions(&self) -> u64 {
+        self.threaded_conversions.load(Ordering::Relaxed)
+    }
+    pub(super) fn atlas_stats(&self) -> Option<ScanlineAtlasStats> {
+        self.scanline_atlas.as_ref().map(ScanlineAtlas::stats)
+    }
+    pub(super) fn sparse_tail_reserve_bytes(&self) -> u64 {
+        if self.sparse_tail { sparse_tail::RESERVE_BYTES } else { 0 }
+    }
+    pub(super) fn timestamp_reserve_bytes(&self) -> u64 {
+        if self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) { gpu_timestamps::RESERVE_BYTES } else { 0 }
+    }
+    pub(super) fn threaded_reserve_bytes(&self, triangles: u64) -> u64 {
+        if self.threaded_bvh { threaded_bvh::reserve_bytes(triangles) } else { 0 }
+    }
+    pub(super) fn scanline_reserve_bytes(&self) -> u64 {
+        let atlas = if self.scanline_atlas.is_some() { scanline_atlas::RESERVE_BYTES } else { 0 };
+        let geometry = if self.scanline_geometry.is_some() { scanline_atlas::GEOMETRY_RESERVE_BYTES } else { 0 };
+        atlas + geometry
     }
     pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
@@ -533,9 +849,26 @@ impl Device {
         geometry: Vec<Triangle>,
         pixels: u32,
     ) -> Result<Vec<solidcraft_render::denoise_guard::GuidePixel>> {
+        self.capture_guide_catalog(camera, geometry, pixels, false)
+    }
+
+    pub(super) fn capture_guide_catalog(
+        &self,
+        camera: &[u8],
+        geometry: Vec<Triangle>,
+        pixels: u32,
+        stable_scene_catalog: bool,
+    ) -> Result<Vec<solidcraft_render::denoise_guard::GuidePixel>> {
         self.ensure_available()?;
         use solidcraft_render::denoise_guard::GuidePixel;
         use wgpu::BufferUsages as B;
+        // The paired camera pilot shares one immutable capture. A fixed
+        // catalogue from all lowered triangles cannot renumber on occlusion.
+        let mut exact: Vec<[u32; 4]> = Vec::new();
+        if stable_scene_catalog {
+            exact.try_reserve_exact(geometry.len())?;
+            exact.extend(geometry.iter().map(|t| [t.occurrence, t.color[0].to_bits(), t.color[1].to_bits(), t.color[2].to_bits()]));
+        }
         let (geometry, nodes) = pack(geometry)?;
         let bytes = u64::from(pixels) * 32;
         let device = &self.device;
@@ -595,13 +928,14 @@ impl Device {
         output.try_reserve_exact(pixels as usize)?;
         // Collision-free capture-local IDs: compact the exact tuple, never hash
         // truncation or names. A foreign job may not reuse this as an ID map.
-        let mut exact: Vec<[u32; 4]> = Vec::new();
-        exact.try_reserve_exact(pixels as usize)?;
-        for p in records {
-            let words = p.as_chunks::<4>().0;
-            let tuple = [words[4], words[5], words[6], words[7]].map(u32::from_le_bytes);
-            if tuple[0] != 0 {
-                exact.push(tuple)
+        if !stable_scene_catalog {
+            exact.try_reserve_exact(pixels as usize)?;
+            for p in records {
+                let words = p.as_chunks::<4>().0;
+                let tuple = [words[4], words[5], words[6], words[7]].map(u32::from_le_bytes);
+                if tuple[0] != 0 {
+                    exact.push(tuple)
+                }
             }
         }
         exact.sort_unstable();
@@ -634,6 +968,15 @@ impl Device {
         if self.available() { Ok(()) } else { Err("experimental Render v2 device is unavailable".into()) }
     }
 }
+pub(super) struct TileRead {
+    copy: Option<wgpu::SubmissionIndex>,
+    buffer: wgpu::Buffer,
+    ready: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+    pixels: u32,
+    sample: u32,
+    region: [u32; 4],
+}
+
 pub(super) struct Run {
     gpu: Arc<Device>,
     params: wgpu::Buffer,
@@ -641,17 +984,21 @@ pub(super) struct Run {
     q1: wgpu::Buffer,
     film: wgpu::Buffer,
     readback: wgpu::Buffer,
+    alternate: Option<wgpu::Buffer>,
     film_bytes: u64,
     even: wgpu::BindGroup,
     odd: wgpu::BindGroup,
-    primary: wgpu::ComputePipeline,
-    intersect: wgpu::ComputePipeline,
-    shade: wgpu::ComputePipeline,
-    shadow: wgpu::ComputePipeline,
-    sum: wgpu::ComputePipeline,
+    pipelines: Arc<Pipelines>,
+    atlas_lease: Option<AtlasEntry>,
+    geometry_leases: (Option<AtlasEntry>, Option<AtlasEntry>),
     depth: u32,
     pixels: u32,
     adaptive: Option<Arc<[u8]>>,
+    batch_limit: u32,
+    timestamp_profile: Option<gpu_timestamps::Profile>,
+    sparse_tail: Option<sparse_tail::SparseTail>,
+    opaque_trace: bool,
+    analytic_trace: bool,
     pub(super) sample: u32,
 }
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
@@ -684,7 +1031,19 @@ impl Run {
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
-        let (geo, node) = match layout {
+        let triangle_count = geometry.len();
+        let recovery_sheets = gpu.recovers_scene() && geometry.iter().any(|t| t.optics_or_coat[3] < 0.0);
+        let analytic_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_ANALYTIC_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && caustic_data.is_none()
+            && !gpu.recovers_scene()
+            && traversal_specialization::analytic_camera(&camera)
+            && geometry.iter().all(|t| t.optics_or_coat[3] <= 0.0 || t.brush[0] <= 0.0);
+        let opaque_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_OPAQUE_TRACE").is_some_and(|v| v == "1")
+            && caustic_data.is_none()
+            && !gpu.recovers_scene()
+            && traversal_specialization::opaque_camera(&camera)
+            && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0);
+        let (geo, mut node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
         };
@@ -731,6 +1090,11 @@ impl Run {
         } else {
             source
         };
+        let source = if gpu.uses_finite_tree() {
+            std::borrow::Cow::Owned(super::light_tree::compose(source.as_ref()).ok_or("missing finite light tree shader anchors")?)
+        } else {
+            source
+        };
         let source = if adaptive.is_some() {
             let src = source.into_owned();
             let limit = "    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
@@ -768,7 +1132,7 @@ impl Run {
         } else {
             source
         };
-        let source = if aging {
+        let source: std::borrow::Cow<'_, str> = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
             if !source.contains(switch) {
                 return Err("missing aging support switch".into());
@@ -785,73 +1149,145 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
+        let source = if gpu.recovers_scene() {
+            let from = "const RECOVER_OPTICAL_PATHS: bool = false;";
+            if !source.contains(from) {
+                return Err("missing optical path recovery switch".into());
+            }
+            std::borrow::Cow::Owned(source.replace(from, "const RECOVER_OPTICAL_PATHS: bool = true;"))
+        } else {
+            source
+        };
+        let source = if recovery_sheets {
+            let switch = "const RECOVERY_SHEETS: bool = false;";
+            if !source.contains(switch) {
+                return Err("missing recovery sheets switch".into());
+            }
+            std::borrow::Cow::Owned(source.replace(switch, "const RECOVERY_SHEETS: bool = true;"))
+        } else {
+            source
+        };
+        let mut threaded_active = false;
+        let source = if gpu.threaded_bvh
+            && let Some(rewritten) = threaded_bvh::shader(&source)
+            && let Some(converted) = threaded_bvh::convert(&node, triangle_count)
+        {
+            node = converted;
+            threaded_active = true;
+            gpu.threaded_conversions.fetch_add(1, Ordering::Relaxed);
+            log::debug!("Penumbra canonical threaded BVH active");
+            std::borrow::Cow::Owned(rewritten)
+        } else {
+            source
+        };
+        let mut analytic_trace = false;
+        let source = if threaded_active
+            && analytic_requested
+            && let Some(s) = traversal_specialization::analytic_shader(&source)
+        {
+            analytic_trace = true;
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,analytic_trace");
+            }
+            std::borrow::Cow::Owned(s)
+        } else {
+            source
+        };
+        let mut opaque_trace = false;
+        let source = if threaded_active
+            && opaque_requested
+            && let Some(specialized) = traversal_specialization::opaque_shader(&source)
+        {
+            opaque_trace = true;
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,opaque_trace");
+            }
+            std::borrow::Cow::Owned(specialized)
+        } else {
+            source
+        };
+        let source = if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_UNROLLED_SLABS").is_some_and(|v| v == "1")
+            && let Some(specialized) = traversal_specialization::unrolled_slabs(&source)
+        {
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,unrolled_slabs");
+            }
+            std::borrow::Cow::Owned(specialized)
+        } else {
+            source
+        };
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
+        let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
+        // Retention is diagnostic-only; a cache hit requires exact generated
+        // shader source and layout, on this same healthy Device.
+        let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let cached = if retain { gpu.pipelines.lookup(&source, binding_count) } else { None };
+        let miss = cached.is_none();
+        let pipelines = cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, &source, binding_count)));
         use wgpu::BufferUsages as B;
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage: B| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+        };
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
-        let triangles = init("triangles", &geo, B::STORAGE);
-        let bvh = init("nodes", &node, B::STORAGE);
+        let ((triangles, triangle_lease), (bvh, bvh_lease)) = if let Some(cache) = &gpu.scanline_geometry {
+            (cache.triangles.prepare(device, &gpu.queue, geo), cache.bvh.prepare(device, &gpu.queue, node))
+        } else {
+            ((init("triangles", &geo, B::STORAGE), None), (init("nodes", &node, B::STORAGE), None))
+        };
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
-        let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
-        let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
-        let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
+        // The opt-in occupancy probe copies the existing queue header.
+        let occupancy = gpu.timestamp_reserve_bytes() != 0
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_GPU_OCCUPANCY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let queue_usage = B::STORAGE | B::COPY_DST | if occupancy { B::COPY_SRC } else { B::empty() };
+        let q0 = empty("even queue", 4 + u64::from(pixels) * 4, queue_usage);
+        let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, queue_usage);
+        let film_bytes = u64::from(pixels) * if selected == 0 && !gpu.recovers_scene() { 16 } else { 32 };
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
-        let auxiliary = caustic_data
-            .as_ref()
-            .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
-            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
+        let (auxiliary, atlas_lease) = if let Some(data) = caustic_data.as_ref() {
+            (Some(init("fixture caustic irradiance", data, B::STORAGE)), None)
+        } else if let Some(data) = texture_data {
+            match &gpu.scanline_atlas {
+                Some(cache) => {
+                    let (buffer, lease) = cache.prepare(device, &gpu.queue, data);
+                    (Some(buffer), lease)
+                }
+                None => (Some(init("immutable planar textures", &data, B::STORAGE)), None),
+            }
+        } else {
+            if let Some(cache) = &gpu.scanline_atlas {
+                cache.discard();
+            }
+            (None, None)
+        };
         let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE));
-        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 0 || binding == 7 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || binding >= 8 }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let group = |a: &wgpu::Buffer, b: &wgpu::Buffer| {
             let mut all = vec![&params, &triangles, &bvh, &paths, a, b, &film, &lights];
             all.extend(auxiliary.iter());
             all.extend(hdr.iter());
             let entries: Vec<_> =
                 all.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries })
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipelines.layout, entries: &entries })
         };
         let even = group(&q0, &q1);
         let odd = group(&q1, &q0);
-        let pipe = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let primary = pipe("primary");
-        let intersect = pipe("intersect");
-        let shade = pipe("shade");
-        let shadow = pipe("shadow");
-        let sum = pipe("accumulate");
+        // The queue probe reports dense launch denominators; do not combine
+        // it with this selective scheduler. Adaptive routes also stay dense.
+        let sparse_tail = (gpu.sparse_tail && depth > 3 && !occupancy && adaptive.is_none()).then(|| sparse_tail::SparseTail::new(device, &q0, &q1));
+        let timestamp_profile =
+            if gpu.timestamp_reserve_bytes() != 0 { gpu_timestamps::Profile::new(device, &gpu.queue, depth, occupancy) } else { None };
+        if gpu.timestamp_reserve_bytes() != 0 && timestamp_profile.is_none() {
+            log::warn!("Penumbra GPU timestamps unavailable for this run");
+        }
         finish_setup_scopes(validation, allocation)?;
+        gpu.ensure_available()?;
+        if retain && miss {
+            gpu.pipelines.publish(&source, binding_count, &pipelines);
+        }
+        let batch_limit = if adaptive.is_some() { 1 } else { super::sample_batch::configured_limit() };
         Ok(Self {
             gpu,
             params,
@@ -859,30 +1295,74 @@ impl Run {
             q1,
             film,
             readback,
+            alternate: None,
             film_bytes,
             even,
             odd,
-            primary,
-            intersect,
-            shade,
-            shadow,
-            sum,
+            pipelines,
+            atlas_lease,
+            geometry_leases: (triangle_lease, bvh_lease),
             pixels,
             depth,
             adaptive,
+            batch_limit,
+            timestamp_profile,
+            sparse_tail,
+            opaque_trace,
+            analytic_trace,
             sample: 0,
         })
     }
+    /// Only after the last snapshot has completed and the sink accepted
+    /// every row. Do not return an atlas on cancellation or setup failure.
+    pub(super) fn finish_scanlines(mut self) {
+        let lease = self.atlas_lease.take();
+        let (triangle_lease, bvh_lease) = (self.geometry_leases.0.take(), self.geometry_leases.1.take());
+        let gpu = self.gpu.clone();
+        drop(self);
+        if gpu.available()
+            && let Some(cache) = &gpu.scanline_atlas
+            && let Some(entry) = lease
+        {
+            cache.publish(entry);
+        }
+        if gpu.available()
+            && let Some(cache) = &gpu.scanline_geometry
+        {
+            if let Some(entry) = triangle_lease {
+                cache.triangles.publish(entry);
+            }
+            if let Some(entry) = bvh_lease {
+                cache.bvh.publish(entry);
+            }
+        }
+    }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
+        self.reset_for_read(camera, pixels, false)
+    }
+    pub(super) fn reset_for_read(&mut self, camera: &[u8], pixels: u32, queued: bool) -> Result<()> {
         self.gpu.ensure_available()?;
-        if self.adaptive.is_some() || pixels == 0 || u64::from(pixels) * 16 > self.film_bytes || camera.len() as u64 != self.params.size() {
+        if self.adaptive.is_some()
+            || pixels == 0
+            || u64::from(pixels) * if self.gpu.recovers_scene() { 32 } else { 16 } > self.film_bytes
+            || camera.len() as u64 != self.params.size()
+        {
             return Err("invalid wavefront tile reset".into());
+        }
+        if self.analytic_trace && !traversal_specialization::analytic_camera(camera) {
+            return Err("incompatible camera for analytic traversal".into());
+        }
+        if self.opaque_trace && !traversal_specialization::opaque_camera(camera) {
+            return Err("optical camera cannot reuse an opaque-specialized pipeline".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.film, 0, None);
         self.gpu.queue.write_buffer(&self.params, 0, camera);
-        self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+        let clear = self.gpu.queue.submit([encoder.finish()]);
+        if !queued {
+            self.wait(clear)?;
+        }
         self.pixels = pixels;
         self.sample = 0;
         Ok(())
@@ -895,32 +1375,109 @@ impl Run {
         self.gpu.ensure_available()
     }
     pub(super) fn pass(&mut self) -> Result<()> {
+        self.pass_batch(1)
+    }
+    pub(super) fn pass_until(&mut self, total: u32, preview_checkpoints: bool) -> Result<()> {
+        let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, preview_checkpoints);
+        self.pass_batch(count)
+    }
+    fn pass_batch(&mut self, count: u32) -> Result<()> {
+        self.pass_during(count, |_| Ok(()))
+    }
+    pub(super) fn pass_with_read(&mut self, total: u32, read: TileRead, consume: impl FnOnce(Vec<[f32; 4]>)) -> Result<()> {
+        let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, false);
+        self.pass_during(count, |run| {
+            if let Some(copy) = read.copy {
+                run.wait(copy)?;
+            }
+            read.ready.recv_timeout(Duration::from_secs(5))??;
+            let image = run.decode_read(&read.buffer, read.pixels, read.sample, Some(read.region))?;
+            consume(image);
+            Ok(())
+        })
+    }
+    fn pass_during(&mut self, count: u32, during: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         self.gpu.ensure_available()?;
+        if !(1..=super::sample_batch::MAX_BATCH).contains(&count) {
+            return Err("invalid wavefront sample batch".into());
+        }
+        let end = self.sample.checked_add(count).ok_or("wavefront sample ordinal overflow")?;
+        // Each ordinal gets its own write + submit. A single shared uniform
+        // write before a combined submission would change the RNG sequence.
+        // Wait for the last submission, which also completes earlier ones.
+        let start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
+        let mut last = self.submit_sample(self.sample, 0);
+        for ordinal in self.sample + 1..end {
+            last = self.submit_sample(ordinal, ordinal - self.sample);
+        }
+        let mapped = self.timestamp_profile.as_ref().map(|p| p.map(count));
+        // Include mapping registration in the host submission interval.
+        let submit = start.map(|t| t.elapsed());
+        let wait_start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
+        let previous = during(self);
+        self.wait(last)?;
+        previous?;
+        if let (Some(profile), Some(mapped), Some(submit), Some(wait_start)) = (&mut self.timestamp_profile, mapped, submit, wait_start) {
+            profile.collect(count, self.pixels, mapped, submit, wait_start.elapsed())?;
+        }
+        if let Some(sparse) = &mut self.sparse_tail {
+            sparse.completed(count, self.depth);
+        }
+        self.sample = end;
+        Ok(())
+    }
+    fn submit_sample(&self, ordinal: u32, slot: u32) -> wgpu::SubmissionIndex {
         let block_count = self.pixels.div_ceil(64);
-        let dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(block_count, 1, 1);
-        };
+        let mut pass_index = 0;
+        let mut dispatch =
+            |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline, indirect: Option<&wgpu::Buffer>| {
+                let timestamp_writes = self.timestamp_profile.as_ref().map(|p| p.writes(slot, pass_index));
+                pass_index += 1;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                if let Some(args) = indirect {
+                    pass.dispatch_workgroups_indirect(args, 0);
+                } else {
+                    pass.dispatch_workgroups(block_count, 1, 1);
+                }
+            };
         let queue = &self.gpu.queue;
-        queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
+        queue.write_buffer(&self.params, 124, &ordinal.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        if self.adaptive.is_some() && self.sample >= 24 {
+        if self.adaptive.is_some() && ordinal >= 24 {
             encoder.clear_buffer(&self.q0, 0, Some(4));
         }
-        dispatch(&mut encoder, &self.even, &self.primary);
+        dispatch(&mut encoder, &self.even, &self.pipelines.primary, None);
+        if let Some(profile) = &self.timestamp_profile {
+            profile.record_queue(&mut encoder, slot, 0, &self.q0);
+        }
         for b in 0..self.depth {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
             encoder.clear_buffer(next, 0, Some(4));
-            dispatch(&mut encoder, bind, &self.intersect);
-            dispatch(&mut encoder, bind, &self.shade);
-            dispatch(&mut encoder, bind, &self.shadow);
+            let indirect = self.sparse_tail.as_ref().and_then(|s| s.prepare(&mut encoder, b));
+            dispatch(&mut encoder, bind, &self.pipelines.intersect, indirect);
+            // Shade reads this incoming queue and only appends to outgoing.
+            // Reuse the same arguments for shadow without another producer.
+            dispatch(&mut encoder, bind, &self.pipelines.shade, None);
+            dispatch(&mut encoder, bind, &self.pipelines.shadow, indirect);
+            if let Some(profile) = &self.timestamp_profile {
+                profile.record_queue(&mut encoder, slot, b + 1, next);
+            }
         }
-        dispatch(&mut encoder, &self.even, &self.sum);
-        self.wait(queue.submit([encoder.finish()]))?;
-        self.sample += 1;
-        Ok(())
+        dispatch(&mut encoder, &self.even, &self.pipelines.sum, None);
+        if let Some(profile) = &self.timestamp_profile {
+            profile.resolve(&mut encoder, slot);
+        }
+        queue.submit([encoder.finish()])
+    }
+    pub(super) fn emit_gpu_profile(&self) {
+        if let Some(sparse) = &self.sparse_tail {
+            sparse.emit();
+        }
+        if let Some(profile) = &self.timestamp_profile {
+            profile.emit();
+        }
     }
     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
         self.snapshot_with_region(None)
@@ -933,7 +1490,8 @@ impl Run {
             return Err("wavefront film contains no completed pass".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let read_bytes = u64::from(self.pixels) * 16;
+        let image_bytes = self.pixels as usize * 16;
+        let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
         encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, read_bytes);
         let index = self.gpu.queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..read_bytes);
@@ -943,34 +1501,120 @@ impl Run {
         });
         self.wait(index)?;
         recv.recv_timeout(Duration::from_secs(5))??;
+        self.decode_read(&self.readback, self.pixels, self.sample, region)
+    }
+    pub(super) fn begin_read(&mut self, region: [u32; 4], mode: u8) -> Result<TileRead> {
+        if self.sample == 0 || self.adaptive.is_some() || self.gpu.recovers_scene() {
+            return Err("invalid deferred tile".into());
+        }
+        if mode == 2 {
+            let other = self.alternate.get_or_insert_with(|| {
+                self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("alternate tile readback"),
+                    size: self.film_bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            });
+            std::mem::swap(&mut self.readback, other);
+        }
+        let bytes = u64::from(self.pixels) * 16;
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, bytes);
+        let copy = self.gpu.queue.submit([encoder.finish()]);
+        let (send, ready) = std::sync::mpsc::channel();
+        self.readback.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = send.send(r);
+        });
+        // Queued mode relies on copy -> clear -> trace queue order. Poll the copy
+        // after submitting the next trace. Other modes wait at reset.
+        Ok(TileRead { copy: (mode == 3).then_some(copy), buffer: self.readback.clone(), ready, pixels: self.pixels, sample: self.sample, region })
+    }
+    fn decode_read(&self, buffer: &wgpu::Buffer, pixel_count: u32, sample: u32, region: Option<[u32; 4]>) -> Result<Vec<[f32; 4]>> {
+        let image_bytes = pixel_count as usize * 16;
+        let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
+        let slice = buffer.slice(..read_bytes);
         let mapped = slice.get_mapped_range()?;
         let mut image = Vec::new();
-        image.try_reserve_exact(self.pixels as usize)?;
-        for (i, pixel) in mapped.as_chunks::<16>().0.iter().enumerate() {
+        image.try_reserve_exact(pixel_count as usize)?;
+        let pixels = mapped[..image_bytes].as_chunks::<16>().0;
+
+        let adaptive = self.adaptive.as_deref();
+        let decode = |(i, pixel): (usize, &[u8; 16])| {
             let mut v = [0.0; 4];
-            let denom = self.adaptive.as_ref().map_or(self.sample, |a| self.sample.min(u32::from(a[i]))) as f32;
+            let denom = adaptive.map_or(sample, |a| sample.min(u32::from(a[i]))) as f32;
             for (value, bytes) in v.iter_mut().zip(pixel.as_chunks::<4>().0) {
                 *value = f32::from_le_bytes(*bytes) / denom;
             }
-            if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
-                let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
-                let error = format!(
-                    "wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}",
-                    self.sample,
-                    v.map(|x| x * self.sample as f32)
-                );
-                drop(mapped);
-                self.readback.unmap();
-                return Err(error.into());
+            v
+        };
+        let invalid = |v: &[f32; 4]| !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0;
+        let failure = if self.gpu.tiled_final
+            && region.is_some()
+            && pixels.len() >= 65536
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PARALLEL_DECODE").is_some_and(|v| v == "1")
+            && let Some(pool) = super::film::display_pool()
+        {
+            use rayon::prelude::*;
+            pool.install(|| {
+                pixels.par_iter().enumerate().with_min_len(4096).map(decode).collect_into_vec(&mut image);
+                image.par_iter().with_min_len(4096).position_first(invalid).map(|i| (i, image[i]))
+            })
+        } else {
+            let mut bad = None;
+            for (i, pixel) in pixels.iter().enumerate() {
+                let v = decode((i, pixel));
+                if invalid(&v) {
+                    bad = Some((i, v));
+                    break;
+                }
+                image.push(v);
             }
-            debug_assert!(i < self.pixels as usize);
-            image.push(v);
+            bad
+        };
+        if let Some((i, v)) = failure {
+            let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
+            let error =
+                format!("wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}", sample, v.map(|x| x * sample as f32));
+            drop(mapped);
+            buffer.unmap();
+            return Err(error.into());
+        }
+        if self.gpu.recovers_scene() {
+            // Only inspect the existing diagnostic plane. No extra GPU
+            // readback or per-pixel allocation on a clean film.
+            let mut first = None;
+            let mut affected = 0usize;
+            let mut recovered = 0.0f64;
+            for (i, record) in mapped[image_bytes..].as_chunks::<16>().0.iter().enumerate() {
+                let [a, b, c, d, ..] = *record;
+                let count = f32::from_le_bytes([a, b, c, d]);
+                if count > 0.0 {
+                    first.get_or_insert(i);
+                    affected += 1;
+                    recovered += f64::from(count);
+                }
+            }
+            if let Some(i) = first {
+                let location = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
+                log::warn!(
+                    "Penumbra retained finite contributions from {recovered:.0} ambiguous optical paths across {affected} pixels after {} passes, first at {location}",
+                    self.sample
+                );
+            }
         }
         drop(mapped);
-        self.readback.unmap();
+        buffer.unmap();
         Ok(image)
     }
 }
+
+#[path = "parallel_layout.rs"]
+mod parallel_layout;
+
+#[cfg(test)]
+#[path = "scanline_layout_tests.rs"]
+mod scanline_layout_tests;
 
 #[cfg(test)]
 mod layout_tests {
@@ -1084,6 +1728,44 @@ mod layout_tests {
         assert_eq!(s.bvh_builds, 4);
         assert_eq!(s.layout_hits, 0);
     }
+    #[test]
+    fn rigid_subassembly_motion_refits_byte_for_byte_across_frames() {
+        let cache = LayoutCache::default();
+        let base: Vec<_> = (0..60).map(tri).collect();
+        cache.pack(base.clone(), true).unwrap();
+        for frame in 1..=16 {
+            let mut moved = base.clone();
+            for t in &mut moved[30..] {
+                for v in &mut t.vertices {
+                    v[0] += frame as f32 * 0.125;
+                }
+            }
+            moved[31].color = [0.7, 0.6, 0.5, 0.0];
+            assert_eq!(cache.pack(moved.clone(), true).unwrap(), pack(moved).unwrap());
+        }
+        let stats = cache.snapshot().unwrap();
+        assert_eq!((stats.bvh_builds, stats.refits), (1, 16));
+    }
+
+    #[test]
+    fn refit_declines_a_changed_split_axis_or_tie_relation() {
+        let cache = LayoutCache::default();
+        let base: Vec<_> = (0..60).map(tri).collect();
+        cache.pack(base.clone(), true).unwrap();
+        let mut moved = base.clone();
+        for t in &mut moved {
+            for v in &mut t.vertices {
+                v[1] *= 32.0;
+            }
+        }
+        assert_eq!(cache.pack(moved.clone(), true).unwrap(), pack(moved).unwrap());
+        let mut tied = base;
+        tied[1].vertices[0][0] += 0.5;
+        assert_eq!(cache.pack(tied.clone(), true).unwrap(), pack(tied).unwrap());
+        let stats = cache.snapshot().unwrap();
+        assert_eq!((stats.bvh_builds, stats.refits), (3, 0));
+    }
+
     #[test]
     fn bypass_does_not_evict_or_grow_the_resident_entry() {
         let cache = LayoutCache::default();

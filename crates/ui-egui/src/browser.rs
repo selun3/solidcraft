@@ -2039,7 +2039,10 @@ pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String
 /// and holds the whole History, so it fills the window's height instead of hugging its rows (#14566).
 /// The panel host still folds it to its header when the user folds it.
 pub(crate) fn holds_compact_history(app: &SolveApp) -> bool {
-    app.ui.layout == crate::ui_kit::LayoutMode::Docked && app.preferences.history_in_browser && !crate::render_workspace::active(app)
+    app.ui.layout == crate::ui_kit::LayoutMode::Docked
+        && app.preferences.history_in_browser
+        && !crate::render_workspace::active(app)
+        && !crate::animation_workspace::owns_editor_layout(app)
 }
 
 fn prepare_model(app: &mut SolveApp) {

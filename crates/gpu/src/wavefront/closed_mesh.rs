@@ -6,12 +6,16 @@ use robust::{Coord3D, orient3d};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     job::{CancelToken, ErrorCode, JobError, Result},
-    optical_boundary::{ContactIndex, forbidden_contact},
+    optical_boundary::{ContactIndex, PREDICATE_MAX_COORDINATE, forbidden_contact},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_FACES: usize = 128;
+// Analytic box placement is unchanged. The retained-mesh path below
+// instead checks the shared scene domain and exact contact-index domain.
 pub(super) const TILED_PLACEMENT_EXTENT_MM: f32 = 2048.0;
+const CONTACT_INDEX_SCALE: f64 = 16_777_216.0;
+const _: () = assert!(super::SCENE_MAX_CENTERED_MM * CONTACT_INDEX_SCALE <= PREDICATE_MAX_COORDINATE);
 pub(super) const LARGE_FACES: usize = 5120;
 pub(super) const AUDIT_MAX_FACES: usize = 100_000;
 
@@ -90,7 +94,6 @@ fn first_contact(raw: &[[Vec3; 3]], cancel: &CancelToken) -> Result<(bool, usize
     Ok((checked.first_forbidden.is_some(), checked.exact_pairs))
 }
 fn contact_budgeted(raw: &[[Vec3; 3]], audit: bool, cancel: &CancelToken) -> Result<ContactResult> {
-    const INDEX_SCALE: f64 = 16_777_216.0;
     let (index_cap, build_steps, query_steps) = if audit {
         // A separate budget, never inherited by rendering. Merge-sort depth
         // is under 18; 32 steps/triangle covers Morton keys, merge and tree.
@@ -100,7 +103,7 @@ fn contact_budgeted(raw: &[[Vec3; 3]], audit: bool, cancel: &CancelToken) -> Res
     } else {
         (32 * 1024, 4096, MAX_FACES * (2 * MAX_FACES))
     };
-    let scale = |t: [Vec3; 3]| t.map(|p| p * INDEX_SCALE);
+    let scale = |t: [Vec3; 3]| t.map(|p| p * CONTACT_INDEX_SCALE);
     let exhausted = || JobError::new(ErrorCode::LimitExceeded, "Penumbra closed mesh: contact index budget exhausted");
     let index_bytes = ContactIndex::required_bytes(raw.len())?;
     if index_bytes > index_cap {
@@ -361,12 +364,14 @@ pub(super) fn certify_extended_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi:
 
 pub(super) fn certify_tiled_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<Vec<f32>> {
     // Change placement, not shape size: keep the previous 1024 mm maximum
-    // span. Retained f32 positions are not moved, rescaled or welded before
-    // certification. 2048 × 2^24 stays below the index's 1e12 domain.
+    // span. Certify the uploaded f32 positions, without moving, rescaling
+    // or welding them. The shared scene domain stays within the exact
+    // self-contact index domain by the compile-time check above. The
+    // inter-body separation certificate still uses actual scene-scale ULPs.
     if (0..3).any(|axis| hi[axis] - lo[axis] > 1024.0) {
         return Err(invalid("Penumbra tiled optical shell exceeds its 1024 mm local span"));
     }
-    certify_placement(input, eye, lo, hi, TILED_PLACEMENT_EXTENT_MM, cancel)
+    certify_placement(input, eye, lo, hi, super::SCENE_MAX_CENTERED_MM as f32, cancel)
 }
 
 fn certify_placement(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, extent: f32, cancel: &CancelToken) -> Result<Vec<f32>> {
@@ -550,10 +555,35 @@ mod tests {
         for p in far.iter_mut().flatten() {
             p[0] -= 900.;
         }
-        assert!(certify_tiled_placement(&far, eye, [-2200., 500., 0.], [-2192., 508., 8.], &c).is_err());
+        assert_eq!(certify_tiled_placement(&far, eye, [-2200., 500., 0.], [-2192., 508., 8.], &c).unwrap(), ids);
         let wide = base.iter().map(|t| t.map(|[x, y, z]| [x * 140., y, z])).collect::<Vec<_>>();
         assert!(certify_tiled_placement(&wide, eye, [0.; 3], [1120., 8., 8.], &c).is_err());
     }
+    #[test]
+    fn tiled_retained_placement_at_scene_scale_preserves_the_certificate() {
+        let c = CancelToken::default();
+        let base = tetra();
+        let ids = plane_ids(&base, &c).unwrap();
+        let test = |x: f32, eye: V3| {
+            let triangles = base.iter().map(|t| t.map(|[a, b, d]| [a + x, b, d])).collect::<Vec<_>>();
+            certify_tiled_placement(&triangles, eye, [x, 0., 0.], [x + 8., 8., 8.], &c)
+        };
+        for x in [-8192., -4540., 4540., 8192.] {
+            assert_eq!(test(x, [0., 0., 30.]).unwrap(), ids);
+            assert!(test(x, [x + 1., 1., 1.]).is_err());
+        }
+        let edge = super::super::SCENE_MAX_CENTERED_MM as f32;
+        assert_eq!(test(-edge, [0., 0., 30.]).unwrap(), ids);
+        assert!(test(-edge - 1., [0., 0., 30.]).is_err());
+        assert!(test(edge - 7., [0., 0., 30.]).is_err());
+        assert!(test(-8192., [0., f32::NAN, 30.]).is_err());
+        let mut open = base.clone();
+        open.pop();
+        let open = open.iter().map(|t| t.map(|[x, y, z]| [x + 8192., y, z])).collect::<Vec<_>>();
+        let error = certify_tiled_placement(&open, [0., 0., 30.], [8192., 0., 0.], [8200., 8., 8.], &c).unwrap_err();
+        assert!(error.to_string().contains("open or nonidentical triangle seam"));
+    }
+
     #[test]
     fn axis_lattice_handles_large_model_and_tiny_coordinates_exactly() {
         let c = CancelToken::default();

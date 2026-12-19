@@ -1046,6 +1046,16 @@ pub(crate) fn scene_pick_slack(app: &SolveApp) -> f64 {
 /// it (the perspective preference, [`SolveApp::view_fov`]). Render owns an explicit product camera,
 /// including its saved/custom FOV.
 pub(crate) fn drawn_camera(app: &SolveApp) -> Camera {
+    if crate::animation_workspace::owns_editor_layout(app)
+        && let Some(camera) = app.animation_output_camera
+    {
+        return camera;
+    }
+
+    inspection_camera(app)
+}
+
+pub(crate) fn inspection_camera(app: &SolveApp) -> Camera {
     let mut cam = app.cam;
     // The flat pattern's own camera is drawn flat: the model view's perspective is not its.
     if !crate::render_workspace::active(app) && !crate::dialogs_sheet::flat_active(app) {
@@ -11835,8 +11845,27 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The flat view turns nothing: a turn begun before it came up stops where it is.
         crate::occurrence_rotate::end(app);
     }
-    let input =
-        if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
+    let input = if flat {
+        crate::dialogs_sheet::navigate(app, ui, rect, &resp)
+    } else if crate::animation_workspace::owns_editor_layout(app) && app.animation_output_camera.is_some() {
+        CameraInput {
+            hover: None,
+            scroll: 0.0,
+            mods: egui::Modifiers::NONE,
+            middle: false,
+            secondary_down: false,
+            primary_down: false,
+            primary_pressed: false,
+            inside: false,
+            axes: egui::Rect::NOTHING,
+            pinch: 1.0,
+            pan: egui::Vec2::ZERO,
+            primary_nav: None,
+            mode: None,
+        }
+    } else {
+        crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL)
+    };
     // The face under a still pointer keeps its highlight while the view moves under it
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
@@ -15548,8 +15577,15 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 return;
             };
-            let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
-            let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
+            let navigation =
+                if app.ui.show_navigation_bar && !(crate::animation_workspace::owns_editor_layout(app) && app.animation_output_camera.is_some()) {
+                    crate::navigation_bar_view::measured(app, ctx, rect).rect
+                } else {
+                    Rect::NOTHING
+                };
+            let orbit = crate::navigation_bar_view::canvas_caps(app).orbit
+                && !crate::animation_workspace::compact_monitor(app, rect)
+                && !(crate::animation_workspace::owns_editor_layout(app) && app.animation_output_camera.is_some());
             let (usable, full) = usable;
             let layout = if app.viewport.card {
                 crate::viewport_layout::Layout::host_with_axis(rect, &usable, crate::view_gizmo::style(app), egui::Vec2::ZERO, navigation, orbit)
@@ -15574,7 +15610,12 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             }
             return;
         }
-        let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
+        let navigation =
+            if app.ui.show_navigation_bar && !(crate::animation_workspace::owns_editor_layout(app) && app.animation_output_camera.is_some()) {
+                crate::navigation_bar_view::measured(app, ctx, rect).rect
+            } else {
+                Rect::NOTHING
+            };
         app.viewport.layout = Some(crate::viewport_layout::Layout::with_content(
             rect,
             rect,
@@ -15688,11 +15729,15 @@ fn window_region(app: &SolveApp, rect: Rect) -> solidcraft_engine::panels::Panel
 /// The opt-in host paints its existing controls after resolving actual Area
 /// visibility. This does not render the scene or call navigation::handle again.
 pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
+    if crate::animation_workspace::owns_editor_layout(app) && app.animation_output_camera.is_some() {
+        return;
+    }
+
     if crate::view_window_drag::unanchored(app, ui.ctx(), app.docs.views.active().id) {
         return;
     }
     refresh_layout(app, ui.ctx());
-    if crate::navigation_bar_view::canvas_caps(app).orbit {
+    if crate::navigation_bar_view::canvas_caps(app).orbit && !crate::animation_workspace::compact_monitor(app, rect) {
         axis_view(app, ui, rect, true);
         if !crate::render_workspace::active(app) {
             crate::view_angles::show(app, ui, rect);

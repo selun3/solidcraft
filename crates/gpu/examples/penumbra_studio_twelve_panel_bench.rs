@@ -50,12 +50,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
-        return Err("usage: native-panels NEW_OUTPUT all|quick".into());
+        return Err("usage: native-panels NEW_OUTPUT all|quick|tree".into());
     }
     let out = Path::new(&args[1]);
     fs::create_dir(out)?;
     let hw = args[2] == "all";
-    if !hw && args[2] != "quick" {
+    let test_tree = args[2] == "tree";
+    if !hw && args[2] != "quick" && !test_tree {
         return Err("unknown evaluation profile".into());
     }
     let l = panels();
@@ -83,6 +84,43 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     drop(u);
     drop(w);
+    if test_tree {
+        let tree = wavefront::studio_light_tree_benchmark_host(l.clone())?;
+        for seed in [37, 211] {
+            j += 1;
+            capture(&tree, out, &format!("twelve-tree-{seed}"), j, base.clone(), &r, options(24, seed)?)?;
+        }
+        drop(tree);
+
+        let few = l[..4].to_vec();
+        let tree = wavefront::studio_light_tree_benchmark_host(few.clone())?;
+        let uniform = wavefront::studio_panels_benchmark_host(few.clone(), false)?;
+        capture(&tree, out, "four-tree", j + 1, base.clone(), &r, options(8, 41)?)?;
+        capture(&uniform, out, "four-uniform", j + 2, base.clone(), &r, options(8, 41)?)?;
+        for ext in ["png", "exr"] {
+            assert_eq!(fs::read(out.join(format!("four-tree.{ext}")))?, fs::read(out.join(format!("four-uniform.{ext}")))?);
+        }
+        drop(tree);
+        drop(uniform);
+
+        // The qualification host follows the ordinary film route and request
+        // validation, but enables a different finite-light proposal.
+        let host = wavefront::light_tree_qualification_host()?;
+        let ordinary = wavefront::automatic_host()?;
+        let mut mixed = options(24, 37)?;
+        let cone = json!({"emitted_axis":[0.,0.,-1.],"inner_half_angle_radians":0.18,"outer_half_angle_radians":0.5});
+        mixed.lighting = serde_json::from_value(json!({
+            "environment":[0,0,0], "area_lights":few,
+            "punctual_lights":[
+                {"position_mm":[0.,0.,19.],"color":[1.,0.5,0.25],"intensity":1.0,
+                    "reference_distance_mm":20., "minimum_distance_mm":1.0,"cone":null},
+                {"position_mm":[15.,0.,40.],"color":[0.25,0.5,1.],"intensity":0.6,
+                    "reference_distance_mm":20., "minimum_distance_mm":1.0,"cone":cone}
+            ]
+        }))?;
+        capture(&host, out, "six-mixed-tree", j + 3, base.clone(), &r, mixed)?;
+        capture(&ordinary, out, "six-mixed-ordinary", j + 4, base.clone(), &r, mixed)?;
+    }
     if hw {
         for (i, panel) in l.into_iter().enumerate() {
             let h = wavefront::studio_panels_benchmark_host(vec![panel], false)?;

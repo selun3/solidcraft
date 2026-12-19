@@ -39,6 +39,8 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("sc_ribbon_search")));
     let labels: Vec<_> = Stage::ALL.iter().map(|stage| app.tr_by_id(stage.label()).to_string()).collect();
     let selected = Stage::ALL.iter().position(|s| *s == app.render_workspace.view.stage).unwrap_or(0);
+    // Keep Render reachable when the modern Shots strip is hidden.
+    let shots_owns_start = app.preferences.render_shots_strip && !app.preferences.render_legacy_image_defaults;
     let catalog = app.ribbon_catalog(ui.ctx());
     let jobs: Vec<_> = catalog
         .iter()
@@ -48,7 +50,7 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         .filter_map(|node| {
             let crate::ui_intent::NodeKind::Action(a) = &node.kind else { return None };
             let crate::ui_intent::ActionRef::Command { id, .. } = &a.action else { return None };
-            (a.availability != crate::ui_intent::Availability::Hidden)
+            (a.availability != crate::ui_intent::Availability::Hidden && !(shots_owns_start && id.as_str() == "render.start"))
                 .then(|| (node, id, a, ui_kit::present::resolve(&a.label), crate::toolbar::disabled_reason(a)))
         })
         .collect();
@@ -96,7 +98,12 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
                 let _ = app.run("view.render_select", serde_json::json!({"kind":"output"}));
             }
         }
-        crate::render_workspace::live::controls(app, ui);
+        // Mode control is available before the first live image, after a refusal,
+        // and in the result viewer. Do not make a picture a prerequisite to request one.
+        crate::render_workspace::live::mode_control(app, ui);
+        if !crate::render_workspace::result_active(app) && !crate::render_workspace::comparison_active(app) {
+            crate::render_workspace::live::controls(app, ui);
+        }
         stage_tools(app, ui);
     });
 }
@@ -158,8 +165,10 @@ fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let note = ui_kit::StageBar::note_bounded(ui, &label, available).backing_on_hover_text(format!("{label}\n\n{}", app.tr_by_id(help)));
                 crate::scenario::publish_rect("render:preview_note", note.rect);
             }
-            if ui_kit::StageBar::icon_action(ui, "camera", tr!(app, "render.preview_image_settings_help")).clicked() {
-                app.start("render.settings.get");
+            // This action inspects the camera, not renderer/image settings.
+            // Keep its accessible name aligned with the actual command.
+            if ui_kit::StageBar::icon_action(ui, "camera", tr!(app, "cmd.render_camera_get")).clicked() {
+                app.start("render.camera.get");
             }
         }
         Stage::Light => {
@@ -182,7 +191,7 @@ fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             if let Some(command) = solidcraft_engine::find_command("render.settings.set") {
                 let info = crate::render_workspace::interactive_command_info(app, command);
-                let response = ui_kit::compact_icon_label_button(ui, tr!(app, "render.shots_save"), command.icon, info.enabled);
+                let response = ui_kit::compact_icon_label_button(ui, tr!(app, "render.shots_new"), command.icon, info.enabled);
                 crate::scenario::publish_target("render:stage:save_shot", response.rect);
                 if response.clicked() {
                     app.start(command.id);

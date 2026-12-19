@@ -1421,9 +1421,14 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
 }
 
 /// A ribbon tab's name wherever the tab is named (its tab, the toolbar's menu, Preferences): the
-/// name the person gave it in Customize Toolbar's saved settings, else its own [`ribbon_label`].
+/// name the person gave it in Customize Toolbar's saved settings, else its localized default.
 pub(crate) fn tab_title(app: &SolveApp, tab: &str) -> String {
-    app.toolbar_custom.tab_names.get(tab).cloned().unwrap_or_else(|| ribbon_label(app, tab))
+    app.toolbar_custom.tab_names.get(tab).cloned().unwrap_or_else(|| match tab {
+        "ANIMATION" => tr!(app, "Animate").to_owned(),
+        crate::animation_workspace::EDIT_TAB => tr!(app, "ui.edit").to_owned(),
+        crate::animation_workspace::EXPORT_TAB => tr!(app, "file_menu.export").to_owned(),
+        _ => ribbon_label(app, tab),
+    })
 }
 
 /// Ribbon headings use the translated labels, with normal word casing instead of registry caps.
@@ -1460,7 +1465,13 @@ pub(crate) const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
 
 /// Plugin workspaces draw a separate, manifest-owned ribbon.
 pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
-    if crate::plugin_workspaces::active_id(app).is_some() { Vec::new() } else { crate::workspace::visible_tabs(app) }
+    if crate::plugin_workspaces::active_id(app).is_some() {
+        Vec::new()
+    } else if animation_owns_ribbon(app) {
+        vec!["ANIMATION", crate::animation_workspace::EDIT_TAB, crate::animation_workspace::EXPORT_TAB]
+    } else {
+        crate::workspace::visible_tabs(app)
+    }
 }
 
 /// Returns `Some(already shown)` when a tab was clicked.
@@ -1495,8 +1506,8 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             active: &app.ui.tab,
             // A plus after the last tab opens the toolbar's menu, so tabs can be shown or hidden
             // without knowing about the right-click; it stays when every tab is hidden. The
-            // Render workspace's one tab can't be hidden.
-            add: (!render).then_some(add_tip.as_str()),
+            // Render and Animation workspaces have a fixed tab.
+            add: (!render && !animation_owns_ribbon(app)).then_some(add_tip.as_str()),
             menu_open_from: &|rect| crate::context_menu::open_from(app, rect, &crate::context_menu::Target::Toolbar),
             search_width: if in_ribbon {
                 crate::ui_kit::CommandSearch::closed_width(ui.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref())
@@ -1549,16 +1560,29 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
     }
 }
 
+fn animation_owns_ribbon(app: &SolveApp) -> bool {
+    crate::animation_workspace::active(app) && crate::plugin_workspaces::active_id(app).is_none()
+}
+
 /// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
-/// its own stage bar whole.
+/// its own stage bar whole. Animate honors the same preference as Design.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
     app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
+}
+
+/// Export has two native rows of choices even if the command labels are hidden.
+fn expanded_ribbon_height(app: &SolveApp) -> f32 {
+    ribbon_height(
+        app.preferences.ribbon_labels
+            || (animation_owns_ribbon(app)
+                && matches!(app.ui.tab.as_str(), crate::animation_workspace::EDIT_TAB | crate::animation_workspace::EXPORT_TAB)),
+    )
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
 /// then open over the view.
 pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
-    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(app.preferences.ribbon_labels) }
+    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { expanded_ribbon_height(app) }
 }
 
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
@@ -1599,7 +1623,7 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     let (height, margin) = if render {
         (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
     } else {
-        (ribbon_height(app.preferences.ribbon_labels), Container::for_layout(layout, Surface::Chrome).gap())
+        (expanded_ribbon_height(app), Container::for_layout(layout, Surface::Chrome).gap())
     };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
@@ -1689,7 +1713,7 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     let t = Tokens::get();
     let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let full = ribbon_height(app.preferences.ribbon_labels);
+    let full = expanded_ribbon_height(app);
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
     let r = if floating {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
@@ -2178,6 +2202,104 @@ pub(crate) fn button_icon(id: &str, icon: &'static str) -> &'static str {
     if id == "sketch.finish" { "finish" } else { icon }
 }
 
+/// Animation's authoring actions are ordinary ribbon buttons. Transport and
+/// clip selection stay next to the timeline, not duplicated in the ribbon.
+fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
+    let title = tr!(app, "tab_strip.workspace_animation").to_owned();
+    let edit = tr!(app, "animation.workspace.edit_keys").to_owned();
+    let explode = tr!(app, "cmd.explode_create").to_owned();
+    let actions = [("motion.study", edit.as_str(), "animation_edit_keys"), ("explode.create", explode.as_str(), "explode")];
+    let enabled = crate::animation_workspace::actions_enabled(app);
+    let labels = app.preferences.ribbon_labels;
+    let ctx = ui.ctx().clone();
+    let menu = ui.scope_id().with(("sc_animation_ribbon_menu", app.session.uid, app.docs.views.active().id));
+    let open = ui_kit::Menu::is_open(&ctx, menu);
+    let items = || {
+        actions
+            .iter()
+            .map(|&(id, label, icon)| {
+                let mut item = ui_kit::Item::action(id, label, icon);
+                item.enabled = enabled;
+                item
+            })
+            .collect::<Vec<_>>()
+    };
+    let row = ribbon::Row {
+        groups: vec![ribbon::Group {
+            key: "animation",
+            name: &title,
+            label: &title,
+            tip: &title,
+            buttons: actions
+                .iter()
+                .map(|&(id, label, icon)| ribbon::Button {
+                    id,
+                    run: id,
+                    label,
+                    name: label,
+                    icon,
+                    size: if labels {
+                        ribbon::ButtonSize { width: ribbon::button_width(ui.painter(), label), min_width: ribbon::BUTTON_MIN_WIDTH }
+                    } else {
+                        ribbon::ButtonSize { width: 40.0, min_width: 40.0 }
+                    },
+                    enabled,
+                    planned: false,
+                    pressed: false,
+                    exit: false,
+                    split: None,
+                    app_paints: false,
+                    covers: &[],
+                })
+                .collect(),
+            cells: Vec::new(),
+            commands: actions.iter().map(|entry| entry.0).collect(),
+            icon: Some("ws_animate"),
+            enabled,
+            open,
+            running: None,
+            more: items(),
+        }],
+        labels,
+        small_icons: false,
+        accent: crate::workspace::tab_accent(&Tokens::get(), "ANIMATION"),
+        exit: false,
+        reveal: None,
+        more_tip: solidcraft_ui_text::tr_label("More toolbar panels"),
+        handles: RIBBON_HANDLES,
+    };
+    let out = ribbon::show(ui, &row, rect, &mut |_| None);
+    for drawn in &out.buttons {
+        let _ = drawn.response.clone().backing_on_hover_text(actions[drawn.index].1);
+    }
+    let mut run = out.menu_picked.into_iter().map(|item| item.id).next();
+    let mut toggle = false;
+    for action in out.actions {
+        match action {
+            ribbon::Action::Run { id, .. } => run = Some(id),
+            ribbon::Action::Section { .. } | ribbon::Action::Open { .. } => toggle = true,
+            _ => {}
+        }
+    }
+    if open && toggle {
+        ui_kit::Menu::dismiss(&ctx, menu);
+    } else if let Some(group) = out.groups.first().filter(|_| open || toggle)
+        && let Some(picked) = ui_kit::Menu::popup(&ctx, menu, ui_kit::MenuAnchor::Rect(group.label), &items(), toggle).picked
+    {
+        run = Some(picked.id);
+    }
+    if enabled {
+        if matches!(run.as_deref(), Some("motion.study" | "explode.create")) {
+            app.ui.ribbon_open = false;
+        }
+        match run.as_deref() {
+            Some("motion.study") => crate::animation_workspace::edit_keys_from_ribbon(app),
+            Some("explode.create") => app.start("explode.create"),
+            _ => {}
+        }
+    }
+}
+
 /// One pass of the ribbon in `shape`. Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) -> Option<bool> {
     let t = Tokens::get();
@@ -2212,10 +2334,13 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         let render = crate::render_workspace::active(app);
         let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
+        let animation = crate::animation_workspace::active(app);
         let plugin_workspace = app.plugin_workspaces.active_label();
         let switcher = app_bar::Switcher {
             name: if let Some((name, _)) = plugin_workspace.as_ref() {
                 name
+            } else if animation {
+                app.tr_label("Animation")
             } else if render {
                 tr!(app, "ui.render")
             } else if drawing {
@@ -2226,6 +2351,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             caption: tr!(app, "ui.ribbon_workspace"),
             icon: if let Some((_, icon)) = plugin_workspace.as_ref() {
                 icon
+            } else if animation {
+                "ws_animate"
             } else if render {
                 "ws_render"
             } else if drawing {
@@ -2262,6 +2389,17 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         let tab_click = ribbon_tabs(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), pos2(r.right(), r.top() + TAB_ROW_HEIGHT)));
         if folded {
             crate::scenario::publish_rect("ribbon:folded", r);
+            return tab_click;
+        }
+        if animation {
+            let surface = Rect::from_min_max(pos2(ribbon_left, r.top() + TAB_ROW_HEIGHT), r.max);
+            if app.ui.tab == crate::animation_workspace::EXPORT_TAB {
+                crate::animation_workspace::export_ribbon(app, ui, surface);
+            } else if app.ui.tab == crate::animation_workspace::EDIT_TAB {
+                crate::animation_workspace::edit_ribbon(app, ui, surface);
+            } else {
+                animation_ribbon(app, ui, surface);
+            }
             return tab_click;
         }
         // Panels.
@@ -3826,7 +3964,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                     continue;
                 }
-                if crate::render_workspace::assign::cancel(app) {
+                if crate::render_workspace::cancel_canvas_tool(app) {
                     app.last_escape = None;
                     continue;
                 }

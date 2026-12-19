@@ -129,6 +129,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
+         remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
+         camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name}] (replace annotations); \
+         camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
+         segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
+         retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
+         duplicate_movement?: {keys: [{joint,index,step}], offset} (copy selected Movement keys on their original tracks; cannot accompany other edits); \
          configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
          → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
@@ -1278,9 +1284,151 @@ pub(crate) fn study_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     by_name.or(by_id).ok_or_else(|| bad(cmd, format!("no motion study `{key}`")))
 }
 
+fn edit_camera_clip(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Result<Value> {
+    use crate::schema::motion::{CameraClipEdit, CameraClipOperation};
+    use solidcraft_doc::motion_camera_clip::{CameraClips, Source, edit::Change};
+    use solidcraft_doc::motion_preset_plan::Owner;
+    if p.as_object().is_none_or(|args| args.keys().any(|key| !matches!(key.as_str(), "study" | "camera_clip"))) {
+        return Err(bad(cmd, "camera clip edit cannot be combined with any other edit"));
+    }
+    let edit: CameraClipEdit = serde_json::from_value(p["camera_clip"].clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if edit.revision != s.revision {
+        return Err(bad(cmd, "the design changed; reopen the camera clip edit"));
+    }
+    let before = &s.doc.assembly.studies[index];
+    let mut after = before.clone();
+    let empty = CameraClips::empty(before.id);
+    let data = before.camera_clips.as_ref().unwrap_or(&empty);
+    let owner = Owner { document: s.uid, study: before.id, revision: s.revision };
+    let conversion = matches!(&edit.operation, CameraClipOperation::ConvertKeys);
+    if !conversion && !before.camera_keys.is_empty() {
+        return Err(bad(cmd, "convert the authored camera keys before inserting clips"));
+    }
+    let next = match edit.operation {
+        CameraClipOperation::Insert { at, duration, name, keys } => data.insert(before.steps, at, Source { id: 0, name, duration, keys }),
+        CameraClipOperation::Trim { clip, start, end } => data.edit(before.steps, owner, clip, Change::Trim { start, end }),
+        CameraClipOperation::Move { clip, start } => data.edit(before.steps, owner, clip, Change::Move { start }),
+        CameraClipOperation::Cut { clip, at } => data.edit(before.steps, owner, clip, Change::Cut { at }),
+        CameraClipOperation::Delete { clip } => data.remove(before.steps, clip),
+        CameraClipOperation::ConvertKeys => {
+            if before.camera_keys.is_empty() || !data.clips.is_empty() {
+                return Err(bad(cmd, "conversion needs authored keys and no placed clips"));
+            }
+            let mut keys = before.camera_keys.clone();
+            if keys[0].at > 0.0 {
+                let mut first = keys[0].clone();
+                first.at = 0.0;
+                keys.insert(0, first);
+            }
+            if let Some(mut last) = keys.last().filter(|k| k.at < 1.0).cloned() {
+                last.at = 1.0;
+                keys.push(last);
+            }
+            data.insert(before.steps, 0.0, Source { id: 0, name: "Camera".into(), duration: f64::from(before.steps), keys })
+        }
+    }
+    .map_err(|why| bad(cmd, why))?;
+    after.camera_clips = Some(next);
+    if conversion {
+        after.camera_keys.clear();
+    }
+    after.validate_editor_metadata().map_err(|why| bad(cmd, why))?;
+    let reply = typed_reply(
+        cmd,
+        MotionStudySaved {
+            study: after.id,
+            name: after.name.clone(),
+            steps: after.steps,
+            keys: after.keys.len(),
+            warnings: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )?;
+    if &after != before {
+        s.doc_mut().assembly.studies[index] = after;
+    }
+    Ok(reply)
+}
+
 fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.study";
     let existing = if p.get("study").is_some() { Some(study_index(s, p, cmd)?) } else { None };
+    if p.get("camera_clip").is_some() {
+        return edit_camera_clip(s, p, existing.ok_or_else(|| bad(cmd, "camera clip edit needs an existing study"))?, cmd);
+    }
+
+    if let Some((field, raw)) = ["retime_movement", "duplicate_movement"].into_iter().find_map(|field| p.get(field).map(|raw| (field, raw))) {
+        if p.as_object().is_none_or(|args| args.keys().any(|key| key != "study" && key != field)) {
+            return Err(bad(cmd, format!("{field} cannot be combined with other study edits")));
+        }
+        let index = existing.ok_or_else(|| bad(cmd, format!("{field} requires an existing study")))?;
+        let before = &s.doc.assembly.studies[index];
+        let keys = if field == "retime_movement" {
+            let op = serde_json::from_value::<crate::schema::motion::MotionStudyRetime>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            super::motion_retime::retimed_keys(&before.keys, before.steps, &op)
+        } else {
+            let op = serde_json::from_value::<crate::schema::motion::MotionStudyDuplicate>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            super::motion_retime::duplicated_keys(&before.keys, before.steps, &op)
+        }
+        .map_err(|why| bad(cmd, why))?;
+        let mut after = before.clone();
+        after.keys = keys;
+        if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &after).into_iter().next() {
+            return Err(bad(cmd, err));
+        }
+        let warnings = study_limit_warnings(s, &after.keys);
+        let reply = typed_reply(
+            cmd,
+            MotionStudySaved {
+                study: after.id,
+                name: after.name.clone(),
+                steps: after.steps,
+                keys: after.keys.len(),
+                warnings,
+                param_warnings: Vec::new(),
+            },
+        )?;
+        s.doc_mut().assembly.studies[index] = after;
+        return Ok(reply);
+    }
+    if let Some(raw) = p.get("segment_easing") {
+        if p.as_object().is_none_or(|args| args.keys().any(|key| !matches!(key.as_str(), "study" | "segment_easing"))) {
+            return Err(bad(cmd, "segment_easing cannot be combined with other study edits"));
+        }
+        let index = existing.ok_or_else(|| bad(cmd, "segment_easing requires an existing study"))?;
+        let mut after = s.doc.assembly.studies[index].clone();
+        let op = serde_json::from_value::<crate::schema::motion::MotionStudySegmentEasing>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+        let track =
+            after.keys.iter_mut().find(|k| (k.joint, k.index) == (op.joint, op.index)).ok_or_else(|| bad(cmd, "movement track no longer exists"))?;
+        use solidcraft_doc::motion::SegmentEasingError;
+        track.set_segment_easing(op.start, op.end, op.easing).map_err(|why| {
+            bad(
+                cmd,
+                match why {
+                    SegmentEasingError::MissingSegment => "movement segment no longer exists",
+                    SegmentEasingError::FormulaSegment => "a formula segment cannot be replaced by a preset",
+                },
+            )
+        })?;
+        if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &after).into_iter().next() {
+            return Err(bad(cmd, err));
+        }
+        let reply = typed_reply(
+            cmd,
+            MotionStudySaved {
+                study: after.id,
+                name: after.name.clone(),
+                steps: after.steps,
+                keys: after.keys.len(),
+                warnings: study_limit_warnings(s, &after.keys),
+                param_warnings: Vec::new(),
+            },
+        )?;
+        if after != s.doc.assembly.studies[index] {
+            s.doc_mut().assembly.studies[index] = after;
+        }
+        return Ok(reply);
+    }
     let steps = match p.get("steps") {
         Some(v) => {
             let n = v.as_f64().filter(|n| n.is_finite() && *n >= 1.0 && *n <= 100_000.0).ok_or_else(|| bad(cmd, "`steps` must be 1…100000"))?;
@@ -1377,17 +1525,50 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
+    let markers: Option<Vec<solidcraft_doc::motion::StudyMarker>> =
+        p.get("markers").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
+    if cur_study.is_some_and(|study| study.camera_clips.as_ref().is_some_and(|film| !film.clips.is_empty())) && p.get("camera_keys").is_some() {
+        return Err(bad(cmd, "delete placed camera clips before replacing camera keys"));
+    }
+
+    let camera_keys: Option<Vec<solidcraft_doc::study_camera::StudyCameraKey>> =
+        p.get("camera_keys").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
+    if let Some(keys) = &camera_keys {
+        solidcraft_doc::study_camera::validate(keys).map_err(|e| bad(cmd, e))?;
+    }
+
+    let remove_joint_track = p
+        .get("remove_joint_track")
+        .map(|raw| serde_json::from_value::<crate::schema::motion::MotionStudyJointTrack>(raw.clone()).map_err(|e| bad(cmd, e.to_string())))
+        .transpose()?;
+    if let Some(remove) = remove_joint_track {
+        if p.get("keys").is_some() {
+            return Err(bad(cmd, "remove_joint_track and keys are mutually exclusive"));
+        }
+        let current = cur_study.ok_or_else(|| bad(cmd, "remove_joint_track requires an existing study"))?;
+        keys.clone_from(&current.keys);
+        let before = keys.len();
+        keys.retain(|key| (key.joint, key.index) != (remove.joint, remove.index));
+        if keys.len() == before {
+            return Err(bad(cmd, "the joint track no longer exists"));
+        }
+    }
+    let replaces_keys = p.get("keys").is_some() || p.get("remove_joint_track").is_some();
     let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
     let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
-    let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
+    let eff_keys = if replaces_keys { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
     let preview_study = MotionStudy {
-        id: 0,
+        id: cur_study.map_or(0, |m| m.id),
         name: str_(p, "name").map(str::to_string).or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
         steps: total_steps,
         keys: eff_keys,
         configs: eff_configs,
         params: eff_params,
+        camera_keys: camera_keys.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.camera_keys.clone())),
+        camera_clips: cur_study.and_then(|m| m.camera_clips.clone()),
+        markers: markers.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.markers.clone())),
     };
+    preview_study.validate_editor_metadata().map_err(|why| bad(cmd, why))?;
     if configs.is_some() || param_keys.is_some() {
         let check_steps: BTreeSet<u32> = preview_study.configs.iter().map(|c| c.step).chain(preview_study.params.iter().map(|p| p.step)).collect();
         for st in check_steps {
@@ -1416,11 +1597,17 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(n) = steps {
                 m.steps = n;
             }
-            if p.get("keys").is_some() {
+            if replaces_keys {
                 m.keys = keys;
             }
             if let Some(cs) = configs {
                 m.configs = cs;
+            }
+            if let Some(markers) = markers {
+                m.markers = markers;
+            }
+            if let Some(keys) = camera_keys {
+                m.camera_keys = keys;
             }
             if let Some(ps) = param_keys {
                 m.params = ps;
@@ -1441,6 +1628,9 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 keys,
                 configs: configs.unwrap_or_default(),
                 params: param_keys.unwrap_or_default(),
+                camera_keys: camera_keys.unwrap_or_default(),
+                camera_clips: None,
+                markers: markers.unwrap_or_default(),
             };
             a.studies.push(m.clone());
             m
@@ -2367,7 +2557,18 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
     }
     let configs = m.configs.iter().map(|c| StudyConfigKeyInfo { step: c.step, config: c.config.clone() }).collect();
     let params = m.params.iter().map(|p| StudyParamKeyInfo { step: p.step, name: p.name.clone(), value: p.value.clone() }).collect();
-    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, configs, params, errors }
+    MotionStudyInfo {
+        id: m.id,
+        name: m.name.clone(),
+        steps: m.steps,
+        keys,
+        configs,
+        params,
+        errors,
+        camera_keys: m.camera_keys.clone(),
+        camera_clips: m.camera_clips.clone(),
+        markers: m.markers.clone(),
+    }
 }
 
 fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {

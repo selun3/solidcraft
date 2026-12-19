@@ -40,13 +40,32 @@ pub struct PngTask {
 }
 impl PngTask {
     pub fn new(request: &ImageRequest, rgba: Vec<u8>, cancel: CancelToken) -> Result<Self> {
+        Self::start(request, Some(rgba), cancel)
+    }
+
+    /// Accept ordered rows from a bounded producer. Call step to finish after the final row.
+    pub fn streaming(request: &ImageRequest, cancel: CancelToken) -> Result<Self> {
+        Self::start(request, None, cancel)
+    }
+
+    pub fn write_row(&mut self, index: usize, rgba: &[u8]) -> Result<()> {
+        self.cancel.check()?;
+        if !self.rgba.is_empty() || index != self.row || index >= self.height || rgba.len() != self.width * 4 {
+            return Err(encoding("invalid streaming PNG row"));
+        }
+        self.writer.as_mut().ok_or_else(|| encoding("PNG already completed"))?.write_all(rgba).map_err(encoding)?;
+        self.row += 1;
+        Ok(())
+    }
+
+    fn start(request: &ImageRequest, rgba: Option<Vec<u8>>, cancel: CancelToken) -> Result<Self> {
         let pixels = u64::from(request.width) * u64::from(request.height);
         if request.width == 0
             || request.height == 0
             || u64::from(request.width) > super::GPU_PATH_LIMITS.max_dimension
             || u64::from(request.height) > super::GPU_PATH_LIMITS.max_dimension
             || pixels > super::GPU_PATH_LIMITS.max_pixels
-            || rgba.len() as u64 != pixels * 4
+            || rgba.as_ref().is_some_and(|v| v.len() as u64 != pixels * 4)
         {
             return Err(JobError::new(ErrorCode::InvalidRequest, "invalid PNG dimensions or RGBA length"));
         }
@@ -58,7 +77,15 @@ impl PngTask {
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         let writer = encoder.write_header().and_then(|w| w.into_stream_writer()).map_err(encoding)?;
-        Ok(Self { rgba, row: 0, width: request.width as usize, height: request.height as usize, bytes, writer: Some(writer), cancel })
+        Ok(Self {
+            rgba: rgba.unwrap_or_default(),
+            row: 0,
+            width: request.width as usize,
+            height: request.height as usize,
+            bytes,
+            writer: Some(writer),
+            cancel,
+        })
     }
 }
 fn encoding(e: impl std::fmt::Display) -> JobError {

@@ -57,6 +57,7 @@ pub mod rolling_circle;
 pub mod run;
 pub mod simplify;
 pub mod sketch;
+pub mod sphere_connection;
 pub mod surf;
 pub mod symmetry;
 pub mod torus_view;

@@ -1,0 +1,114 @@
+[
+  {
+    "mode": "base",
+    "arm": 1,
+    "width": 640,
+    "height": 360,
+    "samples": 4,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 113.610044,
+        "submit_to_complete_ms": 3770.99468,
+        "wall_ms": 3884.981149
+      },
+      {
+        "frame": 1,
+        "triangles": 1204109,
+        "prepare_submission_ms": 145.418292,
+        "submit_to_complete_ms": 3576.624587,
+        "wall_ms": 3722.411755
+      }
+    ],
+    "exact_files": 4,
+    "parallel_builds": 0,
+    "rss_kib": 609440,
+    "vram_peak_bytes": 2193829888,
+    "process_s": 7.830770606989972
+  },
+  {
+    "mode": "parallel",
+    "arm": 2,
+    "width": 640,
+    "height": 360,
+    "samples": 4,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 114.873304,
+        "submit_to_complete_ms": 3539.790502,
+        "wall_ms": 3655.130487
+      },
+      {
+        "frame": 1,
+        "triangles": 1204109,
+        "prepare_submission_ms": 150.273649,
+        "submit_to_complete_ms": 3282.853899,
+        "wall_ms": 3433.485035
+      }
+    ],
+    "exact_files": 4,
+    "parallel_builds": 2,
+    "rss_kib": 638916,
+    "vram_peak_bytes": 2193829888,
+    "process_s": 7.323397608997766
+  },
+  {
+    "mode": "parallel",
+    "arm": 3,
+    "width": 640,
+    "height": 360,
+    "samples": 4,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 116.123822,
+        "submit_to_complete_ms": 3537.619373,
+        "wall_ms": 3654.137304
+      },
+      {
+        "frame": 1,
+        "triangles": 1204109,
+        "prepare_submission_ms": 147.954737,
+        "submit_to_complete_ms": 3273.278487,
+        "wall_ms": 3421.498098
+      }
+    ],
+    "exact_files": 4,
+    "parallel_builds": 2,
+    "rss_kib": 639000,
+    "vram_peak_bytes": 2193829888,
+    "process_s": 7.295140111004002
+  },
+  {
+    "mode": "base",
+    "arm": 4,
+    "width": 640,
+    "height": 360,
+    "samples": 4,
+    "frames": [
+      {
+        "frame": 0,
+        "triangles": 1204109,
+        "prepare_submission_ms": 114.564838,
+        "submit_to_complete_ms": 3874.874844,
+        "wall_ms": 3989.816799
+      },
+      {
+        "frame": 1,
+        "triangles": 1204109,
+        "prepare_submission_ms": 144.162478,
+        "submit_to_complete_ms": 3571.09291,
+        "wall_ms": 3715.61875
+      }
+    ],
+    "exact_files": 4,
+    "parallel_builds": 0,
+    "rss_kib": 611816,
+    "vram_peak_bytes": 2193829888,
+    "process_s": 7.932134172995575
+  }
+]
