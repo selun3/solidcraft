@@ -618,6 +618,7 @@ struct Data {
     denoise_diagnostics: Option<super::DenoiseDiagnostics>,
     preview_retention_skips: u32,
     completed_duration: Option<std::time::Duration>,
+    ui_cancel_elapsed: Option<std::time::Duration>,
     punctual_diagnostics: Option<super::PunctualDiagnostics>,
     sampling: Option<super::adaptive::SamplingReport>,
     progress: Progress,
@@ -630,6 +631,7 @@ struct Record {
     can_pause: bool,
     preview_unavailable_reason: Option<&'static str>,
     started: web_time::Instant,
+    ui_cancel_started: std::sync::OnceLock<web_time::Instant>,
     presentation: Option<Arc<RetainedPresentation>>,
     textures: Option<super::textures::TextureSummary>,
     options: Option<RetainedOptions>,
@@ -650,6 +652,25 @@ struct Record {
 }
 
 impl Record {
+    // All cancellation paths publish under the status lock. A later poll
+    // only transports this measurement, never contributes to its duration.
+    fn publish_cancelled(&self, data: &mut Data) {
+        if data.progress.phase != Phase::Cancelled {
+            data.progress.phase = Phase::Cancelled;
+            data.ui_cancel_elapsed = self.ui_cancel_started.get().map(|start| start.elapsed());
+        }
+    }
+
+    fn request_cancel(&self, data: &mut Data) {
+        self.cancel.cancel();
+        data.preview = None;
+        if data.progress.phase == Phase::Queued {
+            self.publish_cancelled(data);
+        } else {
+            data.progress.phase = Phase::Cancelling;
+        }
+    }
+
     fn options(&self) -> Result<JobOptions> {
         match &self.options {
             None => Ok(JobOptions::default()),
@@ -697,9 +718,16 @@ impl JobHandle {
     pub fn captured_camera(&self) -> solidcraft_viewport::Camera {
         self.0.request.camera
     }
+    /// Optional diagnostic for the progress button. Repeated clicks keep
+    /// the first timestamp. No status lock, polling or I/O on the UI action.
+    pub fn trace_ui_cancel(&self) {
+        if std::env::var_os("SOLIDCRAFT_TRACE_UI_CANCEL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            self.0.ui_cancel_started.get_or_init(web_time::Instant::now);
+        }
+    }
     pub fn status(&self) -> Result<JobStatus> {
-        let data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
-        Ok(JobStatus {
+        let mut data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
+        let status = JobStatus {
             denoise_diagnostics: data.denoise_diagnostics,
             denoise_mask: data.frame.as_ref().and_then(|frame| frame.denoise_mask_info().cloned()),
             preview_retention_skips: data.preview_retention_skips,
@@ -722,7 +750,18 @@ impl JobHandle {
             paused: data.pause == PauseState::Parked && !self.0.cancel.is_cancelled() && !data.progress.phase.terminal(),
             error: data.error.clone(),
             frame: data.frame.as_ref().map(|f| f.info.clone()),
-        })
+        };
+        if let Some(duration) = data.ui_cancel_elapsed.take() {
+            drop(data);
+            use std::io::Write;
+            let JobId { session, serial, generation } = self.id();
+            let _ = writeln!(
+                std::io::stderr(),
+                "solidcraft_ui_cancel session={session} serial={serial} generation={generation} elapsed_ns={}",
+                duration.as_nanos()
+            );
+        }
+        Ok(status)
     }
     /// Pause a native worker job at a work boundary without discarding its
     /// integrator, accumulated samples, reservations, or last published image.
@@ -782,9 +821,7 @@ impl JobHandle {
         {
             let mut data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
             if !data.progress.phase.terminal() {
-                self.0.cancel.cancel();
-                data.preview = None;
-                data.progress.phase = if data.progress.phase == Phase::Queued { Phase::Cancelled } else { Phase::Cancelling };
+                self.0.request_cancel(&mut data);
             }
         }
         self.0.notify();
@@ -800,9 +837,7 @@ impl JobHandle {
         match self.0.data.try_lock() {
             Ok(mut data) => {
                 if !data.progress.phase.terminal() {
-                    self.0.cancel.cancel();
-                    data.preview = None;
-                    data.progress.phase = if data.progress.phase == Phase::Queued { Phase::Cancelled } else { Phase::Cancelling };
+                    self.0.request_cancel(&mut data);
                 }
             }
             Err(_) => self.0.cancel.cancel(),
@@ -1487,7 +1522,7 @@ fn terminal(handle: &JobHandle, error: JobError) {
             return;
         }
         if handle.0.cancel.is_cancelled() || error.code == ErrorCode::Cancelled {
-            data.progress.phase = Phase::Cancelled;
+            handle.0.publish_cancelled(&mut data);
             data.error = None;
         } else {
             data.progress.phase = Phase::Failed;
@@ -1604,7 +1639,7 @@ impl Running {
         }
         // The final publication check is under the same lock as cancellation.
         if self.handle.0.cancel.is_cancelled() {
-            data.progress.phase = Phase::Cancelled;
+            self.handle.0.publish_cancelled(&mut data);
             data.frame = None;
             data.preview = None;
             self.handle.0.notify();
@@ -2815,6 +2850,7 @@ impl ImageHost {
             can_pause: self.kind() == HostKind::NativeWorker,
             preview_unavailable_reason: self.0.executor.as_ref().and_then(|executor| executor.preview_unavailable_reason(options)),
             started: web_time::Instant::now(),
+            ui_cancel_started: std::sync::OnceLock::new(),
             presentation: None,
             textures,
             options: retained_options,
@@ -2833,6 +2869,7 @@ impl ImageHost {
                 denoise_diagnostics: None,
                 preview_retention_skips: 0,
                 completed_duration: None,
+                ui_cancel_elapsed: None,
                 punctual_diagnostics: None,
                 sampling: None,
                 progress: Progress { phase: Phase::Queued, done: 0, total: 1 },
@@ -2960,6 +2997,7 @@ impl ImageHost {
             can_pause: self.kind() == HostKind::NativeWorker,
             preview_unavailable_reason: None,
             started: web_time::Instant::now(),
+            ui_cancel_started: std::sync::OnceLock::new(),
             presentation: Some(origin),
             textures: None,
             options: if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) },
@@ -2977,6 +3015,7 @@ impl ImageHost {
                 denoise_diagnostics,
                 preview_retention_skips: 0,
                 completed_duration: None,
+                ui_cancel_elapsed: None,
                 punctual_diagnostics: None,
                 sampling: None,
                 progress: Progress { phase: Phase::Queued, done: 0, total: 1 },

@@ -530,6 +530,28 @@ fn native_job_finishes_without_any_poll_or_ui_pump() {
 }
 
 #[test]
+fn ui_cancel_duration_is_fixed_before_the_first_terminal_status_read() {
+    let host = CpuHost::cooperative();
+    let job = host.submit(id(1, 1), 12, empty(), request()).unwrap();
+    host.pump(1).unwrap();
+    assert!(job.0.ui_cancel_started.get().is_none());
+    job.0.ui_cancel_started.set(web_time::Instant::now()).unwrap();
+    assert_eq!(job.cancel().unwrap().progress.phase, Phase::Cancelling);
+    assert!(job.0.data.lock().unwrap().ui_cancel_elapsed.is_none());
+    drain(&host);
+    {
+        let mut data = job.0.data.lock().unwrap();
+        assert_eq!(data.progress.phase, Phase::Cancelled);
+        let elapsed = data.ui_cancel_elapsed.unwrap();
+        job.0.publish_cancelled(&mut data);
+        assert_eq!(data.ui_cancel_elapsed, Some(elapsed));
+    }
+    assert_eq!(job.status().unwrap().progress.phase, Phase::Cancelled);
+    assert!(job.0.data.lock().unwrap().ui_cancel_elapsed.is_none());
+    assert!(job.completed_duration().unwrap().is_none());
+}
+
+#[test]
 fn completed_duration_is_captured_at_publication_and_never_for_cancelled_work() {
     let host = CpuHost::cooperative();
     let job = host.submit(id(1, 1), 12, empty(), request()).unwrap();

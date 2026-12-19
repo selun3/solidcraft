@@ -4488,6 +4488,7 @@ pub(crate) fn progress_pill(app: &mut SolveApp, ui: &mut egui::Ui, key: &str) ->
     let cancel = crate::ui_kit::progress_action(ui, key, &name, &message, fraction, app.tr_label("Cancel"));
     crate::scenario::publish_target("render:progress-cancel", cancel.rect);
     if cancel.clicked() {
+        handle.trace_ui_cancel();
         app.start("render.cancel");
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
