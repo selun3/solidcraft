@@ -300,6 +300,7 @@ fn scale_penumbra_request(mut request: Value, size: [u32; 2]) -> Result<Value, S
 }
 
 pub(super) fn request(app: &mut SolveApp) -> Result<Value, String> {
+    super::image_host(app, super::final_method(app.render_workspace.view.method))?;
     if app.session.model.is_stale() {
         return Err(tr!(app, "render.image_scene_stale").into());
     }
@@ -340,7 +341,7 @@ pub(super) fn request(app: &mut SolveApp) -> Result<Value, String> {
             reflections.samples = 1;
         }
     }
-    let result = super::image_request(app);
+    let result = super::execution_request(app);
     app.render_workspace.view.draft.width = old_size[0];
     app.render_workspace.view.draft.height = old_size[1];
     app.render_workspace.view.raytrace.progressive = old_sampling;

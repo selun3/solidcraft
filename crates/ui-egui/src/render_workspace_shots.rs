@@ -162,8 +162,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
             for (label, width, height) in SIZE_PRESETS {
                 let text = format!("{label} · {width} × {height}");
                 let mark = super::inspector::size_mark(app, &text, Some((u64::from(width), u64::from(height))));
-                let available = super::cpu::size_selection_limits(app).fit(u64::from(width), u64::from(height), None)
-                    == Some((u64::from(width), u64::from(height)));
+                let available = super::inspector::size_available(app, width, height);
                 let selected = !app.render_workspace.view.inspector.resolution.custom && draft.width == width && draft.height == height;
                 let response = ui.add_enabled_ui(available, |ui| ui_kit::list_picker(ui, label, mark.as_deref().unwrap_or(&text), selected)).inner;
                 let response = if !available {
@@ -174,7 +173,9 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
                     response
                 };
                 if response.clicked() {
-                    size = Some((width, height));
+                    if !selected {
+                        size = Some((width, height));
+                    }
                     ui.close();
                 }
             }

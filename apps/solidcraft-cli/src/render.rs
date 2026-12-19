@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{
     Session,
     doc::render_settings::{RenderJob, RenderSetup},
-    render::job::{CpuHost, JobId, NativeMemoryPolicy, Phase, ToneMap},
+    render::job::{JobId, NativeMemoryPolicy, Phase, ToneMap},
 };
 
 /// Only explicit runtime CLI flags are stored here. A typed setup owns these
@@ -36,20 +36,27 @@ impl RuntimeOptions {
         .find_map(|(present, flag)| present.then_some(flag))
     }
 
-    fn request(&self, session: &Session, settings: RenderSetup) -> Result<(Value, bool), String> {
+    fn request(&self, session: &Session, settings: RenderSetup) -> Result<Value, String> {
         if let Some(job) = &settings.job {
             if let Some(flag) = self.explicit_flag() {
                 return Err(format!("{flag} cannot accompany a typed saved render setup; change the saved job options instead"));
             }
             settings.validate().map_err(|e| e.to_string())?;
             session.doc.render.validate_resources(&settings).map_err(|e| e.to_string())?;
-            let needs_gpu = matches!(job, RenderJob::GpuPath { .. });
-            return Ok((json!({"settings":settings}), needs_gpu));
+            if !matches!(job, RenderJob::GpuPath { .. }) {
+                solidcraft_engine::note!(
+                    "Requesting Penumbra GPU for a legacy preset. Physical shading and shadows may differ. CPU scheduling is ignored."
+                );
+            }
+            let settings = solidcraft_engine::render_lights::penumbra_setup(settings)?;
+            session.doc.render.validate_resources(&settings).map_err(|e| e.to_string())?;
+            return Ok(json!({"settings":settings}));
         }
-        // Legacy setups and unnamed requests retain their runtime wire contract.
+        // A missing method selects Penumbra. Keep --progressive as a compatible
+        // spelling, and never write an executor selection back to a document.
         settings.validate().map_err(|e| e.to_string())?;
         let mut params = json!({"settings":settings,"transparent_background":self.transparent,
-            "progressive":self.progressive,"samples":self.samples,"max_depth":self.max_depth,"seed":self.seed});
+            "progressive":true,"samples":self.samples,"max_depth":self.max_depth,"seed":self.seed});
         if let Some(path) = &self.lighting {
             let text = solidcraft_engine::io::vfs::read_to_string(path, 65536).map_err(|e| format!("could not read lighting: {e}"))?;
             let lighting: solidcraft_engine::render::job::StudioLighting = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -62,7 +69,7 @@ impl RuntimeOptions {
             let text = solidcraft_engine::io::vfs::read_to_string(path, 65536).map_err(|e| format!("could not read environment: {e}"))?;
             params["environment"] = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         }
-        Ok((params, self.progressive))
+        Ok(params)
     }
 }
 
@@ -135,26 +142,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     // Resolve saved intent before opening a GPU or explicitly settling geometry.
     // Width/height/exposure only change this validated inline settings clone.
-    let (params, needs_gpu) = runtime.request(&session, settings)?;
-    // The machine admission policy may accompany any saved setup; it does not
-    // replace the setup's image-quality options or alter the saved document.
-    let cpu_host = CpuHost::for_platform().map_err(|e| e.to_string())?;
-    cpu_host.set_native_memory_policy(memory_policy);
-    session.set_render_job_host(Some(cpu_host)).map_err(|e| e.to_string())?;
-    let gpu_host = if needs_gpu {
-        let gpu_host = solidcraft_gpu::path::host().map_err(|e| e.to_string())?;
-        gpu_host.set_native_memory_policy(memory_policy);
-        session.register_render_job_host(gpu_host.clone()).map_err(|e| e.to_string())?;
-        Some(gpu_host)
-    } else {
-        None
-    };
+    let params = runtime.request(&session, settings)?;
+    let gpu_host = solidcraft_gpu::wavefront::final_host().map_err(|e| e.to_string())?;
+    gpu_host.set_native_memory_policy(memory_policy);
+    session.register_render_job_host(gpu_host.clone()).map_err(|e| e.to_string())?;
     let rendered = render(&mut session, params, setup.is_none(), &out, overwrite, timeout);
     // The process exits next: a worker still dropping a GPU job, cancelled at the timeout or
     // done, races the driver's exit handlers (a crash on Linux with NVIDIA, #26384).
-    if let Some(host) = gpu_host
-        && !host.close(std::time::Duration::from_secs(5))
-    {
+    if !gpu_host.close(std::time::Duration::from_secs(5)) {
         solidcraft_engine::note!("warning: the GPU render was still stopping as the command ended");
     }
     rendered
@@ -175,10 +170,21 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
         };
         params["settings"]["camera"] = json!(camera);
     }
+    params["experimental_executor"] = json!("wavefront_v2");
     let preflight = session.execute("render.preflight", &params).map_err(|e| e.to_string())?;
+    if preflight["resolved"]["executor"] != solidcraft_gpu::wavefront::EXECUTOR_ID {
+        return Err("Penumbra preflight resolved a different executor".into());
+    }
     let started = session.execute("render.start", &params).map_err(|e| e.to_string())?;
     let id: JobId = serde_json::from_value(started["job"].clone()).map_err(|e| e.to_string())?;
-    let handle = session.render_job_handle(id).map_err(|e| e.to_string())?;
+    let handle = match session.render_job_handle(id) {
+        Ok(handle) => handle,
+        Err(error) => {
+            // A fast preparation failure may already have moved to history.
+            let status = session.execute("render.status", &json!({"job":id})).map_err(|_| error.to_string())?;
+            return Err(status["error"]["message"].as_str().map_or_else(|| error.to_string(), str::to_owned));
+        }
+    };
     let status = match handle.wait_timeout(std::time::Duration::from_secs(timeout)) {
         Ok(status) => status,
         Err(e) => {
@@ -189,7 +195,74 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
     if status.progress.phase != Phase::Completed {
         return Err(status.error.map_or_else(|| "render cancelled".into(), |e| e.to_string()));
     }
+    {
+        let frame = handle.frame().map_err(|e| e.to_string())?.ok_or("Penumbra returned no frame")?;
+        if frame.info.executor.as_str() != solidcraft_gpu::wavefront::EXECUTOR_ID {
+            return Err("Refusing to export a frame produced outside Penumbra".into());
+        }
+    }
     let exported = session.execute("render.export", &json!({"job":id,"path":out,"overwrite":overwrite})).map_err(|e| e.to_string())?;
     println!("{}", crate::pretty(&json!({"preflight":preflight,"export":exported})));
     Ok(())
+}
+
+#[test]
+fn unnamed_render_uses_the_same_gpu_request_with_or_without_progressive() {
+    let session = Session::default();
+    let default = RuntimeOptions::default().request(&session, RenderSetup::default()).unwrap();
+    let explicit = RuntimeOptions { progressive: true, ..Default::default() }.request(&session, RenderSetup::default()).unwrap();
+    assert_eq!(default, explicit);
+    assert_eq!(default["progressive"], true);
+}
+
+#[test]
+#[ignore = "requires a queued hardware GPU"]
+fn penumbra_saved_legacy_exports() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length":10.,"width":10.,"height":10.})).unwrap();
+    let host = solidcraft_gpu::wavefront::final_host().unwrap();
+    session.register_render_job_host(host.clone()).unwrap();
+    for job in
+        [RenderJob::Raster { transparent_background: false }, RenderJob::CpuRaytrace { transparent_background: true, options: Default::default() }]
+    {
+        let settings = RenderSetup { width: 64, height: 64, job: Some(job), ..Default::default() };
+        let params = RuntimeOptions::default().request(&session, settings.clone()).unwrap();
+        assert_eq!(params["settings"]["job"]["method"], "gpu_path");
+        assert_eq!(params["settings"]["camera"], json!(settings.camera));
+        let out = std::env::temp_dir().join(format!("legacy-{}.png", std::process::id()));
+        render(&mut session, params, false, out.to_str().unwrap(), false, 60).unwrap();
+        assert!(std::fs::read(&out).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        std::fs::remove_file(out).unwrap();
+    }
+    assert!(host.close(std::time::Duration::from_secs(5)));
+}
+
+#[test]
+fn penumbra_saved_preserves_sampling_and_refuses_unrepresentable_shadows() {
+    use solidcraft_engine::{
+        doc::render_settings::CpuJob,
+        render::job::{CpuPathOptions, CpuProgressiveOptions},
+    };
+    let session = Session::default();
+    let cpu = CpuJob {
+        path: Some(CpuPathOptions { max_depth: 8 }),
+        progressive: Some(CpuProgressiveOptions { samples_per_pixel: 17, seed: 123 }),
+        ..Default::default()
+    };
+    let preset = |options| RenderSetup {
+        job: Some(RenderJob::CpuRaytrace { transparent_background: true, options: Box::new(options) }),
+        exposure_ev: 0.5,
+        ..Default::default()
+    };
+    let saved = preset(cpu);
+    let params = RuntimeOptions::default().request(&session, saved.clone()).unwrap();
+    let job = &params["settings"]["job"];
+    assert_eq!(job["transparent_background"], true);
+    assert_eq!(job["options"]["samples"], 17);
+    assert_eq!(job["options"]["max_depth"], 8);
+    assert_eq!(job["options"]["seed"], 123);
+    assert_eq!(params["settings"]["exposure_ev"], 0.5);
+    assert!(matches!(saved.job, Some(RenderJob::CpuRaytrace { .. })));
+    let refused = preset(CpuJob { shadows: false, ..Default::default() });
+    assert!(RuntimeOptions::default().request(&session, refused).unwrap_err().contains("shadows=false"));
 }

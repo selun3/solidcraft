@@ -1214,8 +1214,13 @@ fn choose_size(app: &mut SolveApp, size: Option<(u32, u32)>) {
         reveal(app, "render_output_image");
     }
 }
+pub(super) fn size_available(app: &SolveApp, width: u32, height: u32) -> bool {
+    let (w, h) = (u64::from(width), u64::from(height));
+    cpu::size_selection_limits(app).fit(w, h, None) == Some((w, h))
+}
+
 fn apply_size(app: &mut SolveApp, width: u32, height: u32, custom: bool) -> Result<(), String> {
-    if cpu::size_selection_limits(app).fit(u64::from(width), u64::from(height), None) != Some((u64::from(width), u64::from(height))) {
+    if !size_available(app, width, height) {
         return Err(size_selection_limit_reason(app, width, height));
     }
     let name = app.render_workspace.view.name.clone();
@@ -1294,8 +1299,7 @@ pub(super) fn size_presets(app: &mut SolveApp, ui: &mut egui::Ui) {
         for (key, label, size) in SIZE_PRESETS {
             let summary = size.map_or_else(String::new, |(w, h)| format!("{w} × {h}"));
             let summary = size_mark(app, &summary, size.map(|(w, h)| (u64::from(w), u64::from(h)))).unwrap_or(summary);
-            let enabled =
-                size.is_none_or(|(w, h)| cpu::size_selection_limits(app).fit(u64::from(w), u64::from(h), None) == Some((u64::from(w), u64::from(h))));
+            let enabled = size.is_none_or(|(w, h)| size_available(app, w, h));
             let response = ui
                 .add_enabled_ui(enabled, |ui| {
                     ui_kit::settings_choice_row(
@@ -1325,8 +1329,7 @@ pub(super) fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     let custom = app.render_workspace.view.inspector.resolution.custom || !SIZE_PRESETS.iter().any(|(_, _, size)| *size == Some(current));
     let dropdown = ui_kit::compact_dropdown_menu(ui, "render_stage_size", &size, |ui| {
         for (key, label, size) in SIZE_PRESETS {
-            let enabled =
-                size.is_none_or(|(w, h)| cpu::size_selection_limits(app).fit(u64::from(w), u64::from(h), None) == Some((u64::from(w), u64::from(h))));
+            let enabled = size.is_none_or(|(w, h)| size_available(app, w, h));
             let mark = size_mark(app, app.tr_by_id(label), size.map(|(w, h)| (u64::from(w), u64::from(h))));
             let selected = size.map_or(custom, |candidate| !custom && candidate == current);
             let response =
@@ -1551,7 +1554,7 @@ fn apply_cpu_quality(app: &mut SolveApp, plan: &Value) -> Result<(), String> {
     Ok(())
 }
 fn diagnostics(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let request = super::image_request(app);
+    let request = super::execution_request(app);
     let job = app
         .render_workspace
         .view

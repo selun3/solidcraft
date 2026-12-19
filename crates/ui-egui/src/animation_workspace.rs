@@ -904,6 +904,24 @@ pub(crate) fn compact_monitor(app: &SolveApp, rect: egui::Rect) -> bool {
     owns_editor_layout(app) && (rect.width() < 340.0 || rect.height() < 190.0)
 }
 
+pub(crate) fn quick_create_ready(app: &SolveApp) -> bool {
+    let state = &app.animation_workspace_state;
+    state.owner == Some((app.session.uid, app.docs.views.active().id))
+        && state.selection_revision == Some(app.session.revision)
+        && matches!(state.selected, Some(Clip::Study(id)) if app.session.doc.assembly.studies.iter().any(|study| study.id == id))
+        && !state.playing
+        && state.video.is_none()
+        && actions_enabled(app)
+}
+
+pub(crate) fn open_quick_create(app: &mut SolveApp) {
+    let state = &mut app.animation_workspace_state;
+    state.clear_selection();
+    state.properties_tab = true;
+    state.monitor_maximized = false;
+    state.clip_editor.open = true;
+}
+
 /// The ribbon can paint before this view's timeline. Resolve the study
 /// against the current owner/document, never a previous view's selection.
 pub(crate) fn edit_keys_from_ribbon(app: &mut SolveApp) {
@@ -2354,6 +2372,171 @@ mod tests {
         assert!(!pose_is_exact(3.25, 24, 3, 24));
         assert!(!pose_is_exact(3.75, 24, 4, 24));
         assert!(!pose_is_exact(240.0, 528, 55, 120));
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn marquee_shift_drag_selects_real_keys_across_lanes_without_editing_the_study() {
+        use egui::{Event, Modifiers, PointerButton};
+        assert!(enabled());
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.preferences.ribbon_tabs_only = false;
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            h.app.run("component.create", json!({"name":name})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.ground", json!({"occurrence":"A","grounded":true})).unwrap();
+        h.app.run("joint.create", json!({"type":"cylindrical","a":{"face":[10,5,5]},"b":{"face":[20,5,5]},"name":"Rail"})).unwrap();
+        h.app
+            .run(
+                "motion.study",
+                json!({"steps":24,"keys":[
+                    {"joint":"Rail","index":0,"points":[[0,0],[8.25,10],[8.2501,11],[24,40]]},
+                    {"joint":"Rail","index":1,"points":[[0,10],[9,12],[18,15],[24,22]]}
+                ]}),
+            )
+            .unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
+        h.step(&json!({"click":{"handle":"workspace:menu:animation"}})).unwrap();
+        h.frames(5);
+        let doc = h.app.session.doc.clone();
+        let history = (h.app.session.revision, h.app.session.undo.len());
+        let joint = doc.assembly.studies[0].keys[0].joint;
+        let key = |dof, step| MovementKey { joint, dof, step };
+        let row = |dof| crate::scenario::rect_of(&format!("animation:tracks:joint:{joint}:{dof}")).unwrap();
+        let a = row(0);
+        let b = row(1);
+        let t = Tokens::get();
+        let left = a.left() + key_lane_left_inset(a.width(), &t);
+        let right = a.right() - t.space_12;
+        let at = |r: egui::Rect, step: f32| egui::pos2(left + (right - left) * (step / 24.0), r.center().y);
+        let mut drag = |from, to, additive| {
+            let mods = Modifiers { ctrl: additive, shift: true, ..Default::default() };
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: mods };
+            h.frame_with_modifiers(vec![Event::PointerMoved(from), button(from, true)], mods);
+            h.frame_with_modifiers(vec![Event::PointerMoved(to)], mods);
+            assert!(h.app.animation_workspace_state.marquee.is_some());
+            h.frame_with_modifiers(vec![button(to, false)], mods);
+            assert!(h.app.animation_workspace_state.marquee.is_none());
+            h.app.animation_workspace_state.selected_keys.keys().to_vec()
+        };
+        assert_eq!(drag(at(a, 6.0), at(b, 12.0), false), [key(0, 8.25), key(0, 8.2501), key(1, 9.0)]);
+        assert_eq!(drag(at(b, 20.0), at(b, 15.0), true), [key(0, 8.25), key(0, 8.2501), key(1, 9.0), key(1, 18.0)]);
+        assert_eq!(h.app.session.doc, doc);
+        assert_eq!((h.app.session.revision, h.app.session.undo.len()), history);
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn quick_create_orbit_from_animate_keeps_the_playhead_and_edits_one_camera_clip() {
+        assert!(enabled());
+        for (width, height) in [(900, 560), (1280, 720)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.workspace_follows_view = true;
+            h.app.preferences.ribbon_tabs_only = false;
+            h.app.run("solid.box", json!({"length":10,"width":20,"height":5})).unwrap();
+            let id = h.app.run("motion.study", json!({"steps":48})).unwrap()["study"].as_u64().unwrap();
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.frames(4);
+            fn click(h: &mut crate::scenario::Harness, handle: &str) {
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+            }
+            click(&mut h, "ribbon:workspace");
+            click(&mut h, "workspace:menu:animation");
+            h.frames(4);
+            assert!(active(&h.app));
+            let start = 6.5;
+            h.app.animation_workspace_state.cursor = start;
+            h.frames(2);
+            let before = h.app.session.doc.clone();
+            let undo = h.app.session.undo.len();
+            let inspection = crate::viewport::inspection_camera(&h.app);
+            let ribbon = crate::scenario::rect_of("toolbar").unwrap();
+            let quick = crate::scenario::rect_of("button:animation.quick.create").unwrap();
+            let edit = crate::scenario::rect_of("button:motion.study").unwrap();
+            assert!(ribbon.contains_rect(quick) && !quick.intersects(edit), "{width} × {height}: {quick:?}, {edit:?} in {ribbon:?}");
+            click(&mut h, "toolbar:animation.quick.create");
+            h.frames(3);
+            let bounds = crate::scenario::rect_of("animation:properties").unwrap();
+            let button = crate::scenario::rect_of("animation:quick:orbit").unwrap();
+            assert!(bounds.contains_rect(button), "{width} × {height}: {button:?} in {bounds:?}");
+            click(&mut h, "animation:quick:orbit");
+            h.frames(3);
+            let study = &h.app.session.doc.assembly.studies[0];
+            assert_eq!(study.id, id);
+            assert_eq!(study.steps, 48);
+            assert_eq!(h.app.animation_workspace_state.cursor, start);
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            let film = study.camera_clips.as_ref().unwrap();
+            assert_eq!((film.clips.len(), film.sources.len()), (1, 1));
+            let clip = film.clips[0];
+            let band = crate::scenario::rect_of("animation:timeline:band").unwrap();
+            let placement = crate::scenario::rect_of(&format!("animation:clip:{}:move", clip.id)).unwrap();
+            assert!(placement.is_positive() && band.contains_rect(placement), "{width} × {height}: {placement:?} in {band:?}");
+            assert_eq!((clip.visible.start, clip.visible.end), (start, start + 24.0));
+            assert_eq!(film.camera_at(start - 0.1), None);
+            assert_eq!(film.camera_at(start), Some(inspection));
+            let side = film.camera_at(start + 6.0).unwrap();
+            assert!((side.yaw - inspection.yaw - std::f64::consts::FRAC_PI_2).abs() < 1e-10);
+            assert_eq!(side.target, inspection.target);
+            assert_eq!(film.camera_at(start + 24.0), None);
+            assert_eq!(crate::viewport::inspection_camera(&h.app), inspection);
+            // The same occupied camera interval must not accept a second orbit.
+            click(&mut h, "animation:quick:orbit");
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            // On reopening, a previous longer duration must not strand the
+            // command near the end. Use the remaining fractional interval.
+            h.app.animation_workspace_state.cursor = 44.5;
+            h.frames(2);
+            click(&mut h, "toolbar:animation.quick.create");
+            h.frames(2);
+            click(&mut h, "animation:quick:orbit");
+            h.frames(2);
+            let film = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
+            assert_eq!(film.clips.len(), 2);
+            assert_eq!((film.clips[1].visible.start, film.clips[1].visible.end), (44.5, 48.0));
+            assert_eq!(film.clips[0], clip);
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.app.animation_workspace_state.cursor = start;
+            h.frames(3);
+            click(&mut h, "toolbar:animation.quick.create");
+            h.frames(2);
+            if let Ok(dir) = std::env::var("SOLIDCRAFT_QUICK_CREATE_EVIDENCE") {
+                std::fs::create_dir_all(&dir).unwrap();
+                let ctx = crate::fonts::test_context();
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+                let mut textures = std::collections::HashMap::new();
+                for frame in 0..6 {
+                    crate::scenario::clear_handles();
+                    let output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                        h.app.logic(ui.ctx());
+                        h.app.ui(ui);
+                    });
+                    crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                    if frame == 5 {
+                        let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                        image.save(std::path::Path::new(&dir).join(format!("quick-orbit-{width}x{height}.png"))).unwrap();
+                    }
+                }
+            }
+            let revision = h.app.session.revision;
+            h.app
+                .run("motion.study", json!({"study":id,"camera_clip":{"revision":revision,"operation":{"op":"cut","clip":clip.id,"at":start+6.0}}}))
+                .unwrap();
+            let split = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
+            assert_eq!((split.clips.len(), split.sources.len()), (2, 1));
+            assert_eq!(split.camera_at(start + 6.0), Some(side));
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc, before);
+        }
     }
 
     #[test]

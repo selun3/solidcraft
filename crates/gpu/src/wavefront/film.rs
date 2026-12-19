@@ -379,6 +379,19 @@ impl TiledExecutor {
         } else {
             FilmPlan::new(request.width, request.height, options.supersampling)?
         };
+        if options.denoise {
+            if options.supersampling != 1
+                || request.textures.is_some()
+                || options.lens.is_some_and(|l| l.aperture_radius_mm > 0.0)
+                || options.aging.active()
+                || !options.denoise_settings.is_default()
+                || options.denoise_diagnostics
+            {
+                return Err(invalid("Penumbra display denoise requires default controls, 1x sampling, pinhole and untextured surfaces"));
+            }
+            // Filtering belongs to the output film, never the individual trace tiles.
+            options.denoise = false;
+        }
         options.supersampling = 1;
         let mut tile = request.clone();
         [tile.width, tile.height] = plan.sampled_tile_size();
@@ -393,11 +406,22 @@ impl TiledExecutor {
         // Freeze policy across lease, validation and execution. Never use live free RAM here.
         static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| std::env::var("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").unwrap_or_else(|_| "auto".into()));
+        let denoise = options.denoise;
+        if denoise && (scene.has_transmission() || scene_uses_subsurface(scene)) {
+            return Err(invalid("Penumbra display denoise has no certified refracted or subsurface guide"));
+        }
         let candidate = |large| {
             let (plan, tile, options) = Self::layout(request, options, large)?;
             let mut a = self.base.admit(scene, &tile, options)?;
             let pixels = u64::from(request.width) * u64::from(request.height);
             let full_exr = if options.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
+            if denoise {
+                let window = u64::from(request.width) * u64::from(request.height.min(BAND_ROWS + 2 * HALO));
+                if window * 96 > self.base.gpu.geometry_binding_limit() {
+                    return Err(invalid("Penumbra denoise guide window exceeds the GPU storage binding limit"));
+                }
+                a.pixel_scratch_bytes += pixels * 16 + window * 256;
+            }
             a.encoded_limit = pixels * 8 + 65536;
             a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
             if read_mode() == Some(2) {
@@ -414,7 +438,7 @@ impl TiledExecutor {
             // Reserve a second band only if it cannot displace the selected tile plan.
             let extra = plan.scanline_band_bytes();
             let pipeline =
-                overlap(plan, options.samples) && a.estimated_total_bytes.saturating_add(extra) <= self.memory_limit_bytes().saturating_mul(3) / 4;
+                !denoise && overlap(plan, options.samples) && a.estimated_total_bytes.saturating_add(extra) <= self.memory_limit_bytes().saturating_mul(3) / 4;
             if pipeline {
                 a.pixel_scratch_bytes += extra;
                 a.estimated_total_bytes += extra;
@@ -578,7 +602,15 @@ impl TiledExecutor {
         } else {
             None
         };
+        let filter = if options.denoise {
+            let mut raw = Vec::new();
+            reserve(&mut raw, (request.width * request.height) as usize)?;
+            Some(FilterState { pipes: run.display_filter().map_err(device_error)?, raw, row: 0 })
+        } else {
+            None
+        };
         Ok(Box::new(TiledWork {
+            filter,
             run: Some(run),
             studio,
             sun,
@@ -788,7 +820,16 @@ impl BandOutput {
     }
 }
 
+const BAND_ROWS: u32 = 96;
+// The three 5x5 passes reach 2, 4 and 8 rows beyond their input.
+const HALO: u32 = 2 + 4 + 8;
+struct FilterState {
+    pipes: core::DisplayFilter,
+    raw: Vec<[f32; 4]>,
+    row: u32,
+}
 struct TiledWork {
+    filter: Option<FilterState>,
     run: Option<Run>,
     studio: Studio,
     sun: V3,
@@ -928,6 +969,26 @@ impl ImageWork for TiledWork {
         let [width, height] = self.plan.output;
         let [tw, th] = self.plan.tile;
         if self.y == height {
+            if let Some(state) = self.filter.as_mut().filter(|s| s.row < height) {
+                let start = state.row.saturating_sub(HALO);
+                let end = (state.row + BAND_ROWS).min(height);
+                let stop = (end + HALO).min(height);
+                let mut window = self.request.clone();
+                window.height = stop - start;
+                let camera = camera_window(&window, self.options, &self.studio, self.sun, self.rgb, &self.glass, [width, height, 0, start])?;
+                let run = self.run.as_ref().ok_or_else(|| device_error("missing Penumbra guide BVH"))?;
+                let offset = |y: u32| (y * width) as usize;
+                let out = run.filter_band(&state.pipes, &camera, width, &state.raw[offset(start)..offset(stop)]).map_err(device_error)?;
+                self.display.encode_at(
+                    &out[offset(state.row - start)..offset(end - start)],
+                    &mut self.output.rgba[offset(state.row) * 4..offset(end) * 4],
+                    &self.cancel,
+                    offset(state.row),
+                )?;
+                state.row = end;
+                return Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: u64::from(end), total: u64::from(height) }));
+            }
+            self.filter.take();
             let start = self.perf.as_ref().map(|_| std::time::Instant::now());
             if let Some(run) = self.run.take() {
                 run.emit_gpu_profile();
@@ -948,7 +1009,16 @@ impl ImageWork for TiledWork {
         let h = th.min(height - self.y);
         if let Some(i) = self.band_row {
             let start = self.perf.as_ref().map(|_| std::time::Instant::now());
-            self.output.row(&self.band, self.y, i, h, width, self.display, &self.cancel, self.perf.is_some())?;
+            if let Some(state) = self.filter.as_mut() {
+                let w = width as usize;
+                let source = &self.band[i as usize * w..(i as usize + 1) * w];
+                state.raw.extend_from_slice(source);
+                if let Some(exr) = &mut self.output.exr {
+                    exr.write_row(self.y + i, source)?;
+                }
+            } else {
+                self.output.row(&self.band, self.y, i, h, width, self.display, &self.cancel, self.perf.is_some())?;
+            }
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 perf.encoding += start.elapsed();
             }

@@ -329,18 +329,34 @@ fn fp_sub_barrier_bits(left: u32, right: u32) -> u32 {
     return fp_sub_bits(left,right);
 }
 fn anchored_delta_bits(a: u32, a_low: u32, b: u32, b_low: u32) -> u32 {
-    // Keep independently rounded subtractions and the final integer barrier
-    // as separate stages. A shared loop can lose subnormal bits when the
-    // backend lowers its mixed integer and guarded floating paths.
-    let offset=fp_sub_barrier_bits(a_low,b_low);
-    if a==b && (a&0x7fffffffu)<0x7f800000u {
-        return select(offset,0u,(offset&0x7fffffffu)==0u);
+    // Keep floating subtraction outside the integer loop. Inlining three
+    // separate full adders balloons register use in optical pipelines.
+    let low=fp_sub_exact(a_low,b_low);
+    let high=fp_sub_exact(a,b);
+    var offset=low.bits;
+    var anchor=high.bits;
+    var result=0u;
+    for (var stage=0u; stage<3u; stage+=1u) {
+        var left=anchor;
+        var right=offset;
+        if stage==0u {
+            if low.exact {continue;}
+            left=a_low;
+            right=b_low^0x80000000u;
+        } else if stage==1u {
+            if high.exact {continue;}
+            left=a;
+            right=b^0x80000000u;
+        } else {
+            if (offset&0x7fffffffu)==0u && (anchor&0x7fffffffu)<0x7f800000u {
+                return select(anchor,anchor&offset,(anchor&0x7fffffffu)==0u);
+            }
+        }
+        result=fp_add_bits(left,right);
+        if stage==0u {offset=result;}
+        if stage==1u {anchor=result;}
     }
-    let anchor=fp_sub_barrier_bits(a,b);
-    if (offset&0x7fffffffu)==0u {
-        return select(anchor,anchor&offset,(anchor&0x7fffffffu)==0u);
-    }
-    return fp_add_bits(anchor,offset);
+    return result;
 }
 fn anchored_delta_component(a: f32, a_low: f32, b: f32, b_low: f32) -> f32 {
     return bitcast<f32>(anchored_delta_bits(bitcast<u32>(a),bitcast<u32>(a_low),bitcast<u32>(b),bitcast<u32>(b_low)));

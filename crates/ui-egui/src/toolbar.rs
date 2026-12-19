@@ -2208,7 +2208,14 @@ fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     let title = tr!(app, "tab_strip.workspace_animation").to_owned();
     let edit = tr!(app, "animation.workspace.edit_keys").to_owned();
     let explode = tr!(app, "cmd.explode_create").to_owned();
-    let actions = [("motion.study", edit.as_str(), "animation_edit_keys"), ("explode.create", explode.as_str(), "explode")];
+    let quick = tr!(app, "animation.quick.create").to_owned();
+    let actions = [
+        ("animation.quick.create", quick.as_str(), "ws_animate"),
+        ("motion.study", edit.as_str(), "animation_edit_keys"),
+        ("explode.create", explode.as_str(), "explode"),
+    ];
+    let quick_ready = crate::animation_workspace::quick_create_ready(app);
+    let available = |id: &str| id != "animation.quick.create" || quick_ready;
     let enabled = crate::animation_workspace::actions_enabled(app);
     let labels = app.preferences.ribbon_labels;
     let ctx = ui.ctx().clone();
@@ -2219,7 +2226,7 @@ fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
             .iter()
             .map(|&(id, label, icon)| {
                 let mut item = ui_kit::Item::action(id, label, icon);
-                item.enabled = enabled;
+                item.enabled = enabled && available(id);
                 item
             })
             .collect::<Vec<_>>()
@@ -2243,7 +2250,7 @@ fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
                     } else {
                         ribbon::ButtonSize { width: 40.0, min_width: 40.0 }
                     },
-                    enabled,
+                    enabled: enabled && available(id),
                     planned: false,
                     pressed: false,
                     exit: false,
@@ -2270,7 +2277,12 @@ fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let out = ribbon::show(ui, &row, rect, &mut |_| None);
     for drawn in &out.buttons {
-        let _ = drawn.response.clone().backing_on_hover_text(actions[drawn.index].1);
+        let (id, label, _) = actions[drawn.index];
+        if available(id) {
+            drawn.response.clone().backing_on_hover_text(label);
+        } else {
+            drawn.response.clone().backing_on_disabled_hover_text(tr!(app, "animation.quick.study"));
+        }
     }
     let mut run = out.menu_picked.into_iter().map(|item| item.id).next();
     let mut toggle = false;
@@ -2289,10 +2301,11 @@ fn animation_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         run = Some(picked.id);
     }
     if enabled {
-        if matches!(run.as_deref(), Some("motion.study" | "explode.create")) {
+        if matches!(run.as_deref(), Some("motion.study" | "explode.create" | "animation.quick.create")) {
             app.ui.ribbon_open = false;
         }
         match run.as_deref() {
+            Some("animation.quick.create") if quick_ready => crate::animation_workspace::open_quick_create(app),
             Some("motion.study") => crate::animation_workspace::edit_keys_from_ribbon(app),
             Some("explode.create") => app.start("explode.create"),
             _ => {}

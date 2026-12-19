@@ -1880,6 +1880,7 @@ impl Task {
         let mut values = scene::reserved(expected_pixels as usize)?;
         let pilot = adaptive_preview && self.options.adaptive.is_some_and(|options| self.sample <= options.pilot_samples);
         let mut preview_paths = 0_u64;
+        let mut page_pixel = 0_usize;
         for (source, count) in sources {
             let pixel_bytes = u64::from(count) * 16;
             let read_bytes = pixel_bytes * if adaptive_preview && !pilot { 2 } else { 1 };
@@ -1918,10 +1919,14 @@ impl Task {
                             self.normalization_samples() as f32
                         };
                         let mut value = [0.0; 4];
-                        for (v, bytes) in value.iter_mut().zip(pixel.as_chunks::<4>().0) {
-                            *v = f32::from_le_bytes(*bytes) / divisor;
+                        for (channel, (v, bytes)) in value.iter_mut().zip(pixel.as_chunks::<4>().0).enumerate() {
+                            let raw = f32::from_le_bytes(*bytes);
+                            *v = raw / divisor;
                             if !v.is_finite() || *v < 0.0 {
-                                return Err(JobError::new(ErrorCode::Internal, "nonfinite or negative path radiance"));
+                                return Err(JobError::new(ErrorCode::Internal, format!(
+                                    "invalid path film: pixel {} channel {channel}, raw {raw:?} (0x{:08x}), divisor {divisor:?}, sample {}, phase pilot={pilot}, optical split={}",
+                                    page_pixel + index, raw.to_bits(), self.sample, self.optical_resolve.is_some()
+                                )));
                             }
                         }
                         values.push(value);
@@ -1929,6 +1934,7 @@ impl Task {
                     Ok(())
                 },
             )?;
+            page_pixel += count as usize;
         }
         if values.len() != expected_pixels as usize {
             return Err(gpu("GPU image readback does not cover the complete trace grid"));
