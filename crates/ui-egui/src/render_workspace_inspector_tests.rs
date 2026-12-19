@@ -1917,8 +1917,16 @@ fn cpu_raster_refusing_a_size_names_the_method_and_profile_that_render_it() {
     assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (1920, 1080));
     assert!(super::super::image_request(&h.app).is_ok());
     h.step(&json!({"click":{"handle":"render:shots:size"}})).unwrap();
-    h.step(&json!({"widget":"4K UHD · 3840 × 2160 · needs Studio"})).unwrap();
-    assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (3840, 2160));
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    let (_, option) = tree.nodes.iter().find(|(_, node)| node.label() == Some("4K UHD · 3840 × 2160 · needs Studio")).unwrap();
+    assert!(option.is_disabled());
+    h.step(&json!({"click":{"handle":"dialog:list:4K UHD"}})).unwrap();
+    assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (1920, 1080));
+    assert!(super::super::image_request(&h.app).is_ok());
+    // Existing authored/legacy oversized requests still report their exact
+    // profile refusal; the selector must not create one itself.
+    h.app.render_workspace.view.draft.width = 3840;
+    h.app.render_workspace.view.draft.height = 2160;
     let refusal = super::super::image_request(&h.app).unwrap_err();
     assert!(refusal.contains("Largest fitting size: 2730 × 1536."), "{refusal}");
     assert!(refusal.contains("To render 3840 × 2160, choose CPU ray tracing with the Studio CPU resource profile, or a smaller size."), "{refusal}");
@@ -1945,8 +1953,11 @@ fn a_size_the_cpu_profile_refuses_names_the_profile_that_renders_it() {
     h.app.preferences.render_legacy_image_defaults = true;
     super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
     h.frames(3);
+    let before_size = (h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height);
     h.step(&json!({"click":{"handle":"render:shots:size"}})).unwrap();
-    h.step(&json!({"widget":"4K UHD · 3840 × 2160 · needs Studio"})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:list:4K UHD"}})).unwrap();
+    assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), before_size);
+    h.step(&json!({"key":"Escape"})).unwrap();
     assert_eq!(h.app.render_workspace.view.raytrace.budget, CpuBudget::Compact, "the default profile is unchanged");
     let reason = size_limit_reason(&h.app, 3840, 2160);
     assert!(reason.contains("Largest fitting size: 2730 × 1536."), "{reason}");

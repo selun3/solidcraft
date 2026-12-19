@@ -1217,8 +1217,13 @@ fn choose_size(app: &mut SolveApp, size: Option<(u32, u32)>) {
         reveal(app, "render_output_image");
     }
 }
+pub(super) fn size_available(app: &SolveApp, width: u32, height: u32) -> bool {
+    let (w, h) = (u64::from(width), u64::from(height));
+    cpu::size_selection_limits(app).fit(w, h, None) == Some((w, h))
+}
+
 fn apply_size(app: &mut SolveApp, width: u32, height: u32, custom: bool) -> Result<(), String> {
-    if cpu::size_selection_limits(app).fit(u64::from(width), u64::from(height), None) != Some((u64::from(width), u64::from(height))) {
+    if !size_available(app, width, height) {
         return Err(size_selection_limit_reason(app, width, height));
     }
     let name = app.render_workspace.view.name.clone();
@@ -1247,7 +1252,7 @@ pub(super) fn size_limit_reason(app: &SolveApp, width: u32, height: u32) -> Stri
     size_limit_reason_with(app, width, height, cpu::image_limits(app), cpu::profile_for_size(app, u64::from(width), u64::from(height)))
 }
 
-fn size_selection_limit_reason(app: &SolveApp, width: u32, height: u32) -> String {
+pub(super) fn size_selection_limit_reason(app: &SolveApp, width: u32, height: u32) -> String {
     let profile = solidcraft_engine::render::job::supersampled_dimensions(width, height, 1)
         .ok()
         .and_then(|_| cpu::profile_for_size(app, u64::from(width), u64::from(height)));
@@ -1297,8 +1302,7 @@ pub(super) fn size_presets(app: &mut SolveApp, ui: &mut egui::Ui) {
         for (key, label, size) in SIZE_PRESETS {
             let summary = size.map_or_else(String::new, |(w, h)| format!("{w} × {h}"));
             let summary = size_mark(app, &summary, size.map(|(w, h)| (u64::from(w), u64::from(h)))).unwrap_or(summary);
-            let enabled =
-                size.is_none_or(|(w, h)| cpu::size_selection_limits(app).fit(u64::from(w), u64::from(h), None) == Some((u64::from(w), u64::from(h))));
+            let enabled = size.is_none_or(|(w, h)| size_available(app, w, h));
             let response = ui
                 .add_enabled_ui(enabled, |ui| {
                     ui_kit::settings_choice_row(
@@ -1326,8 +1330,7 @@ pub(super) fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (size, _) = super::output_summary(app);
     let dropdown = ui_kit::compact_dropdown_menu(ui, "render_stage_size", &size, |ui| {
         for (key, label, size) in SIZE_PRESETS {
-            let enabled =
-                size.is_none_or(|(w, h)| cpu::size_selection_limits(app).fit(u64::from(w), u64::from(h), None) == Some((u64::from(w), u64::from(h))));
+            let enabled = size.is_none_or(|(w, h)| size_available(app, w, h));
             let mark = size_mark(app, app.tr_by_id(label), size.map(|(w, h)| (u64::from(w), u64::from(h))));
             let response = ui.add_enabled_ui(enabled, |ui| ui_kit::list_picker(ui, key, mark.as_deref().unwrap_or(app.tr_by_id(label)), false)).inner;
             crate::scenario::publish_target(&format!("render:stage:size:{key}"), response.rect);

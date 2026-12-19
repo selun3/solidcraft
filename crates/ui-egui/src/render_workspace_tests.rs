@@ -7034,6 +7034,88 @@ fn render_workspace_shots_modified_dot_update_and_revert_follow_only_camera() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "requires a queued hardware GPU"]
+fn shots_hd_preset_reaches_penumbra_through_render_button() {
+    use std::time::Duration;
+    let host = solidcraft_gpu::wavefront::automatic_host().unwrap();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":20,"height":5})).unwrap();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    enter(&mut h.app, true).unwrap();
+    h.app.render_workspace.penumbra_host = PathHost::Ready(host.clone());
+    h.app.render_workspace.view.explicit_penumbra = true;
+    h.app.render_workspace.view.samples = 2;
+    h.app.render_workspace.view.automatic_shot = None;
+    penumbra::sync(&mut h.app);
+    h.app.run("render.output.size", json!({"width":333,"height":222,"custom":true})).unwrap();
+    h.frames(4);
+    let doc = h.app.session.doc.clone();
+    let camera = h.app.cam;
+    h.step(&json!({"click":{"handle":"render:shots:size"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:list:HD"}})).unwrap();
+    let request = single_image_params(&h.app).unwrap();
+    assert_eq!(request["experimental_executor"], "wavefront_v2");
+    assert_eq!(request["settings"]["camera"], json!(camera));
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
+    let job = h.app.render_workspace.view.job.or(h.app.render_workspace.view.completed).unwrap();
+    let handle = h.app.session.render_job_handle(job).unwrap();
+    let status = handle.wait_timeout(Duration::from_secs(90)).unwrap();
+    assert_eq!(status.progress.phase, solidcraft_engine::render::job::Phase::Completed, "{status:?}");
+    let frame = handle.frame().unwrap().unwrap();
+    assert_eq!(frame.info.executor.as_str(), solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID);
+    assert_eq!((frame.info.width, frame.info.height), (1280, 720));
+    assert_eq!(handle.captured_camera(), camera);
+    if let Ok(dir) = std::env::var("SOLIDCRAFT_SHOTS_EVIDENCE") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("penumbra-hd.png"), frame.png()).unwrap();
+    }
+    assert_eq!(h.app.session.doc, doc);
+    assert!(host.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn render_workspace_shots_preset_keeps_camera_and_saved_settings_at_compact_sizes() {
+    for (width, height) in [(900, 560), (1280, 720)] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        let camera = h.app.cam;
+        let doc = h.app.session.doc.clone();
+        let name = h.app.render_workspace.view.name.clone();
+        h.app.run("render.output.size", json!({"width":333,"height":222,"custom":true})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"render:shots:size"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:list:HD"}})).unwrap();
+        let view = &h.app.render_workspace.view;
+        assert_eq!((view.draft.width, view.draft.height), (1280, 720));
+        assert!(!view.inspector.resolution.custom);
+        assert_eq!(view.name, name);
+        assert_eq!(h.app.cam, camera);
+        assert_eq!(h.app.session.doc, doc);
+        if let Ok(dir) = std::env::var("SOLIDCRAFT_SHOTS_EVIDENCE") {
+            std::fs::create_dir_all(&dir).unwrap();
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+            let mut textures = std::collections::HashMap::new();
+            for frame in 0..6 {
+                crate::scenario::clear_handles();
+                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                    h.app.logic(ui.ctx());
+                    h.app.ui(ui);
+                });
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                if frame == 5 {
+                    let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                    image.save(std::path::Path::new(&dir).join(format!("shots-{width}x{height}.png"))).unwrap();
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn render_workspace_shots_save_prompt_and_size_dropdown_use_existing_commands() {
     let mut h = Harness::new();
@@ -7051,9 +7133,12 @@ fn render_workspace_shots_save_prompt_and_size_dropdown_use_existing_commands() 
     assert_eq!(h.app.session.doc.render.setups["Hero"].camera, h.app.cam);
     let doc = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
+    h.app.run("render.output.size", json!({"width":333,"height":222,"custom":true})).unwrap();
+    assert!(h.app.render_workspace.view.inspector.resolution.custom);
     h.step(&json!({"click":{"handle":"render:shots:size"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:list:Full HD"}})).unwrap();
     assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (1920, 1080));
+    assert!(!h.app.render_workspace.view.inspector.resolution.custom);
     assert_eq!(h.app.session.doc, doc);
     assert_eq!(h.app.session.undo.len(), undo);
 }

@@ -160,12 +160,20 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
             for (label, width, height) in SIZE_PRESETS {
                 let text = format!("{label} · {width} × {height}");
                 let mark = super::inspector::size_mark(app, &text, Some((u64::from(width), u64::from(height))));
-                let mut response = ui_kit::list_picker(ui, label, mark.as_deref().unwrap_or(&text), draft.width == width && draft.height == height);
-                if mark.is_some() {
-                    response = response.backing_on_hover_text(super::inspector::size_limit_reason(app, width, height));
-                }
+                let available = super::inspector::size_available(app, width, height);
+                let selected = !app.render_workspace.view.inspector.resolution.custom && draft.width == width && draft.height == height;
+                let response = ui.add_enabled_ui(available, |ui| ui_kit::list_picker(ui, label, mark.as_deref().unwrap_or(&text), selected)).inner;
+                let response = if !available {
+                    response.backing_on_disabled_hover_text(super::inspector::size_selection_limit_reason(app, width, height))
+                } else if mark.is_some() {
+                    response.backing_on_hover_text(super::inspector::size_limit_reason(app, width, height))
+                } else {
+                    response
+                };
                 if response.clicked() {
-                    size = Some((width, height));
+                    if !selected {
+                        size = Some((width, height));
+                    }
                     ui.close();
                 }
             }
@@ -271,10 +279,12 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
             ImageSource::Provisional => super::thumbnails::export_provisional(app, &name),
         }
     }
-    if let Some((width, height)) = size {
-        app.render_workspace.view.draft.width = width;
-        app.render_workspace.view.draft.height = height;
-        app.render_workspace.view.dirty = true;
+    // The strip edits the current render draft, not the saved shot. Use the
+    // validated editor command rather than bypassing its limits/custom state.
+    if let Some((width, height)) = size
+        && let Err(error) = app.run("render.output.size", json!({"width":width,"height":height,"custom":false}))
+    {
+        app.set_status(error, true);
     }
 }
 
