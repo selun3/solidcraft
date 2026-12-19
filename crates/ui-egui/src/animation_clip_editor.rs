@@ -16,6 +16,8 @@ pub(super) struct State {
     pub(super) open: bool,
     selected: Option<u64>,
     duration: Option<f64>,
+    // Revision, selected key, edited frame and amount.
+    explode_key: Option<(u64, usize, f64, f64)>,
 }
 #[derive(Clone, Copy)]
 enum Handle {
@@ -35,6 +37,53 @@ impl State {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
+    pub(super) fn select_explode(&mut self, revision: u64, index: usize, point: (f64, f64)) {
+        self.open = true;
+        self.explode_key = Some((revision, index, point.0, point.1));
+    }
+
+    fn explode_controls(&mut self, app: &SolveApp, ui: &mut egui::Ui, study: &MotionStudy, enabled: bool) -> Option<Value> {
+        let track = study.explode.as_ref()?;
+        let revision = app.session.revision;
+        let packet = |op: Value| json!({"study":study.id,"explode":{"revision":revision,"operation":op}});
+        ui.strong(tr!(app, "animation.explode.edit"));
+        for (i, &point) in track.keys.iter().enumerate() {
+            let label = format!("{:.2} f · {:.1}%", point.0, point.1 * 100.0);
+            let id = format!("animation:explode:select:{i}");
+            let button = ui_kit::list_picker(ui, &id, &label, self.explode_key.is_some_and(|(r, j, _, _)| r == revision && j == i));
+            crate::scenario::publish_target(&id, button.rect);
+            if button.clicked() {
+                self.select_explode(revision, i, point);
+            }
+        }
+        let mut result = None;
+        ui.add_enabled_ui(enabled, |ui| {
+            if let Some((r, i, at, amount)) = &mut self.explode_key
+                && *r == revision
+                && *i < track.keys.len()
+            {
+                ui.label(tr!(app, "animation.explode.time"));
+                ui_kit::number_field(ui, at, 0.0..=f64::from(study.steps), 1.0, " f");
+                ui.label(tr!(app, "animation.explode.amount"));
+                ui_kit::number_field(ui, amount, 0.0..=1.0, 0.01, "");
+                let valid = (*i == 0 || track.keys[*i - 1].0 < *at) && track.keys.get(*i + 1).is_none_or(|k| k.0 > *at);
+                let apply = ui_kit::text_button(ui, tr!(app, "ui.apply"), valid && track.keys[*i] != (*at, *amount));
+                crate::scenario::publish_target("animation:explode:apply", apply.rect);
+                if apply.clicked() {
+                    let mut keys = track.keys.clone();
+                    keys[*i] = (*at, *amount);
+                    result = Some(packet(json!({"op":"edit","keys":keys})));
+                }
+            }
+            let remove = ui_kit::text_button(ui, tr!(app, "animation.tracks.delete"), true);
+            crate::scenario::publish_target("animation:explode:delete", remove.rect);
+            if remove.clicked() {
+                result = Some(packet(json!({"op":"delete"})));
+            }
+        });
+        result
+    }
+
     fn packet(app: &SolveApp, study: &MotionStudy, op: Value) -> Value {
         json!({"study":study.id,"camera_clip":{"revision":app.session.revision,"operation":op}})
     }
@@ -51,6 +100,30 @@ impl State {
         });
         let length = *duration;
         let fits = enabled && cursor >= 0.0 && length >= 2.0 && cursor + length <= f64::from(study.steps);
+        let free_camera = study.camera_keys.is_empty()
+            && film.is_none_or(|f| f.clips.iter().all(|c| c.visible.end <= cursor || c.visible.start >= cursor + length));
+        if study.explode.is_some() {
+            if let Some(packet) = self.explode_controls(app, ui, study, enabled) {
+                return Some(packet);
+            }
+        } else if study.keys.is_empty() && !study.has_model_keys() && app.session.doc.occurrences.len() >= 2 {
+            for (op, label) in [
+                ("sequence", tr!(app, "animation.quick_create.explode")),
+                ("reassemble", tr!(app, "animation.quick_create.explode_return")),
+                ("orbit", tr!(app, "animation.quick_create.explode_orbit")),
+            ] {
+                let b = ui_kit::text_button(ui, label, fits && (op != "orbit" || free_camera));
+                crate::scenario::publish_target(&format!("animation:quick:explode:{op}"), b.rect);
+                if b.clicked() {
+                    let mut operation = json!({"op":op,"at":cursor,"duration":length});
+                    if op == "orbit" {
+                        operation["camera"] = json!(crate::viewport::inspection_camera(app));
+                        operation["name"] = json!(label);
+                    }
+                    return Some(json!({"study":study.id,"explode":{"revision":app.session.revision,"operation":operation}}));
+                }
+            }
+        }
         let mut demonstration = None;
         let axes = app
             .session
@@ -91,10 +164,7 @@ impl State {
             }
             return None;
         }
-        let can_add = enabled
-            && cursor >= 0.0
-            && cursor + length <= f64::from(study.steps)
-            && film.is_none_or(|f| f.clips.iter().all(|c| c.visible.end <= cursor || c.visible.start >= cursor + length));
+        let can_add = enabled && cursor >= 0.0 && cursor + length <= f64::from(study.steps) && free_camera;
         let orbit = ui_kit::text_button(ui, tr!(app, "animation.quick.orbit"), can_add && length >= 2.0)
             .backing_on_hover_text(tr!(app, "animation.quick.orbit_help"))
             .backing_on_disabled_hover_text(tr!(app, "animation.quick.orbit_space"));
