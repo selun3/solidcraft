@@ -5,6 +5,9 @@ without replacing the separate Animate UI/UX work. Base is upstream main
 `1a6aca7b9b8219dc95f1da745f62d42110ba1270` (2026-12-14).
 No source PR is closed or merged by this integration.
 
+[Dense CAD Final tile measurements](DENSE-TILES-ABBA.md) compare the automatic
+selector on two moving 1080p scenes and list the remaining qualification gates.
+
 ## Product code candidates in the branch
 
 | Source | Scope | Qualification on this branch |
