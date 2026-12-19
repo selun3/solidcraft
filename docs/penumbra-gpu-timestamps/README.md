@@ -1,5 +1,8 @@
 # Opt-in native GPU pass timing — 2026-12-15
 
+[Tiled batch host timings](BATCH-TIMING.md) separate previous-tile work
+from the final submission wait without requiring timestamp queries.
+
 ## Motivation
 
 The prior [dense CAD phase study](../penumbra-dense-batches/README.md)
