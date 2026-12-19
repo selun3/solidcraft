@@ -2361,6 +2361,64 @@ mod tests {
 
     #[test]
     #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn marquee_shift_drag_selects_real_keys_across_lanes_without_editing_the_study() {
+        use egui::{Event, Modifiers, PointerButton};
+        assert!(enabled());
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.preferences.ribbon_tabs_only = false;
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            h.app.run("component.create", json!({"name":name})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.ground", json!({"occurrence":"A","grounded":true})).unwrap();
+        h.app.run("joint.create", json!({"type":"cylindrical","a":{"face":[10,5,5]},"b":{"face":[20,5,5]},"name":"Rail"})).unwrap();
+        h.app
+            .run(
+                "motion.study",
+                json!({"steps":24,"keys":[
+                    {"joint":"Rail","index":0,"points":[[0,0],[8.25,10],[8.2501,11],[24,40]]},
+                    {"joint":"Rail","index":1,"points":[[0,10],[9,12],[18,15],[24,22]]}
+                ]}),
+            )
+            .unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
+        h.step(&json!({"click":{"handle":"workspace:menu:animation"}})).unwrap();
+        h.frames(5);
+        let doc = h.app.session.doc.clone();
+        let history = (h.app.session.revision, h.app.session.undo.len());
+        let joint = doc.assembly.studies[0].keys[0].joint;
+        let key = |dof, step| MovementKey { joint, dof, step };
+        let row = |dof| crate::scenario::rect_of(&format!("animation:tracks:joint:{joint}:{dof}")).unwrap();
+        let a = row(0);
+        let b = row(1);
+        let t = Tokens::get();
+        let left = a.left() + key_lane_left_inset(a.width(), &t);
+        let right = a.right() - t.space_12;
+        let at = |r: egui::Rect, step: f32| egui::pos2(left + (right - left) * (step / 24.0), r.center().y);
+        let mut drag = |from, to, additive| {
+            let mods = Modifiers { ctrl: additive, shift: true, ..Default::default() };
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: mods };
+            h.frame_with_modifiers(vec![Event::PointerMoved(from), button(from, true)], mods);
+            h.frame_with_modifiers(vec![Event::PointerMoved(to)], mods);
+            assert!(h.app.animation_workspace_state.marquee.is_some());
+            h.frame_with_modifiers(vec![button(to, false)], mods);
+            assert!(h.app.animation_workspace_state.marquee.is_none());
+            h.app.animation_workspace_state.selected_keys.keys().to_vec()
+        };
+        assert_eq!(drag(at(a, 6.0), at(b, 12.0), false), [key(0, 8.25), key(0, 8.2501), key(1, 9.0)]);
+        assert_eq!(drag(at(b, 20.0), at(b, 15.0), true), [key(0, 8.25), key(0, 8.2501), key(1, 9.0), key(1, 18.0)]);
+        assert_eq!(h.app.session.doc, doc);
+        assert_eq!((h.app.session.revision, h.app.session.undo.len()), history);
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
     fn quick_create_orbit_from_animate_keeps_the_playhead_and_edits_one_camera_clip() {
         assert!(enabled());
         for (width, height) in [(900, 560), (1280, 720)] {
