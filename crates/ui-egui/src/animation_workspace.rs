@@ -2526,6 +2526,102 @@ mod tests {
 
     #[test]
     #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn quick_create_combines_only_independent_explosion_and_joint_poses() {
+        assert!(enabled());
+        let mut h = joint_harness();
+        for (name, x) in [("Loose1", 60), ("Loose2", 100)] {
+            h.app.run("component.create", json!({"name":name,"grounded":false})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        }
+        let id =
+            h.app.run("motion.study", json!({"steps":48,"keys":[{"joint":"Rail","index":1,"points":[[6.5,0],[18.5,5],[30.5,0]]}]})).unwrap()["study"]
+                .as_u64()
+                .unwrap();
+        let selector = json!({"study":id});
+        let before = h.app.session.doc.clone();
+        let loose: Vec<_> = before.occurrences.iter().skip(2).map(|o| o.id).collect();
+        assert_eq!(loose.len(), 2);
+        let mut baseline = Vec::new();
+        h.app
+            .session
+            .visit_animation_poses(
+                &selector,
+                97,
+                0..62,
+                || false,
+                |_, pose| {
+                    baseline.push(pose.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_ne!(baseline[13], baseline[37]);
+        h.call("ui.resize", json!({"width":1280,"height":800}));
+        h.frames(4);
+        for handle in ["ribbon:workspace", "workspace:menu:animation"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+        }
+        h.frames(4);
+        h.app.animation_workspace_state.cursor = 6.5;
+        let undo = h.app.session.undo.len();
+        for handle in ["toolbar:animation.quick.create", "animation:quick:explode:reassemble"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+        }
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let mixed = &h.app.session.doc.assembly.studies[0];
+        assert_eq!(mixed.keys, before.assembly.studies[0].keys);
+        assert_eq!(mixed.explode.as_ref().unwrap().moves.iter().map(|m| m.0).collect::<Vec<_>>(), loose);
+        let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json_checked().unwrap()).unwrap();
+        assert_eq!(reopened.assembly.studies[0].keys, mixed.keys);
+        let mut moved = Vec::new();
+        h.app
+            .session
+            .visit_animation_poses(
+                &selector,
+                97,
+                0..62,
+                || false,
+                |i, pose| {
+                    assert_eq!(pose.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>(), baseline[i]);
+                    assert!(pose.pending_moves.keys().all(|id| loose.contains(id)));
+                    if [13, 37, 61].contains(&i) {
+                        moved.push(pose.doc.occurrences.iter().filter(|o| pose.pending_moves.get(&o.id).is_some_and(|m| *m != o.transform)).count());
+                        pose.world_state()?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(moved, [0, 2, 0]);
+        assert!(h.app.session.pending_moves.is_empty());
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, before);
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn quick_create_rejects_shared_motion_targets_in_both_edit_orders() {
+        assert!(enabled());
+        for explode_first in [false, true] {
+            let mut h = joint_harness();
+            let id = h.app.run("motion.study", json!({"steps":48})).unwrap()["study"].as_u64().unwrap();
+            let movement = json!({"study":id,"keys":[{"joint":"Rail","index":1,"points":[[0,0],[12,5]]}]});
+            let explosion = |revision| json!({"study":id,"explode":{"revision":revision,"operation":{"op":"sequence","at":6.5,"duration":24}}});
+            let first = if explode_first { explosion(h.app.session.revision) } else { movement.clone() };
+            h.app.run("motion.study", first).unwrap();
+            let before = h.app.session.doc.clone();
+            let undo = h.app.session.undo.len();
+            let second = if explode_first { movement } else { explosion(h.app.session.revision) };
+            assert!(h.app.run("motion.study", second).is_err());
+            assert_eq!(h.app.session.doc, before);
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
     fn quick_create_demonstrates_only_a_free_joint_axis_from_the_cursor() {
         assert!(enabled());
         let mut h = joint_harness();
