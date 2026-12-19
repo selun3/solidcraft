@@ -88,6 +88,13 @@ fn select<T>(scale: u32, whole: impl FnOnce() -> Result<T>, tiled: impl FnOnce()
     }
 }
 
+// A small image can still contain a retained shell larger than the
+// whole-film certificate. Select the bounded tiled proof before admission.
+// No geometry is accepted here and no InvalidScene error is retried.
+fn needs_tiled_shell(faces: usize) -> bool {
+    (closed_mesh::MAX_FACES + 1..=closed_mesh::AUDIT_MAX_FACES).contains(&faces)
+}
+
 impl Automatic {
     fn plan(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(Film, Admission)> {
         if options.denoise {
@@ -98,6 +105,7 @@ impl Automatic {
         let nested_meshes = self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| nested_mesh_material(b)).take(2).count() == 2;
         if scene.has_transmission()
             && (nested_meshes
+                || scene.meshes.iter().any(|b| needs_tiled_shell(b.mesh.triangle_count()) && nested_mesh_material(b))
                 || request.camera.fov <= 0.0
                 || scene_uses_subsurface(scene)
                 || scene
@@ -186,6 +194,15 @@ impl ImageExecutor for Automatic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_shell_capacity_is_independent_of_film_size() {
+        assert!(!needs_tiled_shell(12));
+        assert!(!needs_tiled_shell(closed_mesh::MAX_FACES));
+        assert!(needs_tiled_shell(closed_mesh::MAX_FACES + 1));
+        assert!(needs_tiled_shell(closed_mesh::AUDIT_MAX_FACES));
+        assert!(!needs_tiled_shell(closed_mesh::AUDIT_MAX_FACES + 1));
+    }
+
     #[test]
     fn automatic_final_resolver_keeps_the_tiled_output_envelope() {
         use solidcraft_render::{BackendDescriptor, BackendId, RenderRequest, resolve_request};
