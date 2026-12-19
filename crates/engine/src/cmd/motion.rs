@@ -1351,12 +1351,74 @@ fn edit_camera_clip(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Resu
 }
 
 impl Session {
+    /// Only loose root parts can take presentation translations during a joint solve.
+    /// Reserve every joint endpoint, including passive followers and suppressed joints.
+    fn independent_explode_parts(&self) -> BTreeSet<u64> {
+        let assembly = &self.doc.assembly;
+        if assembly.contact_enabled && assembly.contact_all {
+            return BTreeSet::new();
+        }
+        let parents: BTreeSet<_> = self.doc.occurrences.iter().map(|o| o.parent).collect();
+        let mut free: BTreeSet<_> =
+            self.doc.active_occurrences().filter(|o| o.parent == 0 && !o.grounded && !parents.contains(&o.component)).map(|o| o.id).collect();
+        for joint in &assembly.joints {
+            for id in joint.a.occurrences().chain(joint.b.occurrences()) {
+                free.remove(&id);
+            }
+        }
+        for group in &assembly.rigid_groups {
+            for id in &group.members {
+                free.remove(id);
+            }
+        }
+        for set in &assembly.contact_sets {
+            for id in &set.occurrences {
+                free.remove(id);
+            }
+        }
+        for mirror in &assembly.mirrors {
+            free.remove(&mirror.occurrence);
+            free.remove(&mirror.source);
+        }
+        for pose in &assembly.poses {
+            free.remove(&pose.occurrence);
+            free.remove(&pose.inner);
+            for id in &pose.through {
+                free.remove(id);
+            }
+        }
+        for (copy, seed) in self.doc.pattern_occurrence_seeds() {
+            free.remove(&copy);
+            free.remove(&seed);
+        }
+        free
+    }
+
+    pub fn can_add_study_explosion(&self, study: &MotionStudy) -> bool {
+        study.explode.is_none()
+            && !study.has_model_keys()
+            && self.doc.occurrences.len() >= 2
+            && (study.keys.is_empty() || !self.independent_explode_parts().is_empty())
+    }
+
+    fn independent_track(&self, track: &solidcraft_doc::motion::StudyExplode) -> bool {
+        let free = self.independent_explode_parts();
+        track.moves.iter().all(|(id, _)| free.contains(id))
+    }
+
+    fn check_combined_motion(&self, study: &MotionStudy, cmd: &str) -> Result<()> {
+        if !study.keys.is_empty() && study.explode.as_ref().is_some_and(|track| !self.independent_track(track)) {
+            return Err(bad(cmd, "explosion and joint motion need independent parts; remove the conflicting explosion first"));
+        }
+        Ok(())
+    }
+
     /// Preview the same bounded excursion the command will commit. Keep dynamic
     /// configurations and coupled axes out until their limits can be proven at each key.
     pub fn demonstration_range(&self, study: &MotionStudy, joint: u64, index: usize) -> Option<(f64, f64)> {
         let assembly = &self.doc.assembly;
         let j = assembly.joints.iter().find(|j| j.id == joint)?;
-        if study.explode.is_some()
+        if study.explode.as_ref().is_some_and(|track| !self.independent_track(track))
             || j.suppressed
             || j.kind.is_relation()
             || index >= j.kind.dofs().len()
@@ -1433,6 +1495,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|why| bad(cmd, why))?;
         let mut after = before.clone();
         after.keys = keys;
+        s.check_combined_motion(&after, cmd)?;
         if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &after).into_iter().next() {
             return Err(bad(cmd, err));
         }
@@ -1630,6 +1693,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         markers: markers.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.markers.clone())),
     };
     preview_study.validate_editor_metadata().map_err(|why| bad(cmd, why))?;
+    s.check_combined_motion(&preview_study, cmd)?;
     if configs.is_some() || param_keys.is_some() {
         let check_steps: BTreeSet<u32> = preview_study.configs.iter().map(|c| c.step).chain(preview_study.params.iter().map(|p| p.step)).collect();
         for st in check_steps {
@@ -2425,6 +2489,29 @@ fn sample_count(p: &Value, default: usize, max: usize, cmd: &str) -> Result<usiz
 /// The motion a trace or an animation samples: a study played from start to end, or one joint
 /// value driven from `from` to `to`. Returns the default sample count (the study's steps + 1, or
 /// 100), the values driven and what they are at sample `k` of `n`.
+fn study_drive_plan(s: &Session, raw: MotionStudy, cmd: &str) -> Result<(usize, BTreeSet<(u64, usize)>, Plan)> {
+    let mut m = if raw.has_model_keys() { raw.clone() } else { resolve_study(s, &raw, cmd)? };
+    let n = (raw.steps as usize).saturating_add(1);
+    let given = keyed(&m);
+    let mut applier = StudyModelApplier::new(s);
+    let cmd_name = cmd.to_string();
+    Ok((
+        n,
+        given,
+        Box::new(move |t, k, n| {
+            let step = f64::from(raw.steps) * k as f64 / (n - 1) as f64;
+            if k == 0 {
+                applier.reset();
+            }
+            let rebuilt = applier.apply(t, &raw, step, &cmd_name)?;
+            if raw.has_model_keys() && (k == 0 || rebuilt) {
+                m = resolve_study(t, &raw, &cmd_name)?;
+            }
+            values_at(t, &m, step, &cmd_name)
+        }),
+    ))
+}
+
 fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u64, usize)>, Plan)> {
     Ok(match (p.get("study"), p.get("joint")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `study` or `joint`, not both")),
@@ -2433,26 +2520,7 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
             if raw.explode.is_some() {
                 return Err(bad(cmd, "an exploded presentation is not a joint drive"));
             }
-            let mut m = if raw.has_model_keys() { raw.clone() } else { resolve_study(s, &raw, cmd)? };
-            let n = (raw.steps as usize).saturating_add(1);
-            let given = keyed(&m);
-            let mut applier = StudyModelApplier::new(s);
-            let cmd_name = cmd.to_string();
-            (
-                n,
-                given,
-                Box::new(move |t, k, n| {
-                    let step = f64::from(raw.steps) * k as f64 / (n - 1) as f64;
-                    if k == 0 {
-                        applier.reset();
-                    }
-                    let rebuilt = applier.apply(t, &raw, step, &cmd_name)?;
-                    if raw.has_model_keys() && (k == 0 || rebuilt) {
-                        m = resolve_study(t, &raw, &cmd_name)?;
-                    }
-                    values_at(t, &m, step, &cmd_name)
-                }),
-            )
+            study_drive_plan(s, raw, cmd)?
         }
         (None, Some(j)) => {
             let id = joint_id(s, Some(j), cmd)?;
@@ -2778,17 +2846,23 @@ fn edit_explode(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Result<V
                 Op::Sequence { at, duration } | Op::Reassemble { at, duration } | Op::Orbit { at, duration, .. } => (*at, *duration),
                 _ => return Err(bad(cmd, "unknown explode preset")),
             };
-            if study.explode.is_some()
-                || !study.keys.is_empty()
-                || study.has_model_keys()
+            if !s.can_add_study_explosion(&study)
                 || !(0.0..=f64::from(study.steps)).contains(&at)
                 || !(2.0..=f64::from(study.steps) - at).contains(&duration)
             {
-                return Err(bad(cmd, "use a free study without model motion and at least two remaining frames"));
+                return Err(bad(cmd, "choose independent parts without model switches and at least two remaining frames"));
             }
             let mut scratch = s.scratch();
             scratch.clear_pending_moves();
-            let moves = automatic_explode_moves(&scratch, 1.0, cmd)?.into_iter().filter(|(_, v)| v.len() > 0.0).collect();
+            let mut moves: Vec<_> = automatic_explode_moves(&scratch, 1.0, cmd)?.into_iter().filter(|(_, v)| v.len() > 0.0).collect();
+            // Reserve the whole mechanism even if its first movement is authored later.
+            // A standalone presentation of an assembly with no spare parts still works.
+            if !study.keys.is_empty() || !s.doc.assembly.joints.is_empty() {
+                let free = s.independent_explode_parts();
+                if !study.keys.is_empty() || moves.iter().any(|(id, _)| free.contains(id)) {
+                    moves.retain(|(id, _)| free.contains(id));
+                }
+            }
             let sequential = matches!(op, Op::Sequence { .. });
             let end = at + duration;
             let keys = match op {
@@ -2813,6 +2887,7 @@ fn edit_explode(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Result<V
         }
     }
     study.validate_editor_metadata().map_err(|e| bad(cmd, e))?;
+    s.check_combined_motion(&study, cmd)?;
     if let Some(track) = &study.explode {
         study_explode_moves(s, track, cmd)?;
     }
