@@ -11,6 +11,7 @@ mod optical_components;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod automatic;
+mod batch_timing;
 mod core;
 mod film;
 mod geometry_admission;

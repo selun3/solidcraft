@@ -518,6 +518,7 @@ impl TiledExecutor {
         cancel: CancelToken,
         progressive: bool,
     ) -> Result<Box<dyn ImageWork>> {
+        let batch_timing = super::batch_timing::Frame::configured(progressive);
         let diagnostic = !progressive && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
         let start = diagnostic.then(std::time::Instant::now);
         let (plan, tile, local_options, _, pipeline) = self.planned(&scene, &request, options)?;
@@ -589,6 +590,7 @@ impl TiledExecutor {
             band_row: None,
             provisional: (progressive && local_options.samples > 3).then_some(Provisional::default()),
             preview: None,
+            batch_timing,
             perf: start.map(|start| TiledPerf { preparation: start.elapsed(), ..Default::default() }),
         }))
     }
@@ -784,6 +786,7 @@ struct TiledWork {
     band_row: Option<u32>,
     provisional: Option<Provisional>,
     preview: Option<ImageWorkPreview>,
+    batch_timing: Option<super::batch_timing::Frame>,
     perf: Option<TiledPerf>,
 }
 impl Drop for TiledWork {
@@ -938,12 +941,13 @@ impl ImageWork for TiledWork {
         if run.sample < self.options.samples {
             let start = self.perf.as_ref().map(|_| std::time::Instant::now());
             let before = run.sample;
-            if let Some(read) = self.deferred.take() {
-                let x = self.x - tw;
-                run.pass_with_read(self.options.samples, read, |raw| merge_tile(self.plan, x, tw, h, &raw, &mut self.band)).map_err(device_error)?;
-            } else {
-                run.pass_until(self.options.samples, false).map_err(device_error)?;
-            }
+            let mut timing =
+                self.batch_timing.as_ref().map(|frame| frame.start(self.finished_tiles, before, self.read_mode, self.deferred.is_some()));
+            run.pass_tile(self.options.samples, self.deferred.take(), timing.as_mut(), |raw| {
+                merge_tile(self.plan, self.x - tw, tw, h, &raw, &mut self.band)
+            })
+            .map_err(device_error)?;
+            let wall = timing.as_ref().map(|t| t.elapsed());
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 let elapsed = start.elapsed();
                 perf.trace_wait += elapsed;
@@ -952,7 +956,11 @@ impl ImageWork for TiledWork {
                     *slot += 1;
                 }
             }
-            self.cancel.check()?;
+            let cancellation = self.cancel.check();
+            if let (Some(timing), Some(wall)) = (timing, wall) {
+                timing.emit(run.sample, wall);
+            }
+            cancellation?;
             let s = run.sample;
             return Ok(self.trace_progress(s));
         }
