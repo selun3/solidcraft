@@ -1,10 +1,12 @@
 // Inputs use the current wavefront records. Only the vertices and the
-// compensated ray are consumed. Ownership is a separate traversal decision.
+// compensated ray enter the predicate. Captures add a separate contest record.
 struct Pair { first: Triangle, second: Triangle, ray: Ray }
 struct Pending { groups: atomic<u32>, y:u32, z:u32, count:atomic<u32>, ids:array<u32> }
 @group(0) @binding(0) var<storage, read> pairs:array<Pair>;
 @group(0) @binding(1) var<storage, read_write> orders:array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read_write> pending:Pending;
+
+fn packed_order(i:u32, order:u32)->u32 {return order;}
 
 fn vertices(t:Triangle)->XTri {
     return XTri(bitcast<vec3<u32>>(t.a.xyz),bitcast<vec3<u32>>(t.b.xyz),bitcast<vec3<u32>>(t.c.xyz));
@@ -23,14 +25,14 @@ fn inline_order(@builtin(global_invocation_id) id:vec3<u32>) {
     let fast=normalized_order(q);
     var result=fast;
     if fast==4u {result=exact_event_order(q);}
-    orders[id.x]=vec2(fast,result|0x80000000u);
+    orders[id.x]=vec2(fast,packed_order(id.x,result)|0x80000000u);
 }
 
 @compute @workgroup_size(64)
 fn classify(@builtin(global_invocation_id) id:vec3<u32>) {
     if id.x>=arrayLength(&pairs) {return;}
     let fast=normalized_order(unpack_pair(id.x));
-    orders[id.x]=vec2(fast,select(fast|0x80000000u,0u,fast==4u));
+    orders[id.x]=vec2(fast,select(packed_order(id.x,fast)|0x80000000u,0u,fast==4u));
     if fast==4u {
         let slot=atomicAdd(&pending.count,1u);
         pending.ids[slot]=id.x;
@@ -42,5 +44,5 @@ fn classify(@builtin(global_invocation_id) id:vec3<u32>) {
 fn resolve(@builtin(global_invocation_id) id:vec3<u32>) {
     if id.x>=atomicLoad(&pending.count) {return;}
     let i=pending.ids[id.x];
-    orders[i]=vec2(4u,exact_event_order(unpack_pair(i))|0x80000000u);
+    orders[i]=vec2(4u,packed_order(i,exact_event_order(unpack_pair(i)))|0x80000000u);
 }
