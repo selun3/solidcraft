@@ -427,6 +427,15 @@ pub struct StudyParamKey {
     pub value: String,
 }
 
+/// Step-held mask on one placement. Releasing it respects existing hidden ancestors.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisibilityKey {
+    pub step: f64,
+    pub path: Vec<u64>,
+    pub hidden: bool,
+}
+
 /// A motion study: a timeline of `steps` steps along which joints follow their keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MotionStudy {
@@ -442,6 +451,8 @@ pub struct MotionStudy {
     pub camera_keys: Vec<crate::study_camera::StudyCameraKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_clips: Option<crate::motion_camera_clip::CameraClips>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visibility_keys: Vec<VisibilityKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub light_keys: Vec<crate::study_light::LightKey>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -512,6 +523,12 @@ impl MotionStudy {
                 return Err("exploded presentation conflicts with configuration or parameter keys");
             }
             track.validate(self.steps)?;
+        }
+        if self.visibility_keys.len() > 4096 || self.visibility_keys.iter().any(|key| {
+            !(0.0..=f64::from(self.steps)).contains(&key.step)
+                || key.path.is_empty() || key.path.len() > 128 || key.path.contains(&0)
+        }) || self.visibility_keys.windows(2).any(|w| (w[0].step, &w[0].path) >= (w[1].step, &w[1].path)) {
+            return Err("expected up to 4096 visibility keys ordered by step and unique occurrence path");
         }
         crate::study_light::validate(&self.light_keys, self.steps)?;
         validate_markers(self.steps, &self.markers)
@@ -710,6 +727,7 @@ mod tests {
             camera_keys: Vec::new(),
             explode: None,
             light_muted: false,
+            visibility_keys: Vec::new(),
             light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),
@@ -746,6 +764,7 @@ mod tests {
             camera_keys: Vec::new(),
             explode: None,
             light_muted: false,
+            visibility_keys: Vec::new(),
             light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),

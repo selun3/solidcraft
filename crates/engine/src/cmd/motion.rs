@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
-         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration,orbit?:{camera,name}} (add a free joint axis and optional camera orbit); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); light_muted?: bool (suspend the study light without removing keys); light_keys?: [{step,intensity,azimuth,elevation}] (directional light, angles in degrees); markers?: [{step,name,caption_duration?}] (replace annotations); \
+         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration,orbit?:{camera,name}} (add a free joint axis and optional camera orbit); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); light_muted?: bool (suspend the study light without removing keys); visibility_keys?: [{step,path,hidden}] (placement masks sorted by step then path); light_keys?: [{step,intensity,azimuth,elevation}] (directional light, angles in degrees); markers?: [{step,name,caption_duration?}] (replace annotations); \
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
@@ -1421,6 +1421,9 @@ impl Session {
     }
 
     fn check_combined_motion(&self, study: &MotionStudy, cmd: &str) -> Result<()> {
+        for path in study.visibility_keys.iter().map(|k| &k.path).collect::<std::collections::BTreeSet<_>>() {
+            self.occurrence_placement(path).map_err(|_| bad(cmd, "missing visibility occurrence path"))?;
+        }
         if !study.keys.is_empty() && study.explode.as_ref().is_some_and(|track| !self.independent_track(track)) {
             return Err(bad(cmd, "explosion and joint motion need independent parts; remove the conflicting explosion first"));
         }
@@ -1682,6 +1685,8 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
+    let visibility_keys: Option<Vec<solidcraft_doc::motion::VisibilityKey>> =
+        p.get("visibility_keys").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
     let light_keys: Option<Vec<solidcraft_doc::study_light::LightKey>> =
         p.get("light_keys").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
     let muted = p.get("light_muted").map(|v| v.as_bool().ok_or_else(|| bad(cmd, "light_muted must be boolean"))).transpose()?;
@@ -1733,6 +1738,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         explode: cur_study.and_then(|m| m.explode.clone()),
         camera_clips: cur_study.and_then(|m| m.camera_clips.clone()),
         light_muted,
+        visibility_keys: visibility_keys.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.visibility_keys.clone())),
         light_keys: light_keys.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.light_keys.clone())),
         markers: markers.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.markers.clone())),
     };
@@ -1773,6 +1779,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 m.configs = cs;
             }
             m.light_muted = light_muted;
+            if let Some(keys) = visibility_keys { m.visibility_keys = keys; }
             if let Some(keys) = light_keys { m.light_keys = keys; }
             if let Some(markers) = markers {
                 m.markers = markers;
@@ -1802,6 +1809,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 camera_keys: camera_keys.unwrap_or_default(),
                 explode: None,
                 light_muted,
+                visibility_keys: visibility_keys.unwrap_or_default(),
                 light_keys: light_keys.unwrap_or_default(),
                 camera_clips: None,
                 markers: markers.unwrap_or_default(),
@@ -2753,6 +2761,7 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
         explode: m.explode.clone(),
         camera_clips: m.camera_clips.clone(),
         light_muted: m.light_muted,
+        visibility_keys: m.visibility_keys.clone(),
         light_keys: m.light_keys.clone(),
         markers: m.markers.clone(),
     }

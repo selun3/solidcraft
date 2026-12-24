@@ -32,7 +32,30 @@ enum Motion {
     ExplodeKeyed(Vec<(u64, Mat, Vec3)>, solidcraft_doc::motion::StudyExplode, u32, Option<Box<Motion>>),
 }
 
-fn prepare_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Result<(usize, Motion)> {
+struct Presentation {
+    base: Motion,
+    masks: Vec<solidcraft_doc::motion::VisibilityKey>,
+    steps: u32,
+    hidden: Vec<Vec<u64>>,
+}
+
+fn prepare_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Result<(usize, Presentation)> {
+    let (frames, base) = prepare_base_motion(s, p, cmd, allow_static)?;
+    let mut result = Presentation { base, masks: Vec::new(), steps: 0, hidden: Vec::new() };
+    if p.get("study").is_some() {
+        let study = &s.doc.assembly.studies[super::study_index(s, p, cmd)?];
+        if !study.visibility_keys.is_empty() {
+            study.validate_editor_metadata().map_err(|why| bad(cmd, why))?;
+            s.check_combined_motion(study, cmd)?;
+            result.steps = study.steps;
+            result.masks.clone_from(&study.visibility_keys);
+            result.hidden.clone_from(&s.visibility.hidden_occurrences);
+        }
+    }
+    Ok((frames, result))
+}
+
+fn prepare_base_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Result<(usize, Motion)> {
     let pose = match (p.get("view"), p.get("study").or(p.get("joint"))) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give an exploded `view`, a `study` or a `joint`: one of them")),
         (Some(_), None) => {
@@ -208,7 +231,7 @@ pub(super) fn export_with_budget(
     }
     let (palette, transparent) = animation_palette(background.as_ref());
     let (default, mut motion) = prepare_motion(s, p, cmd, p.get("camera_keys").is_some())?;
-    let home = || match &motion {
+    let home = || match &motion.base {
         // Pure translations stay inside this envelope. For a combined drive this
         // is only the legacy base for explicit camera fields, refined below for auto-fit.
         Motion::Explode(moves, _) | Motion::ExplodeKeyed(moves, _, _, _) => {
@@ -258,14 +281,14 @@ pub(super) fn export_with_budget(
                     || (k.cam.fov - first.cam.fov).abs() > 1e-9
             })
         });
-    let can_reuse_seq = !(guides.grid && camera_moving) && !(guides.axes && camera_zooming);
+    let can_reuse_seq = motion.masks.is_empty() && !(guides.grid && camera_moving) && !(guides.axes && camera_zooming);
     if renderer.is_none() && (seq_renderer.is_none() || !can_reuse_seq || !s.section.is_empty()) {
         return Err(bad(cmd, "no renderer is installed to draw pictures in this process"));
     }
     // A destination outside an agent's folders is refused before anything is drawn.
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
-    if matches!(&motion, Motion::ExplodeKeyed(_, _, _, Some(_))) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
+    if matches!(&motion.base, Motion::ExplodeKeyed(_, _, _, Some(_))) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
         // A joint can reach its maximum travel between identical end poses.
         // Replay the exact export samples on a separate solver so contact history
         // and the first rendered frame are unaffected. Only gaps use auto-fit.
@@ -691,7 +714,27 @@ fn frame_session(s: &Session) -> Session {
     t
 }
 
-fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {
+fn advance_frame(t: &mut Session, track: &mut Presentation, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {
+    if track.masks.is_empty() {
+        return advance_base_frame(t, &mut track.base, k, n, stop);
+    }
+    // Never let the previous frame's mask affect the solver or persist after a reveal.
+    t.visibility.hidden_occurrences.clone_from(&track.hidden);
+    advance_base_frame(t, &mut track.base, k, n, stop)?;
+    let step = f64::from(track.steps) * k as f64 / (n - 1).max(1) as f64;
+    let mut hidden: std::collections::BTreeSet<_> = track.hidden.iter().collect();
+    for key in track.masks.iter().take_while(|key| key.step <= step) {
+        if key.hidden {
+            hidden.insert(&key.path);
+        } else if !track.hidden.contains(&key.path) {
+            hidden.remove(&key.path);
+        }
+    }
+    t.visibility.hidden_occurrences = hidden.into_iter().cloned().collect();
+    Ok(())
+}
+
+fn advance_base_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {
     // Moves only shown (an exploded view, the pose an open Motion Study dialog shows) start cleared
     // before k = 0 so joints solve from assembled placements.
     match motion {
@@ -707,7 +750,7 @@ fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop:
             if let Some(drive) = drive {
                 // Never feed the previous frame's presentation offsets into the solver.
                 t.clear_pending_moves();
-                advance_frame(t, drive, k, n, stop)?;
+                advance_base_frame(t, drive, k, n, stop)?;
                 let placements: std::collections::BTreeMap<_, _> = t.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
                 if moves.iter().any(|(id, base, _)| placements.get(id) != Some(base) || t.pending_moves.contains_key(id)) {
                     return Err(bad("animation poses", "joint solve moved an exploded part"));
