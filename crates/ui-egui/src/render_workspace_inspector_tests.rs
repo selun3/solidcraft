@@ -4560,6 +4560,26 @@ mod saved_clear_coat_contract {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn final_request_summary_reads_embedded_and_runtime_sampling_and_studio() {
+    let h = fixture();
+    let mut request = json!({
+        "settings":{"width":777,"height":555,"camera":{"fov":0.0},"job":{"method":"gpu_path","options":{"samples":37,"hdr":{}}}},
+        "experimental_executor":"wavefront_v2"
+    });
+    let text = final_request_summary(&h.app, &Ok(request.clone()));
+    assert!(text.contains("777 × 555") && text.contains("37 spp"), "{text}");
+    assert!(text.contains(h.app.tr_by_id("render.stage_orthographic")) && text.contains(h.app.tr_by_id("render.children.hdr")));
+    request["settings"]["job"] = Value::Null;
+    request["samples"] = json!(91);
+    request["environment"] = json!({"kind":"sky"});
+    request["adaptive"] = json!({});
+    let text = final_request_summary(&h.app, &Ok(request));
+    assert!(text.contains(h.app.tr_by_id("render.children.adaptive")) && !text.contains("spp"), "{text}");
+    assert!(text.contains(h.app.tr_by_id("render.tree_sky")));
+}
+
 #[test]
 fn gpu_check_keeps_pending_setup_distinct_from_a_failed_device_without_starting_work() {
     fn has_text(shape: &egui::Shape, text: &str) -> bool {

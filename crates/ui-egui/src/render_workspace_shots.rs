@@ -128,6 +128,11 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         let response = ui_kit::icon_label_action(ui, render_label, Some("play"), ready.is_ok(), true);
         let response = if let Err(reason) = &ready { response.backing_on_disabled_hover_text(reason) } else { response };
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+        #[cfg(not(target_arch = "wasm32"))]
+        let response = response.backing_on_hover_ui(|ui| {
+            let summary = super::inspector::final_request_summary(app, &super::single_image_params(app));
+            ui.label(summary);
+        });
         crate::scenario::publish_target("render:shots:render", response.rect);
         start = response.clicked();
         pause = super::ribbon::pause_control(app, ui, compact);
