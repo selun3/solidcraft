@@ -1078,11 +1078,29 @@ fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StudioStrata {
+    Both,
+    Panels,
+    Split,
+}
+
+impl StudioStrata {
+    fn requested() -> Option<Self> {
+        match std::env::var("SOLIDCRAFT_EXPERIMENTAL_STUDIO_STRATA").as_deref() {
+            Ok("1") => Some(Self::Both),
+            Ok("panels") => Some(Self::Panels),
+            Ok("split") => Some(Self::Split),
+            _ => None,
+        }
+    }
+}
+
 // Keep the PCG draw so panel coordinates and all subsequent draws keep
 // their original dimensions. A separate digital shift for each film pixel
 // gives every complete power-of-two prefix one draw per light-CDF stratum.
 // Do not stratify paths conditioned on earlier transport decisions.
-fn stratified_studio_shader(source: &str) -> Option<String> {
+fn stratified_studio_shader(source: &str, mode: StudioStrata) -> Option<String> {
     let old = "let draw=random(&direct_rng);";
     let family = "let sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);";
     if source.matches(old).count() != 1 || source.matches(family).count() != 1 {
@@ -1090,7 +1108,7 @@ fn stratified_studio_shader(source: &str) -> Option<String> {
     }
     // When HDR and panels share a diffuse vertex, assign one slot per
     // family in each pair. The existing inverse probability remains two.
-    let source = source.replace(
+    let split = source.replace(
         family,
         r#"var sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
     if primary_hit && hdr_diffuse && count>0u && !directional {
@@ -1098,7 +1116,11 @@ fn stratified_studio_shader(source: &str) -> Option<String> {
         sample_map=((camera.dims.w ^ split_shift)&1u)==0u;
     }"#,
     );
-    Some(source.replace(
+    if mode == StudioStrata::Split {
+        return Some(split);
+    }
+    let source = if mode == StudioStrata::Both { &split } else { source };
+    let panels = source.replace(
         old,
         r#"var draw=random(&direct_rng);
         if primary_hit && count>1u && !directional {
@@ -1107,7 +1129,13 @@ fn stratified_studio_shader(source: &str) -> Option<String> {
             let panel_index=select(camera.dims.w,camera.dims.w>>1u,hdr_diffuse);
             draw=f32((reverseBits(panel_index)^panel_shift)>>8u)/16777216.0;
         }"#,
-    ))
+    );
+    // Only the paired family split guarantees one panel slot per pair.
+    Some(if mode == StudioStrata::Panels {
+        panels.replace("select(camera.dims.w,camera.dims.w>>1u,hdr_diffuse)", "camera.dims.w")
+    } else {
+        panels
+    })
 }
 
 impl Run {
@@ -1175,14 +1203,16 @@ impl Run {
         } else {
             std::borrow::Cow::Borrowed(SHADER)
         };
-        let source = if adaptive.is_none()
-            && caustic_data.is_none()
-            && !gpu.uses_finite_tree()
-            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_STUDIO_STRATA").as_deref() == Some(std::ffi::OsStr::new("1"))
+        let source = if let Some(mode) = StudioStrata::requested()
+            .filter(|_| adaptive.is_none() && caustic_data.is_none() && !gpu.uses_finite_tree())
         {
-            let variant = stratified_studio_shader(&source).ok_or("missing studio panel draw")?;
+            let variant = stratified_studio_shader(&source, mode).ok_or("missing studio panel draw")?;
             if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
-                eprintln!("PERF_ROUTE,studio_strata");
+                eprintln!("{}", match mode {
+                    StudioStrata::Both => "PERF_ROUTE,studio_strata",
+                    StudioStrata::Panels => "PERF_ROUTE,studio_panels",
+                    StudioStrata::Split => "PERF_ROUTE,studio_split",
+                });
             }
             std::borrow::Cow::Owned(variant)
         } else {
@@ -2003,11 +2033,19 @@ mod tiled_diagnostic_tests {
 fn penumbra_final_shader_variants_validate_without_a_device() {
     let textured = super::textured::shader(SHADER).unwrap();
     assert_ne!(textured, SHADER);
-    let stratified = stratified_studio_shader(SHADER).unwrap();
-    let textured_stratified = stratified_studio_shader(&textured).unwrap();
-    assert!(stratified_studio_shader(&stratified).is_none());
-    assert!(stratified_studio_shader(&[SHADER, SHADER].concat()).is_none());
-    for source in [SHADER, textured.as_str(), &stratified, &textured_stratified] {
+    let mut variants = vec![SHADER.to_owned(), textured.clone()];
+    for mode in [StudioStrata::Both, StudioStrata::Panels, StudioStrata::Split] {
+        assert!(stratified_studio_shader(&[SHADER, SHADER].concat(), mode).is_none());
+        for base in [SHADER, textured.as_str()] {
+            let variant = stratified_studio_shader(base, mode).unwrap();
+            assert!(stratified_studio_shader(&variant, mode).is_none());
+            assert_eq!(variant.contains("let panel_shift="), mode != StudioStrata::Split);
+            assert_eq!(variant.contains("let split_shift="), mode != StudioStrata::Panels);
+            assert_eq!(variant.contains("let panel_index=camera.dims.w;"), mode == StudioStrata::Panels);
+            variants.push(variant);
+        }
+    }
+    for source in variants.iter().map(String::as_str) {
         let source = &[source, "\n", aging_program().unwrap(), include_str!("aging_wavefront.wgsl")].concat();
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();

@@ -2889,6 +2889,40 @@ mod tests {
         assert!(h.app.run("motion.study", request).is_err());
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc, before);
+
+        // Place the same movement and an orbit together on a narrow monitor.
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.frames(4);
+        h.app.animation_workspace_state.cursor = 6.5;
+        let camera = crate::viewport::inspection_camera(&h.app);
+        for id in ["toolbar:animation.quick.create", "animation:quick:demonstrate"] {
+            h.step(&json!({"click":{"handle":id}})).unwrap();
+            h.frames(3);
+        }
+        let combined = format!("animation:quick:joint:{joint}:1:orbit");
+        h.step(&json!({"click":{"handle":combined}})).unwrap();
+        h.frames(3);
+        let study = &h.app.session.doc.assembly.studies[0];
+        assert_eq!(study.keys.len(), 2);
+        assert_eq!(study.keys[0], original.keys[0]);
+        assert_eq!(study.keys[1].value_at(18.5), Some(5.0));
+        let film = study.camera_clips.as_ref().unwrap();
+        assert_eq!(film.camera_at(6.5), Some(camera));
+        assert!((film.camera_at(18.5).unwrap().yaw - camera.yaw - std::f64::consts::PI).abs() < 1e-10);
+        assert_eq!(film.camera_at(30.5), None);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, before);
+
+        // A camera conflict must not partially commit the new movement.
+        h.app.run("motion.study", json!({"study":original.id,"camera_clip":{"revision":h.app.session.revision,
+            "operation":{"op":"insert","at":12,"duration":12,"name":"Occupied",
+            "keys":[{"at":0,"camera":camera},{"at":1,"camera":camera}]}}})).unwrap();
+        let occupied = h.app.session.doc.clone();
+        let op = json!({"study":original.id,"demonstrate_movement":{"revision":h.app.session.revision,
+            "joint":joint,"index":1,"at":6.5,"duration":24,"orbit":{"camera":camera,"name":"Orbit"}}});
+        assert!(h.app.run("motion.study", op).is_err());
+        assert_eq!(h.app.session.doc, occupied);
     }
 
     #[test]
