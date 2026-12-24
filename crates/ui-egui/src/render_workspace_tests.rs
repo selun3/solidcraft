@@ -9216,6 +9216,30 @@ fn shot_card_export_uses_the_named_completed_image_and_never_the_selected_global
 }
 
 #[test]
+fn shots_strip_reports_unsaved_render_only_for_its_name_and_product_camera() {
+    let mut h = output_viewer_fixture();
+    let ctx = crate::fonts::test_context();
+    let shot = h.app.render_workspace.view.name.clone();
+    assert!(!h.app.session.doc.render.setups.contains_key(&shot));
+    let camera = h.app.cam;
+    let job = completed_preview_with_camera(&mut h, [20, 30, 60], camera);
+    ribbon::follow_started(&mut h.app, &json!({"job":job})).unwrap();
+    cache_render_images(&mut h.app, &ctx);
+    assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    assert_eq!(shots::selected_shot_job(&h.app), Some(job));
+    assert_eq!(shots::completed_shot_job(&h.app, &shot), None, "draft must not become a saved export target");
+    h.app.cam.yaw += 0.1;
+    assert_eq!(shots::selected_shot_job(&h.app), None);
+    h.app.cam = camera;
+    h.app.render_workspace.view.name.push_str(" copy");
+    assert_eq!(shots::selected_shot_job(&h.app), None);
+    h.app.render_workspace.view.name = shot.clone();
+    assert_eq!(shots::selected_shot_job(&h.app), Some(job));
+    h.app.render_workspace.thumbnails.forget_shot(h.app.session.uid, &shot, job.serial);
+    assert_eq!(shots::selected_shot_job(&h.app), None, "deleting a shot must not revive its result as a draft");
+}
+
+#[test]
 fn shots_strip_reports_only_the_selected_saved_shot_result() {
     let mut h = render_results_batch_fixture();
     let ctx = crate::fonts::test_context();
