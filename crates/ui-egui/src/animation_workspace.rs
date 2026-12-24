@@ -1308,6 +1308,14 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                     if let Some(keys) = editor.controls(app,ui,study,state.cursor,editable) {
                         state.metadata_request = Some((app.session.revision,study.id,json!({"study":study.id,"light_keys":keys})));
                     }
+                    if !study.light_keys.is_empty() {
+                        let mut muted = study.light_muted;
+                        let toggle = ui.add_enabled_ui(editable, |ui| ui_kit::checkbox(ui, tr!(app,"render.lighting_mute"), &mut muted)).inner;
+                        crate::scenario::publish_target("animation:light:mute", toggle.rect);
+                        if muted != study.light_muted {
+                            state.metadata_request = Some((app.session.revision,study.id,json!({"study":study.id,"light_muted":muted})));
+                        }
+                    }
                     if ui_kit::text_button(ui,tr!(app,"Motion"),true).clicked() { state.light_editor=None; }
                     return;
                 }
@@ -1611,6 +1619,7 @@ fn draw_monitor(
                 && let Some((key, _)) = &state.shown
                 && let Clip::Study(study_id) = key.clip
                 && let Some(study) = app.session.doc.assembly.studies.iter().find(|study| study.id == study_id)
+                && !study.light_muted
                 && let Some(light) = solidcraft_engine::doc::study_light::sample(&study.light_keys,
                     key.index as f64 / key.last.max(1) as f64 * f64::from(study.steps))
             {

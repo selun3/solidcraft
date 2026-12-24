@@ -444,6 +444,8 @@ pub struct MotionStudy {
     pub camera_clips: Option<crate::motion_camera_clip::CameraClips>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub light_keys: Vec<crate::study_light::LightKey>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub light_muted: bool,
     /// Presentation-only, never applied to the design's original placements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explode: Option<StudyExplode>,
@@ -707,6 +709,7 @@ mod tests {
         doc.assembly.studies.push(MotionStudy {
             camera_keys: Vec::new(),
             explode: None,
+            light_muted: false,
             light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),
@@ -742,6 +745,7 @@ mod tests {
         let study = MotionStudy {
             camera_keys: Vec::new(),
             explode: None,
+            light_muted: false,
             light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),
