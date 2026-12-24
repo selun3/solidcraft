@@ -7538,7 +7538,14 @@ fn output_viewer_copy_uses_retained_final_pixels_and_refuses_missing_or_oversize
     let first = completed_preview(&mut h, [12, 34, 56]);
     h.app.render_workspace.view.completed = Some(first);
     // A new queued render must not become the source for Copy.
-    ribbon::perform_job(&mut h.app, "render.start").unwrap();
+    // Use the fixture's cooperative preview host for both jobs. The Final
+    // ribbon requires a prepared GPU and cannot queue on this host.
+    let reply = h.app.session.execute("render.start", &json!({"settings":{"width":16,"height":16}})).unwrap();
+    ribbon::follow_started(&mut h.app, &reply).unwrap();
+    let next = serde_json::from_value(reply["job"].clone()).unwrap();
+    assert_ne!(first, next);
+    let status = h.app.session.render_job_handle(next).unwrap().status().unwrap();
+    assert_eq!(status.progress.phase, solidcraft_engine::render::job::Phase::Queued);
     ribbon::perform_job(&mut h.app, "render.result.copy").unwrap();
     let image = h.app.render_workspace.clipboard_image.as_ref().unwrap();
     assert_eq!(image.size, [16, 16]);
@@ -11592,7 +11599,7 @@ fn live_source_badge_follows_real_pixels_and_its_settings_gear_opens_output_with
 #[test]
 fn compact_result_header_leaves_a_useful_fit_and_opens_details_without_reframing() {
     use solidcraft_engine::render::job::{JobId, Phase};
-    for (width, height, min_height) in [(900, 560, 100.0), (1280, 720, 240.0)] {
+    for (width, height, min_height) in [(900, 560, 125.0), (1280, 720, 240.0)] {
         let mut h = output_viewer_fixture();
         h.app.preferences.language = "en".into();
         h.app.render_workspace.view.live_paused = true;
@@ -11622,6 +11629,11 @@ fn compact_result_header_leaves_a_useful_fit_and_opens_details_without_reframing
         for key in ["details", "fit", "actual", "copy", "export", "close"] {
             let rect = crate::scenario::rect_of(&format!("render:result-{key}")).unwrap();
             assert!(controls.contains_rect(rect), "{width} × {height}: {key} {rect:?} outside {controls:?}");
+        }
+        for key in ["render:result:image", "render:result:denoise-mask"] {
+            let rect = crate::scenario::rect_of(key).unwrap();
+            assert!(controls.contains_rect(rect), "{key} {rect:?} outside {controls:?}");
+            assert!(rect.width() >= 90.0, "{width} × {height}: truncated {key} {rect:?}");
         }
         assert!(crate::scenario::rect_of("render:result-details-body").is_none());
         h.step(&json!({"click":{"handle":"render:result-details"}})).unwrap();
