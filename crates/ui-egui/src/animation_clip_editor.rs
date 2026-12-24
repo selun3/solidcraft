@@ -16,6 +16,7 @@ pub(super) struct State {
     pub(super) open: bool,
     selected: Option<u64>,
     duration: Option<f64>,
+    fade_duration: Option<(u64, u64, f64)>,
     // Revision, selected key, edited frame and amount.
     explode_key: Option<(u64, usize, f64, f64)>,
 }
@@ -228,6 +229,33 @@ impl State {
                 self.selected = None;
             }
         });
+        let span = clip.visible.end - clip.visible.start;
+        if span >= 2.0
+            && let Some(left) = film.clips.iter().find(|c| c.visible.end == clip.visible.start)
+        {
+            let active = film.crossfades.iter().find(|fade| fade.right == clip.id);
+            let revision = app.session.revision;
+            if self.fade_duration.is_none_or(|(id, rev, _)| id != clip.id || rev != revision) {
+                self.fade_duration = Some((clip.id, revision, active.map_or(6.0_f64.min(span), |fade| fade.duration)));
+            }
+            let duration = &mut self.fade_duration.as_mut().unwrap().2;
+            ui.label(format!("MP4 · {}", tr!(app, "animation.clips.crossfade")));
+            ui.add_enabled_ui(enabled, |ui| {
+                ui_kit::number_field(ui, duration, 2.0..=span, 1.0, " f");
+            });
+            let apply = ui_kit::text_button(ui, tr!(app, "animation.clips.crossfade"), enabled && active.is_none_or(|f| f.duration != *duration));
+            crate::scenario::publish_target("animation:clip:crossfade", apply.rect);
+            if apply.clicked() {
+                result = Some(Self::packet(app, study, json!({"op":"crossfade","left":left.id,"right":clip.id,"duration":*duration})));
+            }
+            if active.is_some() {
+                let remove = ui_kit::text_button(ui, tr!(app, "animation.clips.remove_crossfade"), enabled);
+                crate::scenario::publish_target("animation:clip:remove_crossfade", remove.rect);
+                if remove.clicked() {
+                    result = Some(Self::packet(app, study, json!({"op":"remove_crossfade","left":left.id,"right":clip.id})));
+                }
+            }
+        }
         result
     }
     pub(super) fn lane(
@@ -285,6 +313,10 @@ impl State {
                 let bounds = egui::Rect::from_min_max(egui::pos2(a, row.top() + t.space_2), egui::pos2(b, row.bottom() - t.space_2));
                 let ink = if self.selected == Some(clip.id) { t.accent } else { t.selected_bg };
                 p.rect_filled(bounds, t.radius_sm, ink);
+                if let Some(fade) = film.crossfades.iter().find(|fade| fade.right == clip.id) {
+                    let end = axis.x(left, right, clip.visible.start + fade.duration).min(b);
+                    p.line_segment([bounds.left_bottom(), egui::pos2(end, bounds.top())], egui::Stroke::new(1.0, t.text));
+                }
                 let grip = (bounds.width() / 4.0).min(t.space_8);
                 let middle = egui::Rect::from_min_max(bounds.min + egui::vec2(grip, 0.0), bounds.max - egui::vec2(grip, 0.0));
                 let name = &source.name;
