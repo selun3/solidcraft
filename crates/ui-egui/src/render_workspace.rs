@@ -2748,17 +2748,17 @@ fn result_rect(camera: Camera, size: [u32; 2], canvas: egui::Rect) -> egui::Rect
 
 fn result_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| compare::controls(app, ui));
-    result_action_rows(app, ui);
+    result_action_rows(app, ui, None);
 }
 
-fn result_action_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+fn result_action_rows(app: &mut SolveApp, ui: &mut egui::Ui, zoom: Option<&str>) {
     let width = ui.available_width();
     let layout = if ui.layout().prefer_right_to_left() {
         egui::Layout::right_to_left(egui::Align::Center)
     } else {
         egui::Layout::left_to_right(egui::Align::Center)
     };
-    ui.allocate_ui_with_layout(egui::vec2(width, Tokens::get().control_height), layout.with_main_wrap(true), |ui| result_action_controls(app, ui));
+    ui.allocate_ui_with_layout(egui::vec2(width, Tokens::get().control_height), layout.with_main_wrap(true), |ui| result_action_controls(app, ui, zoom));
 }
 
 /// Keep enabled state on the wrapping UI so its buttons can wrap in the parent.
@@ -2766,16 +2766,37 @@ fn result_action_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::
     ui.add_enabled(enabled, |ui: &mut egui::Ui| crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal))
 }
 
-fn result_action_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
+fn result_action_controls(app: &mut SolveApp, ui: &mut egui::Ui, zoom: Option<&str>) {
     ui.spacing_mut().item_spacing.x = Tokens::get().space_2;
     crate::scenario::publish_rect("render:result-actions-clip", ui.clip_rect());
+    // Keep the numeric scale independent of both localized status and shot
+    // names. A zoom change must not change the height of the card and Fit.
+    if let Some(scale) = zoom {
+        let response = crate::ui_kit::text(ui, scale, crate::ui_kit::Text::MonoInline);
+        crate::scenario::publish_rect("render:result-zoom", response.rect);
+    }
+    let mut actions_in_picker_row = false;
     let results = app.render_workspace.view.retained.clone();
     if !results.is_empty() {
         let selected = results.iter().position(|result| Some(result.frame.job) == app.render_workspace.view.completed);
         let label = selected.and_then(|index| results.get(index)).map(result_label).unwrap_or_else(|| tr!(app, "render.results_choose").to_string());
         let mut chosen = None;
         let t = Tokens::get();
-        let width = (ui.available_width() - t.control_height - ui.spacing().item_spacing.x).max(t.control_height);
+        let gap = ui.spacing().item_spacing.x;
+        let available = if zoom.is_some() { ui.available_size_before_wrap().x } else { ui.available_width() };
+        let mut width = available - t.control_height - gap;
+        if zoom.is_some() {
+            // Reserve room for Copy and Close only if a full card remains
+            // for the picker. On narrow hosts keep them beside the mask.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let copy = ui.painter().layout_no_wrap(tr!(app, "render.output_copy").to_owned(), font, t.form_ink);
+            let extra = copy.size().x.ceil() + 2.0 * ui.spacing().button_padding.x + t.control_height + 2.0 * gap + t.space_4;
+            if width - extra >= t.form_card_width {
+                width -= extra;
+                actions_in_picker_row = true;
+            }
+        }
+        let width = width.max(t.control_height);
         let picker = crate::ui_kit::bounded_dropdown_menu(ui, "render_results", &label, width, |ui| {
             for (index, result) in results.iter().enumerate().rev() {
                 let item_label = result_label(result);
@@ -2803,6 +2824,10 @@ fn result_action_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             let _ = app.run("render.result.discard", json!({"index":index}));
         }
     }
+    if actions_in_picker_row {
+        result_copy_close(app, ui);
+        ui.end_row();
+    }
     for (view, key) in [("model", "render.state_model"), ("fit", "render.output_fit"), ("actual", "render.result_actual")] {
         let enabled = view != "actual" || !reduced_display(app);
         let response = result_action_button(ui, app.tr_by_id(key), enabled);
@@ -2820,6 +2845,12 @@ fn result_action_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.start("render.export");
     }
     quality::mask_view_controls(app, ui);
+    if !actions_in_picker_row {
+        result_copy_close(app, ui);
+    }
+}
+
+fn result_copy_close(app: &mut SolveApp, ui: &mut egui::Ui) {
     let copy = result_action_button(ui, tr!(app, "render.output_copy"), ribbon::action_ready(app, "render.result.copy").is_ok());
     crate::scenario::publish_target("render:result-copy", copy.rect);
     if copy.clicked() {
@@ -2854,9 +2885,8 @@ fn result_header(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool, zoom: &st
         && displayed_image(app).is_some_and(|display| display.image.is_ok())
     {
         let status = if preview.is_some() { tr!(app, "render.result_provisional") } else { app.tr_by_id(state) };
-        let status =
+        let label =
             if info.scene_generation != app.session.revision { tr!(app, "render.results_stale_label", result = status) } else { status.to_owned() };
-        let label = format!("{status} · {zoom}");
         ui.horizontal(|ui| {
             let width = if app.render_workspace.view.retained.is_empty() { ui.available_width() } else { ui.available_width() * 0.58 };
             let details = crate::ui_kit::bounded_dropdown_menu(ui, "render_result_details", &label, width, |ui| {
@@ -2869,7 +2899,7 @@ fn result_header(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool, zoom: &st
             details.backing_on_hover_text(&label);
             compare::controls(app, ui);
         });
-        result_action_rows(app, ui);
+        result_action_rows(app, ui, Some(zoom));
         return;
     }
     crate::ui_kit::text(ui, app.tr_by_id(state), crate::ui_kit::Text::Inline);

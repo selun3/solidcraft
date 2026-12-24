@@ -11649,7 +11649,7 @@ fn compact_result_header_leaves_a_useful_fit_and_opens_details_without_reframing
         assert!(image.height() >= min_height, "{width} × {height}: image {image:?}, controls {controls:?}, canvas {canvas:?}");
         assert!(crate::shell::host_usable(&h.app).unwrap().contains_rect(crate::panel_runtime::logical_rect(image)));
         assert!(!controls.intersects(image));
-        for key in ["details", "fit", "actual", "copy", "export", "close"] {
+        for key in ["details", "zoom", "fit", "actual", "copy", "export", "close"] {
             let rect = crate::scenario::rect_of(&format!("render:result-{key}")).unwrap();
             assert!(controls.contains_rect(rect), "{width} × {height}: {key} {rect:?} outside {controls:?}");
         }
@@ -11657,6 +11657,15 @@ fn compact_result_header_leaves_a_useful_fit_and_opens_details_without_reframing
             let rect = crate::scenario::rect_of(key).unwrap();
             assert!(controls.contains_rect(rect), "{key} {rect:?} outside {controls:?}");
             assert!(rect.width() >= 90.0, "{width} × {height}: truncated {key} {rect:?}");
+        }
+        let zoom = crate::scenario::rect_of("render:result-zoom").unwrap();
+        let picker = crate::scenario::rect_of("render:results").unwrap();
+        assert!(!zoom.intersects(picker) && picker.y_range().contains(zoom.center().y));
+        if width == 1280 {
+            for id in ["render:result-copy", "render:result-close"] {
+                let action = crate::scenario::rect_of(id).unwrap();
+                assert!(picker.y_range().contains(action.center().y), "{id} {action:?} must share the picker row {picker:?}");
+            }
         }
         assert!(crate::scenario::rect_of("render:result-details-body").is_none());
         h.step(&json!({"click":{"handle":"render:result-details"}})).unwrap();
