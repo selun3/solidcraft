@@ -150,6 +150,14 @@ fn main() -> R<()> {
         let kind = ["opaque", "glass"][k % 2];
         let capture = Instant::now();
         let scene = fixture(k % 2 == 1)?;
+        // Glass and opaque materials normally share one shader. Select a
+        // real second WGSL variant independently of traversal specialization.
+        let mut options = options;
+        if schedule.is_some() && kind == "opaque" {
+            options.aging.push(solidcraft_render::job::aging::AgingLayer::default())?;
+            assert!(options.aging.active());
+            eprintln!("PROBE_VARIANT,aged_opaque");
+        }
         println!("capture,{kind},{}", capture.elapsed().as_secs_f64());
         for view in 0u32..views {
             let n = (k / 2) as u32 * views + view;
