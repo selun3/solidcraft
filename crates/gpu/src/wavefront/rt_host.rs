@@ -1,6 +1,7 @@
 //! Optional Vulkan traversal for the isolated full-image benchmark.
 //! Keep the original buffers and shader available for a setup fallback.
 use super::{Device, Pipelines, Result, TRIANGLE_BYTES, finish_setup_scopes, rt_shader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use wgpu::{self as w, util::DeviceExt};
@@ -115,6 +116,30 @@ fn checked<T>(device: &w::Device, create: impl FnOnce() -> T) -> Result<T> {
     Ok(value)
 }
 
+// Setup can retry on the ordinary pipeline before submission or after a
+// confirmed fence. Once submit starts, even an error from its scopes can
+// leave work in flight. Invalidate all Device clones before returning such
+// an error to the fallback gate in core.rs, including on unwind.
+fn submit_and_fence<T>(healthy: &AtomicBool, submit: impl FnOnce() -> Result<T>, wait: impl FnOnce(T) -> Result<()>) -> Result<()> {
+    struct Pending<'a> {
+        healthy: &'a AtomicBool,
+        confirmed: bool,
+    }
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if !self.confirmed {
+                self.healthy.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    let mut pending = Pending { healthy, confirmed: false };
+    wait(submit()?)?;
+    // Never set healthy to true: device loss may have raced the fence.
+    pending.confirmed = true;
+    Ok(())
+}
+
 fn build(gpu: &Device, bytes: &[u8]) -> Result<w::Tlas> {
     let device = &gpu.device;
     let size = w::BlasTriangleGeometrySizeDescriptor {
@@ -165,8 +190,15 @@ fn build(gpu: &Device, bytes: &[u8]) -> Result<w::Tlas> {
         encoder.build_acceleration_structures([&entry], [&tlas]);
         encoder.finish()
     })?;
-    let submitted = checked(device, || gpu.queue.submit([commands]))?;
-    device.poll(w::PollType::Wait { submission_index: Some(submitted), timeout: Some(Duration::from_secs(8)) })?;
+    gpu.ensure_available()?;
+    submit_and_fence(
+        &gpu.healthy,
+        || checked(device, || gpu.queue.submit([commands])),
+        |submitted| {
+            device.poll(w::PollType::Wait { submission_index: Some(submitted), timeout: Some(Duration::from_secs(8)) })?;
+            Ok(())
+        },
+    )?;
     gpu.ensure_available()?;
     Ok(tlas)
 }
@@ -199,6 +231,44 @@ pub(super) fn prepare(gpu: &Device, geometry: &[u8], source: &str, bindings: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_failed_submission_or_fence_disables_fallback() {
+        let healthy = AtomicBool::new(true);
+        let err = submit_and_fence(&healthy, || Err("submit".into()), |_: ()| panic!("no submission to wait on")).unwrap_err();
+        assert_eq!(err.to_string(), "submit");
+        assert!(!healthy.load(Ordering::Acquire));
+
+        let healthy = AtomicBool::new(true);
+        let err = submit_and_fence(
+            &healthy,
+            || Ok(42),
+            |index| {
+                assert_eq!(index, 42);
+                Err("poll timeout".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "poll timeout");
+        assert!(!healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rt_completed_fence_preserves_device_health() {
+        let healthy = AtomicBool::new(true);
+        submit_and_fence(&healthy, || Ok(()), |()| Ok(())).unwrap();
+        assert!(healthy.load(Ordering::Acquire));
+        submit_and_fence(
+            &healthy,
+            || Ok(()),
+            |()| {
+                healthy.store(false, Ordering::Release);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!healthy.load(Ordering::Acquire));
+    }
 
     #[test]
     fn rt_vertex_stream_uses_packed_order_and_skips_metadata() {
