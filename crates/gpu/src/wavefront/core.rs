@@ -1079,6 +1079,12 @@ fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
 }
 
 impl Run {
+    pub(super) fn diagnostic_queue_empty(&self) -> Option<bool> {
+        self.gpu.ensure_available().ok()?;
+        let status = self.gpu.device.poll(wgpu::PollType::Poll).ok()?;
+        self.gpu.available().then(|| status.is_queue_empty())
+    }
+
     pub(super) fn new(
         gpu: Arc<Device>,
         camera: Vec<u8>,
