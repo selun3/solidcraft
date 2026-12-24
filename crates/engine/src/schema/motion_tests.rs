@@ -31,6 +31,7 @@ fn schemas_and_the_key_check_agree() {
             "duplicate_movement",
             "explode",
             "keys",
+            "light_keys",
             "markers",
             "name",
             "params",

@@ -100,6 +100,7 @@ fn documents() -> (Document, Document) {
         MotionStudy {
             camera_keys: Vec::new(),
             explode: None,
+            light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),
             id: 3,
@@ -112,6 +113,7 @@ fn documents() -> (Document, Document) {
         MotionStudy {
             camera_keys: Vec::new(),
             explode: None,
+            light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),
             id: 4,

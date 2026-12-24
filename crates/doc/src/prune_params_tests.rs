@@ -186,6 +186,7 @@ fn every_source() -> Document {
     doc.assembly.studies.push(MotionStudy {
         camera_keys: Vec::new(),
         explode: None,
+        light_keys: Vec::new(),
         camera_clips: None,
         markers: Vec::new(),
         id: 1,
