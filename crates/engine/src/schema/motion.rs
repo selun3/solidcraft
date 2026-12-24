@@ -567,6 +567,14 @@ pub enum CameraClipOperation {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct VisibilityKeySchema {
+    pub step: f64,
+    pub path: Vec<u64>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LightKeySchema {
     pub step: f64,
     pub intensity: f64,
@@ -578,6 +586,9 @@ fn present_mute<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Erro
     bool::deserialize(d).map(Some)
 }
 
+fn present_visibility<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::motion::VisibilityKey>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
 fn present_lights<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::study_light::LightKey>>, D::Error> {
     Vec::deserialize(d).map(Some)
 }
@@ -716,6 +727,9 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_camera_clip", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CameraClipEdit")]
     pub camera_clip: Option<CameraClipEdit>,
+    #[serde(default, deserialize_with = "present_visibility", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<VisibilityKeySchema>")]
+    pub visibility_keys: Option<Vec<solidcraft_doc::motion::VisibilityKey>>,
     #[serde(default, deserialize_with = "present_lights", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<LightKeySchema>")]
     pub light_keys: Option<Vec<solidcraft_doc::study_light::LightKey>>,
@@ -1184,6 +1198,9 @@ pub struct MotionStudyInfo {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<StudyMarkerSchema>")]
     pub markers: Vec<solidcraft_doc::motion::StudyMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<VisibilityKeySchema>")]
+    pub visibility_keys: Vec<solidcraft_doc::motion::VisibilityKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<LightKeySchema>")]
     pub light_keys: Vec<solidcraft_doc::study_light::LightKey>,

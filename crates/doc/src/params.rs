@@ -3054,6 +3054,7 @@ pub(crate) mod param_rows_tests {
             camera_keys: Vec::new(),
             explode: None,
             light_muted: false,
+            visibility_keys: Vec::new(),
             light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),

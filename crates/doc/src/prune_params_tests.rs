@@ -187,6 +187,7 @@ fn every_source() -> Document {
         camera_keys: Vec::new(),
         explode: None,
         light_muted: false,
+        visibility_keys: Vec::new(),
         light_keys: Vec::new(),
         camera_clips: None,
         markers: Vec::new(),

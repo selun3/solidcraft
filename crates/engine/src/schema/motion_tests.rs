@@ -41,6 +41,7 @@ fn schemas_and_the_key_check_agree() {
             "segment_easing",
             "steps",
             "study",
+            "visibility_keys",
         ],
     );
     assert_keys(input_schema_for::<MotionListParams>(), &[]);
@@ -669,4 +670,28 @@ fn study_light_mute_preserves_keys_and_clears_with_last_key() {
     let empty = session.execute("motion.list", &json!({})).unwrap();
     assert!(empty["studies"][0].get("light_muted").is_none());
     assert!(session.execute("motion.study", &json!({"study":id,"light_muted":true})).is_err());
+}
+
+#[test]
+fn study_visibility_hold_release_and_validation() {
+    let mut s = door();
+    s.param_check = ParamCheck::Strict;
+    let part = s.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+    let keys = json!([{"step":1.0,"path":[part],"hidden":true},{"step":3.0,"path":[part],"hidden":false}]);
+    s.execute("motion.study", &json!({"steps":4,"visibility_keys":keys})).unwrap();
+    let list = s.execute("motion.list", &json!({})).unwrap();
+    let id = &list["studies"][0]["id"];
+    assert_eq!(list["studies"][0]["visibility_keys"], keys);
+    for invalid in [serde_json::Value::Null, json!([keys[0],keys[0]]), json!([keys[1],keys[0]]), json!([{"step":0,"path":[999999],"hidden":true}])] {
+        assert!(s.execute("motion.study",&json!({"study":id,"visibility_keys":invalid})).is_err());
+    }
+    assert!(s.execute("motion.study",&json!({"study":id,"steps":2})).is_err());
+    for initially_hidden in [false,true] {
+        if initially_hidden { s.visibility.hidden_occurrences.push(vec![part]); }
+        s.visit_animation_poses(&json!({"study":id}), 9, 0..9, || false, |i, pose| {
+            assert_eq!(pose.visibility.hidden_occurrences.contains(&vec![part]), initially_hidden || (2..6).contains(&i));
+            Ok(())
+        }).unwrap();
+        assert_eq!(s.visibility.hidden_occurrences.contains(&vec![part]), initially_hidden);
+    }
 }
