@@ -141,9 +141,9 @@ fn full_scene() -> R<()> {
         "triangles={triangles} rays={count} device_us={init_us} setup_including_device_us={}",
         setup.elapsed().as_micros()
     );
-    let bytes = measure(
-        &device, &queue, &hw.pipe, &hw.bind, &hw.out, &rays, triangles,
-    )?;
+    let bytes = measure(&device, &queue, &[&hw], &rays, triangles)?
+        .pop()
+        .ok_or("no output")?;
     println!("blas_builds=1 tlas_builds=1");
     std::fs::File::create_new(root.join("scene.bin"))?.write_all(&bytes)?;
     Ok(())
@@ -152,13 +152,18 @@ fn full_scene() -> R<()> {
 pub(super) fn measure(
     device: &w::Device,
     queue: &w::Queue,
-    pipe: &w::ComputePipeline,
-    bind: &w::BindGroup,
-    out: &w::Buffer,
+    arms: &[&Hw],
     rays: &[u8],
     triangles: u32,
-) -> R<Vec<u8>> {
+) -> R<Vec<Vec<u8>>> {
     let count = check_input(rays, triangles)?;
+    let schedule = match arms.len() {
+        1 => vec![0; 9],
+        2 => schedule(),
+        _ => return Err("unsupported arm count".into()),
+    };
+    let samples = schedule.len() as u32;
+    let size = rays.len() as u64 / 3;
     let start = Instant::now();
     let buffer = |size, usage| {
         device.create_buffer(&w::BufferDescriptor {
@@ -168,20 +173,28 @@ pub(super) fn measure(
             mapped_at_creation: false,
         })
     };
-    let output = buffer(out.size(), B::COPY_DST | B::MAP_READ);
+    let output = buffer(size, B::COPY_DST | B::MAP_READ);
     let stamps = device.create_query_set(&w::QuerySetDescriptor {
         label: None,
         ty: w::QueryType::Timestamp,
-        count: 18,
+        count: samples * 2,
     });
-    let resolve = buffer(18 * 8, B::QUERY_RESOLVE | B::COPY_SRC);
-    let ticks = buffer(18 * 8, B::COPY_DST | B::MAP_READ);
+    let resolve = buffer(u64::from(samples) * 16, B::QUERY_RESOLVE | B::COPY_SRC);
+    let ticks = buffer(resolve.size(), B::COPY_DST | B::MAP_READ);
     wait(device, Some(queue.submit([])))?;
     println!("timing_buffers_fence_us={}", start.elapsed().as_micros());
-    let mut previous = None;
+    let mut previous = vec![None; arms.len()];
     for copy in [false, true] {
         let mut host = Vec::new();
-        for trial in 0..9 {
+        for (index, &arm) in schedule.iter().enumerate() {
+            let trial = index as u32;
+            let Hw { pipe, bind, out } = arms[arm];
+            if arms.len() == 2 {
+                // Invalidate prior ordinals outside the measured submission.
+                let mut reset = device.create_command_encoder(&Default::default());
+                reset.clear_buffer(out, 0, None);
+                wait(device, Some(queue.submit([reset.finish()])))?;
+            }
             let validation = device.push_error_scope(w::ErrorFilter::Validation);
             let alloc = device.push_error_scope(w::ErrorFilter::OutOfMemory);
             let start = Instant::now();
@@ -200,7 +213,7 @@ pub(super) fn measure(
                 pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
             }
             if copy {
-                enc.copy_buffer_to_buffer(out, 0, &output, 0, out.size());
+                enc.copy_buffer_to_buffer(out, 0, &output, 0, size);
             }
             checkpoint(
                 "scene",
@@ -210,33 +223,31 @@ pub(super) fn measure(
                 validation,
             )?;
             let fence = start.elapsed().as_micros();
-            host.push(fence);
-            if copy {
+            host.push(fence as f64);
+            // ABBA audits every dispatch. In the no-copy series keep this
+            // extra submit and map strictly outside the measured fence.
+            if copy || arms.len() == 2 || trial + 1 == samples {
+                if !copy {
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    enc.copy_buffer_to_buffer(out, 0, &output, 0, size);
+                    wait(device, Some(queue.submit([enc.finish()])))?;
+                }
                 let hits = readback(device, &output)?;
                 println!(
-                    "copy=true trial={trial} map_copy_us={}",
+                    "arm={arm} copy={copy} trial={trial} post_fence_readback_us={}",
                     start.elapsed().as_micros() - fence
                 );
                 check_hits(rays, &hits, triangles)?;
-                if previous.as_ref().is_some_and(|p| p != &hits) {
+                if previous[arm].as_ref().is_some_and(|p| p != &hits) {
                     return Err("unstable scene readback".into());
                 }
+                previous[arm] = Some(hits);
             }
         }
-        // Resolve timestamps in a separate submission. Keep the final output
-        // of the no-copy series as the reference for all copied dispatches.
         let mut enc = device.create_command_encoder(&Default::default());
-        enc.resolve_query_set(&stamps, 0..18, &resolve, 0);
+        enc.resolve_query_set(&stamps, 0..samples * 2, &resolve, 0);
         enc.copy_buffer_to_buffer(&resolve, 0, &ticks, 0, ticks.size());
-        if !copy {
-            enc.copy_buffer_to_buffer(out, 0, &output, 0, out.size());
-        }
         wait(device, Some(queue.submit([enc.finish()])))?;
-        if !copy {
-            let hits = readback(device, &output)?;
-            check_hits(rays, &hits, triangles)?;
-            previous = Some(hits);
-        }
         let timing = readback(device, &ticks)?;
         let mut gpu = Vec::new();
         for (i, pair) in timing.chunks_exact(16).enumerate() {
@@ -248,20 +259,87 @@ pub(super) fn measure(
             let ns = (end - begin) as f64 * f64::from(queue.get_timestamp_period());
             gpu.push(ns);
             println!(
-                "copy={copy} trial={i} gpu_ns={ns:.0} dispatch_fence_us={}",
+                "arm={} copy={copy} trial={i} gpu_ns={ns:.0} ns_per_ray={:.4} dispatch_fence_us={}",
+                schedule[i],
+                ns / f64::from(count),
                 host[i]
             );
         }
-        if gpu.len() != 9 {
+        if gpu.len() != schedule.len() {
             return Err("incomplete timestamp readback".into());
         }
-        gpu[1..].sort_by(f64::total_cmp);
-        host[1..].sort_unstable();
+        if arms.len() == 2 {
+            report(copy, &schedule[2..], &gpu[2..], &host[2..]);
+        } else {
+            println!(
+                "copy={copy} steady_dispatches=8 steady_gpu_median_ns={:.0} steady_fence_median_us={:.1}",
+                median(&gpu[1..]),
+                median(&host[1..])
+            );
+        }
+    }
+    previous
+        .into_iter()
+        .map(|p| p.ok_or_else(|| "no readback".into()))
+        .collect()
+}
+
+fn schedule() -> Vec<usize> {
+    let mut result = vec![0, 1];
+    for _ in 0..3 {
+        result.extend([0, 1, 1, 0, 1, 0, 0, 1]);
+    }
+    result
+}
+
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    (sorted[(sorted.len() - 1) / 2] + sorted[sorted.len() / 2]) * 0.5
+}
+
+fn report(copy: bool, order: &[usize], gpu: &[f64], host: &[f64]) {
+    let mut paired = Vec::new();
+    for (block, arms) in order.chunks_exact(4).enumerate() {
+        let mut ns = [0.0; 2];
+        let mut us = [0.0; 2];
+        for (j, &arm) in arms.iter().enumerate() {
+            ns[arm] += gpu[block * 4 + j];
+            us[arm] += host[block * 4 + j];
+        }
+        paired.push((ns[1] - ns[0]) / 2.0);
         println!(
-            "copy={copy} steady_dispatches=8 steady_gpu_median_ns={:.0} steady_fence_median_us={:.1}",
-            (gpu[4] + gpu[5]) * 0.5,
-            (host[4] + host[5]) as f64 * 0.5
+            "copy={copy} block={block} order={arms:?} a_gpu_sum_ns={} b_gpu_sum_ns={} a_fence_sum_us={} b_fence_sum_us={} b_minus_a_ns={}",
+            ns[0], ns[1], us[0], us[1], paired[block]
         );
     }
-    previous.ok_or_else(|| "no readback".into())
+    for arm in 0..2 {
+        let select = |data: &[f64]| {
+            data.iter()
+                .zip(order)
+                .filter_map(|(&value, &a)| (a == arm).then_some(value))
+                .collect::<Vec<_>>()
+        };
+        let times = select(gpu);
+        let med = median(&times);
+        let mad = median(&times.iter().map(|v| (v - med).abs()).collect::<Vec<_>>());
+        println!(
+            "copy={copy} arm={arm} steady_dispatches={} steady_gpu_median_ns={med} gpu_mad_ns={mad} steady_fence_median_us={}",
+            times.len(),
+            median(&select(host))
+        );
+    }
+    println!("copy={copy} paired_b_minus_a_median_ns={}", median(&paired));
+}
+
+#[test]
+fn paired_blocks_exclude_warmup_and_reverse_order() {
+    let order = schedule();
+    assert_eq!(&order[..2], &[0, 1]);
+    assert_eq!(order.len(), 26);
+    for (i, block) in order[2..].chunks_exact(4).enumerate() {
+        let a = i % 2;
+        assert_eq!(block, [a, 1 - a, 1 - a, a]);
+    }
+    assert_eq!(median(&[7., 2., 9., 5.]), 6.);
 }

@@ -209,7 +209,6 @@ def audit(work, files, triangles, winners, stats):
     best, counts, compensated = reference(triangles, files["rays.bin"], winners)
     stats["python_reference_us"] = (time.perf_counter_ns()-start)//1000
     exact = bytearray()
-    errors = []
     for i, ((winner, low), hit, count) in enumerate(zip(winners, best, counts, strict=True)):
         ref, t = nearest(hit)
         physical = compensated.get(i) if any(low) else hit
@@ -218,8 +217,39 @@ def audit(work, files, triangles, winners, stats):
         stats["reference_miss"] += int(hit is None)
         stats["reference_tie"] += int(hit is not None and len(hit[2]) > 1)
         exact.extend(RESULT.pack(ref, t, count, i+1))
-        if raw is None:
-            continue
+    stats["reference_sha256"] = hashlib.sha256(exact).hexdigest()
+    if raw is None:
+        # Keep software output separate from actual hardware receipts.
+        with (work / "software.bin").open("xb") as f:
+            f.write(exact)
+    else:
+        compare_stream(raw, files, triangles, best, counts, stats)
+        sibling = work / "bvh.bin"
+        if sibling.exists():
+            if sibling.stat().st_size != len(raw):
+                raise ValueError("incomplete BVH output")
+            bvh = sibling.read_bytes()
+            baseline = Counter(gpu_sha256=hashlib.sha256(bvh).hexdigest())
+            compare_stream(bvh, files, triangles, best, counts, baseline)
+            stats["bvh"] = dict(baseline)
+            pairs = Counter()
+            for a, b in zip(RESULT.iter_unpack(bvh), RESULT.iter_unpack(raw), strict=True):
+                pairs["different_id"] += int(a[0] != b[0])
+                pairs["different_count"] += int(a[2] != b[2])
+                pairs["different_distance"] += int(a[1] != b[1])
+                pairs["distance_outside_tolerance"] += int(abs(a[1]-b[1]) > 4.8e-7*max(1., a[1]))
+            stats["paired"] = dict(pairs)
+            stats["both_arms_pass"] = bool(
+                stats["raw_id_distance_pass"] and baseline["raw_id_distance_pass"]
+                and not (stats["candidate_count_mismatch"] or baseline["candidate_count_mismatch"]
+                         or pairs["distance_outside_tolerance"]))
+    return stats
+
+
+def compare_stream(raw, files, triangles, best, counts, stats):
+    errors = []
+    for i, (hit, count) in enumerate(zip(best, counts, strict=True)):
+        ref, t = nearest(hit)
         prim, distance, found, marker = RESULT.unpack_from(raw, i*RESULT.size)
         skip = RAY.unpack_from(files["rays.bin"], i*RAY.size)[8]
         if (marker != i+1 or not math.isfinite(distance)
@@ -238,16 +268,10 @@ def audit(work, files, triangles, winners, stats):
             stats["distance_outside_tolerance"] += int(error > 4.8e-7*max(1., t))
         if prim != ref and "first_disagreement" not in stats:
             stats["first_disagreement"] = dict(index=i, gpu=[prim, distance], reference=[ref, t])
-    stats["reference_sha256"] = hashlib.sha256(exact).hexdigest()
-    if raw is None:
-        # Keep software output separate from actual hardware receipts.
-        with (work / "software.bin").open("xb") as f:
-            f.write(exact)
-    else:
-        stats["distance_abs_p99"] = float(np.quantile(errors, .99)) if errors else None
-        stats["distance_abs_max"] = max(errors, default=None)
-        stats["raw_id_distance_pass"] = not (stats["id_mismatch"] or stats["distance_outside_tolerance"])
-    return stats
+    stats["distance_abs_p99"] = float(np.quantile(errors, .99)) if errors else None
+    stats["distance_abs_max"] = max(errors, default=None)
+    stats["raw_id_distance_pass"] = not (stats["id_mismatch"] or stats["distance_outside_tolerance"])
+
 
 
 def prepare(work, files):
@@ -265,8 +289,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare", type=Path)
     mode.add_argument("--verify", type=Path)
+    mode.add_argument("--verify-abba", type=Path, help="require both hardware and software readbacks")
     parser.add_argument("--strict", action="store_true", help="fail on raw ID or distance disagreement")
     args = parser.parse_args()
+    if args.verify_abba:
+        if not (args.verify_abba / "bvh.bin").is_file() or not (args.verify_abba / "scene.bin").is_file():
+            raise ValueError("both ABBA outputs are required")
+        args.verify = args.verify_abba
     if args.prepare or args.verify:
         if args.binary or args.scratch:
             parser.error("do not combine split phases with a binary")
@@ -288,7 +317,7 @@ def main():
                            env=dict(os.environ, RT_SCENE_DIR=str(work)), check=True, timeout=300)
             stats = audit(work, *capture)
     print(json.dumps(stats, sort_keys=True), flush=True)
-    if args.strict and stats.get("raw_id_distance_pass") is False:
+    if args.strict and stats.get("both_arms_pass", stats.get("raw_id_distance_pass")) is False:
         raise SystemExit("unqualified hardware result")
 
 

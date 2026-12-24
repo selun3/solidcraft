@@ -220,7 +220,7 @@ fn hardware_input(
     let out = device.create_buffer(&w::BufferDescriptor {
         label: None,
         size: input.len() as u64 / 48 * 16,
-        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let bind = device.create_bind_group(&w::BindGroupDescriptor {
@@ -577,3 +577,6 @@ mod coverage;
 
 #[path = "real/scene.rs"]
 mod scene;
+
+#[path = "real/abba.rs"]
+mod abba;
