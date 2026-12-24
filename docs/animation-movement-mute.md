@@ -21,3 +21,10 @@ at revision 12 and joint 4:
 A muted key in `motion.list` has `animation_muted: true`. When replacing keys, omission
 preserves the flag for an existing joint and axis. A new track starts active unless
 explicitly muted. Removing the track removes its mute setting.
+
+## Opening a study in another version
+
+Older studies open with every track active. Versions that predate movement mute
+play all tracks, including muted ones. Avoid reordering or removing tracks and
+saving in those versions. They may preserve unknown fields by list position,
+which can move the mute setting to another track or discard it.
