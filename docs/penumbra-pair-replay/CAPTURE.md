@@ -11,8 +11,8 @@ Build the patched CLI and render one small trusted Final document per process.
 Use a fresh private directory for PAIR_CAPTURE and an available, reserved GPU.
 The diagnostic assumes a single geometry allocation, synchronous snapshots,
 no adaptive mode and the ordinary mesh traversal. Keep films below one million
-pixels and check the adapter storage limits. The film needs 144 bytes per slot
-and the additional snapshot readback needs 112 bytes per slot. The diagnostic
+pixels and check the adapter storage limits. The film needs 160 bytes per slot
+and the additional snapshot readback needs 128 bytes per slot. The diagnostic
 writes raw geometry and rays locally. Treat them as private scene data.
 
     git apply --check "$RESEARCH/capture.patch"
@@ -28,7 +28,7 @@ produced two progressive previews followed by four completed tiles at 16 spp.
 For those runs only, concatenate the four final tiles in submission order.
 
     cat "$OUT"/pairs-*-16.bin > "$OUT/full.bin"
-    test "$(wc -c < "$OUT/full.bin")" -eq 28672000
+    test "$(wc -c < "$OUT/full.bin")" -eq 32768000
     python -B "$RESEARCH/capture.py" "$OUT/geometry.bin" "$OUT/full.bin" "$OUT/check"
     for batch in "$OUT"/check/batch-*; do
         (cd "$batch" && PAIR_REPLAY_CAPTURE=1 "$QUEUE_BINARY" radeon)
@@ -50,7 +50,7 @@ geometry did not survive. Do not equate event counts with audited rows. Shadow
 rays and subsequent recovery calls are excluded. This is a local decision,
 not necessarily the final visible surface. The auditor rejects duplicate
 coordinates, inconsistent owner, source plane, orientation and tie decisions.
-It handles unparented shells. Two integer predicates independently reconstruct
+It also checks the active medium against the packed parent graph. Two integer predicates independently reconstruct
 the geometric order with the compensated origin. The exact geometric result
 alone cannot authorize a change to the material or medium.
 
@@ -62,7 +62,7 @@ reports the expected orientation within the traversal tie window when
 orientations differ, otherwise the geometric result. The host checks both
 against independent expectations. An exact tie or miss outside that window
 has no unique geometric owner and fails the comparison with a local winner.
-This is a diagnostic gate for audited, unparented candidates.
+This is a diagnostic gate for audited same-shell candidates.
 
 ## Interior and grazing fixture
 
@@ -96,7 +96,7 @@ All three patched PNGs matched the unmodified installed CLI byte for byte.
 All 297,669 recorded choices agreed with both predicates. Of these, 1,233
 used nonzero origin lows. All were exterior contests. No ambiguous ownership
 ties were observed. The priority capture reproduced their original ownership logs byte for byte.
-Nested media remain outside this audit.
+Those three controls contain no nested media.
 
 ## Queue cost
 
@@ -118,3 +118,41 @@ preparation and rendering, so these numbers cannot predict whole-frame time.
 
 Keep the inline control for these inputs. The earlier synthetic sparse
 speedup did not carry over to any of these recorded batches.
+
+## Nested mesh controls
+
+For containment, use 14163717a1288dac91f0e221c377accb01bd9fe7 for both
+the reference CLI and the disposable patched CLI. Set
+SOLIDCRAFT_EXPERIMENTAL_MESH_CONTAINMENT=1 on both render processes.
+Generate editable inputs with the unmodified CLI and repeat the capture
+procedure above for each nested.sc file.
+
+    python -B "$RESEARCH/nested.py" "$UNPATCHED_CLI" two
+    python -B "$RESEARCH/nested.py" "$UNPATCHED_CLI" two-reverse --reverse
+    python -B "$RESEARCH/nested.py" "$UNPATCHED_CLI" three --triple
+    python -B "$RESEARCH/nested.py" "$UNPATCHED_CLI" three-reverse --triple --reverse
+
+The final four floats per pixel store the active parent, candidate shell,
+camera nesting flag and occupancy bit. A nonzero active medium need not
+mean the candidate is occupied. Entering a child requires its immediate
+parent. Leaving requires the child itself. The auditor rejects missing
+parents, cycles and inconsistencies between the shader and both triangles.
+The graph check does not replace geometric certification. Inspect the
+fixture against its known IOR chain as an additional independent check.
+
+| Order | Retained | Nested entry | Nested exit |
+|---|---:|---:|---:|
+| two | 82636 | 31122 | 2386 |
+| two-reverse | 82634 | 31027 | 2390 |
+| three | 104781 | 98688 | 2035 |
+| three-reverse | 104783 | 98697 | 2031 |
+
+All four instrumented PNGs matched the strict candidate. Reversing body
+order preserved both reference PNGs exactly. The BVH can visit candidates
+in different orders, so retained row counts differ. The 1.48 ring had
+the 1.33 sphere as its parent in every case. The latter had the 1.15
+outer sphere as parent in the three-body cases. No ambiguous ownership
+ties were retained in these four views.
+
+Run check_chain.py GEOMETRY_BIN on each capture, adding --triple for the
+three-body inputs. This test assumes only the generated optical bodies.

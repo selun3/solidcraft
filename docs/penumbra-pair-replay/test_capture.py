@@ -17,7 +17,7 @@ class CaptureTest(unittest.TestCase):
             t[:12] = [0, 0, 2-i, 9, 0, 1, 2-i, 0, 1, 0, 2-i, 0]
             t[16], t[35] = i+1, 1
         self.row = np.array([.25, .25, 0, 0, 0, 0, 1, 2, 0, 0, 0, 1,
-                             0, 1, 0, -1, 1, 1, 0, 2, 0, 0, 1, 1, 0, 1, 0, 0], dtype="<f4")
+                             0, 1, 0, -1, 1, 1, 0, 2, 0, 0, 1, 1, 0, 1, 0, 0, 0, 9, 0, 0], dtype="<f4")
 
     def check(self):
         self.geometry.tofile(self.root / "geometry")
@@ -43,7 +43,7 @@ class CaptureTest(unittest.TestCase):
         self.row[:] = [-1.4415486, -120.12328, 34.544456, 0,
                        .13061269, .9444479, -.30159324, 131.97577,
                        0, 0, 0, 131.97577, 0, 1, 2, -1, 0, 1, 1, 2,
-                       405, 220, 640, 400, 30, 34, 0, 1]
+                       405, 220, 640, 400, 30, 34, 0, 1, 0, 1, 0, 0]
         data = self.check()
         self.assertEqual(data["different"], 1)
         batch = self.root / "output/batch-000000"
@@ -84,10 +84,47 @@ class CaptureTest(unittest.TestCase):
     def test_interior(self):
         self.row[3] = 9
         self.row[16:18] = 0
+        self.row[31] = 1
         self.row[24:27] = [3, 5, 2]
         data = self.check()
         self.assertEqual(data["inside"], 1)
         self.assertEqual(data["events"]["interior_comparisons"], 2)
+
+    def nested(self):
+        self.geometry[2, 3] = 4
+        self.geometry[:2, 17] = 4
+        self.row[28:32] = [4, 9, 1, 0]
+        self.row[3] = 4
+
+    def test_nested_entry(self):
+        self.nested()
+        self.assertEqual(self.check()["nested_entry"], 1)
+
+    def test_nested_exit(self):
+        self.nested()
+        self.row[3] = 9
+        self.row[31] = 1
+        self.row[16:18] = 0
+        self.row[24:27] = [1, 1, 1]
+        self.assertEqual(self.check()["nested_exit"], 1)
+
+    def test_unrelated_medium(self):
+        self.nested()
+        self.row[3] = 3
+        with self.assertRaisesRegex(ValueError, "medium"):
+            self.check()
+
+    def test_cycle(self):
+        self.nested()
+        self.geometry[2, 17] = 9
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            self.check()
+
+    def test_disabled_nesting(self):
+        self.nested()
+        self.row[30] = 0
+        with self.assertRaisesRegex(ValueError, "flag"):
+            self.check()
 
     def test_empty(self):
         self.row[:] = 0
