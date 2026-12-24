@@ -300,7 +300,6 @@ fn scale_penumbra_request(mut request: Value, size: [u32; 2]) -> Result<Value, S
 }
 
 pub(super) fn request(app: &mut SolveApp) -> Result<Value, String> {
-    super::image_host(app, super::final_method(app.render_workspace.view.method))?;
     if app.session.model.is_stale() {
         return Err(tr!(app, "render.image_scene_stale").into());
     }
@@ -329,6 +328,7 @@ pub(super) fn request(app: &mut SolveApp) -> Result<Value, String> {
         // Do not fall back on refusal or rewrite a CPU-only authored option.
         return scale_penumbra_request(final_request?, live_size);
     }
+    super::image_host(app, super::final_method(app.render_workspace.view.method))?;
     super::image_host(app, app.render_workspace.view.method)?;
     app.render_workspace.view.draft.width = live_size[0];
     app.render_workspace.view.draft.height = live_size[1];
