@@ -272,3 +272,5 @@ Wide sparse and clustered reuse identical ordered lists of easy and hard
 pairs. Only the interleaving changes. Density alone cannot justify a
 routing decision. The next measurement needs authentic candidate streams,
 including the cost of obtaining them. No product speedup is inferred.
+
+See [recorded Final mesh contests](CAPTURE.md) for a separate experiment on current geometry. All six captured Radeon batches favored the inline control.
