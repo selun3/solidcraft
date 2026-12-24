@@ -260,3 +260,55 @@ Use abba::bvh_refined in another fresh work directory to compare the
 software BVH against B. The original abba::enumeration remains the
 unrefined BVH versus RT comparison. Refining a winner cannot recover
 a missing candidate or correct selection of a different face.
+
+## Replay a complete captured dispatch
+
+Use the separate [Penumbra sidecar capture and unpacker](https://github.com/selun3/solidcraft/tree/efc91154eb8c2a8352416d1b83136a27b8cfe20a/docs/penumbra-rt-query)
+on a fresh directory per sample and bounce. Verify the instrumented PNG
+against its unmodified control first. Use bounce 0 and a nonempty later
+bounce from the same scene. CAPTURE must contain the unpacker's manifest
+and binary files. The older pair-contest film is not a suitable input.
+The Python bridge uses the standard library only. Use the same exclusive
+device reservation and compiled test executable as above for the Rust step.
+
+~~~bash
+driver=docs/penumbra-rt-query
+(cd "$driver" && python3 -B -m unittest test_queues)
+work="$SCRATCH/dispatch-01"
+python3 -B "$driver/queues.py" "$CAPTURE" --prepare "$work"
+RT_SCENE_DIR="$work" RT_WITNESS_EXCLUSIVE=1 "$bin" --ignored --exact abba::bvh_refined --nocapture
+python3 -B "$driver/queues.py" "$CAPTURE" --verify "$work" --strict
+~~~
+
+Preparation checks hashes for the geometry, input paths, pixel map and
+trace results. It emits the original geometry, high-origin rays at FAR,
+an audit summary and slots.bin. Each little-endian slots record is four
+u32 words giving one-based original queue slot, zero-based film pixel,
+unchanged source primitive or sentinel and one-based benchmark slot.
+A zero in the last word marks an excluded ray. The benchmark accepts
+one primitive exclusion or MISS (0xffffffff). Other values, including
+SUBSURFACE_ORIGIN (0xfffffffb) and analytic boundaries, keep their exact
+bits in the map and are counted under exclusions. They are never silently
+converted into ordinary misses. A queue with no representable ray stops
+before benchmarking. Both arms receive identical compacted order.
+
+Verification rebuilds and checks the inputs, then compares bvh.bin and
+scene.bin independently to the captured global trace by original slot.
+The examples include the film pixel and coordinates. Class pairs are
+reference → result, using triangle glass.w for shell, sheet and opaque
+geometry, and the original shader's reserved IDs for nontriangle events.
+A trace error, different ID (including hit/miss) or absolute distance
+error above 4.8e-7 × max(1, reference t) on two hits counts as a
+disagreement. Both-hit distance statistics include wrong-face hits.
+A separate count restricts distance failures to identical IDs. The
+captured trace does not provide a candidate count. Strict mode also
+fails on excluded rays. Without strict mode disagreements are reported
+as data, while malformed streams still fail.
+
+These are geometric dispatch measurements. Nonzero medium and origin
+residuals are counted among submitted rays, but neither is in the query
+ABI. Analytic glass, medium eligibility, previous-plane exclusion,
+surface offsets, optical tie orientation and renderer error propagation
+are not implemented by the benchmark. The reference precedes crossing
+recovery, scattering and emitter selection. Agreement on a queue does
+not establish full transport equivalence or justify a production switch.
