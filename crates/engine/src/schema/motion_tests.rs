@@ -695,3 +695,43 @@ fn study_visibility_hold_release_and_validation() {
         assert_eq!(s.visibility.hidden_occurrences.contains(&vec![part]), initially_hidden);
     }
 }
+
+#[test]
+fn study_visibility_nested_copies_and_empty_frames_survive_trim() {
+    let mut s = Session::default();
+    s.param_check = ParamCheck::Strict;
+    let first = s.execute("component.create", &json!({"name":"Column"})).unwrap()["occurrence"].clone();
+    let child = s.execute("component.create", &json!({"name":"Bolt","parent":"Column"})).unwrap()["occurrence"].clone();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+    s.execute("component.activate", &json!({"component":"root"})).unwrap();
+    let second = s.execute("occurrence.copy", &json!({"component":"Column","translate":[22,0,0]})).unwrap()["occurrence"].clone();
+    let keys = json!([
+        {"step":1,"path":[first,child],"hidden":true},
+        {"step":2,"path":[first],"hidden":true},
+        {"step":2,"path":[first,child],"hidden":false},
+        {"step":3,"path":[second,child],"hidden":true},
+        {"step":4,"path":[first],"hidden":false},
+        {"step":5,"path":[second,child],"hidden":false}
+    ]);
+    s.execute("motion.study", &json!({"steps":6,"visibility_keys":keys})).unwrap();
+    let selector = json!({"study":s.doc.assembly.studies[0].id});
+    let original = s.doc.clone();
+    for range in [0..7, 2..6] {
+        let mut visited = Vec::new();
+        s.visit_animation_poses(&selector, 7, range.clone(), || false, |i, pose| {
+            let scene = crate::product_scene::extract(pose)?;
+            assert_eq!(scene.meshes.len(), [2,1,1,0,1,2,2][i]);
+            match i {
+                1 | 2 => assert!(scene.bounds.min.x > 20.0),
+                3 => assert!(scene.bounds.is_empty()),
+                4 => assert!(scene.bounds.max.x < 11.0),
+                _ => {}
+            }
+            visited.push(i);
+            Ok(())
+        }).unwrap();
+        assert_eq!(visited, range.collect::<Vec<_>>());
+        assert!(s.visibility.hidden_occurrences.is_empty());
+        assert!(std::sync::Arc::ptr_eq(&original, &s.doc));
+    }
+}

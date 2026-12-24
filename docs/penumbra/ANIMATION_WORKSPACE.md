@@ -198,3 +198,33 @@ Pass `light_muted` as a boolean to `motion.study`. Omitting the flag
 preserves the current state. Removing the last light key resets mute.
 Muting an empty track is rejected. Unmuted studies omit the field in
 saved documents and in `motion.list`.
+
+### Placement visibility
+
+In Animation → Edit, choose Show/Hide. Choose a placement, move the
+playhead and apply a Hidden key. Uncheck Hidden and apply at a later
+time to release that mask. Delete removes the selected placement's key
+at the cursor. A child release respects a hidden parent and any hide
+already set in the browser. Physical motion continues while hidden.
+
+For a study with at least four steps, a mask on child 5 inside parent 2
+can be written with this example payload for `motion.study`. Substitute
+the IDs from your own assembly.
+
+```json
+{
+  "study": 8,
+  "visibility_keys": [
+    {"step": 1, "path": [2, 5], "hidden": true},
+    {"step": 4, "path": [2, 5], "hidden": false}
+  ]
+}
+```
+
+The array replaces the whole track. Omit it to preserve the track or
+send an empty array to clear it. Sort by step and then by numeric path
+in lexicographic order. Each step and path pair must be unique. A track
+accepts up to 4096 keys with paths of 1–128 occurrence IDs. Each key
+holds through subsequent frames until changed, including when export
+starts inside a hidden interval. A frame with every placement hidden
+retains its position in the video.
