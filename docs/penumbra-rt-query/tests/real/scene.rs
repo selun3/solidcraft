@@ -141,7 +141,7 @@ fn full_scene() -> R<()> {
         "triangles={triangles} rays={count} device_us={init_us} setup_including_device_us={}",
         setup.elapsed().as_micros()
     );
-    let bytes = measure(&device, &queue, &[&hw], &rays, triangles)?
+    let bytes = measure(&device, &queue, &[&hw], &rays, triangles, false)?
         .pop()
         .ok_or("no output")?;
     println!("blas_builds=1 tlas_builds=1");
@@ -155,6 +155,7 @@ pub(super) fn measure(
     arms: &[&Hw],
     rays: &[u8],
     triangles: u32,
+    production_control: bool,
 ) -> R<Vec<Vec<u8>>> {
     let count = check_input(rays, triangles)?;
     let schedule = match arms.len() {
@@ -237,7 +238,11 @@ pub(super) fn measure(
                     "arm={arm} copy={copy} trial={trial} post_fence_readback_us={}",
                     start.elapsed().as_micros() - fence
                 );
-                check_hits(rays, &hits, triangles)?;
+                if production_control && arm == 0 {
+                    production::check(&hits, count)?;
+                } else {
+                    check_hits(rays, &hits, triangles)?;
+                }
                 if previous[arm].as_ref().is_some_and(|p| p != &hits) {
                     return Err("unstable scene readback".into());
                 }

@@ -116,7 +116,7 @@ def prepare(root, work):
     return info
 
 
-def compare(info, files, reference, output):
+def compare(info, files, reference, output, trace=False):
     geom, rays = files["geometry.bin"], files["rays.bin"]
     metrics = Counter(disagreements=0, both_hit=0, distance_outside_tolerance=0, same_id_distance_outside_tolerance=0)
     pairs, errors = Counter(), Counter()
@@ -126,12 +126,18 @@ def compare(info, files, reference, output):
             continue
         i = projected-1
         expected, target, error, ordinal = TRACE.unpack_from(reference, (mark-1)*16)
-        actual, distance, count, stamp = HIT.unpack_from(output, i*16)
+        if trace:
+            distance, actual, status, stamp = TRACE.unpack_from(output, i*16)
+            require(distance >= 0, "negative trace distance")
+            metrics["error_word_mismatch"] += int(status != error)
+            metrics["trace_byte_differences"] += int(output[i*16:i*16+16] != reference[(mark-1)*16:mark*16])
+        else:
+            actual, distance, count, stamp = HIT.unpack_from(output, i*16)
         require(ordinal == mark and stamp == projected and math.isfinite(distance), "stale output")
         require(RAY.unpack_from(rays, i*48)[8] == skip, "exclusion changed")
-        if actual == MISS:
+        if not trace and actual == MISS:
             require(distance == FAR and count == 0, "invalid miss")
-        else:
+        elif not trace:
             require(actual < info["triangles"] and actual != skip and count > 0 and 0 < distance < FAR,
                     "invalid hit")
         a, b = kind(target, geom), kind(actual, geom)
@@ -150,7 +156,7 @@ def compare(info, files, reference, output):
             metrics["distance_outside_tolerance"] += int(off)
             metrics["same_id_distance_outside_tolerance"] += int(off and target == actual)
             worst = max(worst, delta)
-        if error or target != actual or off:
+        if error or target != actual or off or (trace and status != error):
             metrics["disagreements"] += 1
             if len(examples) < 8:
                 examples.append(dict(slot=mark-1, pixel=px, x=px % info["width"], y=px // info["width"],
@@ -161,14 +167,19 @@ def compare(info, files, reference, output):
                 matches_submitted=not metrics["disagreements"])
 
 
-def verify(root, work):
+def verify(root, work, production=False):
     info, files, reference = project(root)
     for name, blob in files.items():
         require(read(work / name, len(blob)) == blob, f"stale input: {name}")
     require(info["submitted"] > 0, "no representable segments")
     arms = {}
-    for name in ("bvh.bin", "scene.bin"):
-        arms[name] = compare(info, files, reference, read(work / name, info["submitted"]*16))
+    if production:
+        require(not info["excluded"], "production requires every frozen ray")
+        info["reference_sha256"] = digest(reference)
+    for name in ("trace.bin" if production else "bvh.bin", "scene.bin"):
+        arms[name] = compare(info, files, reference, read(work / name, info["submitted"]*16), trace=name == "trace.bin")
+    if production:
+        info["production_byte_identity"] = arms["trace.bin"]["sha256"] == info["reference_sha256"]
     info["arms"] = arms
     info["full_queue_matches"] = not info["excluded"] and all(a["matches_submitted"] for a in arms.values())
     return info
@@ -180,9 +191,10 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--prepare", type=Path)
     action.add_argument("--verify", type=Path)
+    action.add_argument("--verify-production", type=Path)
     parser.add_argument("--strict", action="store_true", help="require both arms and complete queue agreement")
     args = parser.parse_args()
-    result = prepare(args.capture, args.prepare) if args.prepare else verify(args.capture, args.verify)
+    result = prepare(args.capture, args.prepare) if args.prepare else verify(args.capture, args.verify or args.verify_production, bool(args.verify_production))
     print(json.dumps(result, sort_keys=True), flush=True)
-    if not result["submitted"] or (args.verify and args.strict and not result["full_queue_matches"]):
+    if not result["submitted"] or (not args.prepare and args.strict and not result["full_queue_matches"]):
         raise SystemExit("unqualified dispatch")

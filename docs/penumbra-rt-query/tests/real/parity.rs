@@ -9,7 +9,7 @@ pub(super) struct Sidecar {
     pub(super) shader: String,
 }
 
-fn bounded(root: &Path, name: &str, bound: u64) -> R<Vec<u8>> {
+pub(super) fn bounded(root: &Path, name: &str, bound: u64) -> R<Vec<u8>> {
     let path = root.join(name);
     if path.metadata()?.len() > bound {
         return Err(format!("oversized {name}").into());
@@ -19,7 +19,7 @@ fn bounded(root: &Path, name: &str, bound: u64) -> R<Vec<u8>> {
 
 // Accept the exact line-based hash record format emitted by the unpacker
 // and queue projector. The Python verifier separately decodes both manifests.
-fn verify_hash(manifest: &str, key: &str, data: &[u8]) -> R<()> {
+pub(super) fn verify_hash(manifest: &str, key: &str, data: &[u8]) -> R<()> {
     let expected = format!(r#""{key}": "{:x}""#, Sha256::digest(data));
     if manifest
         .lines()

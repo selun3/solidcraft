@@ -16,7 +16,10 @@ The variable only confirms operator intent. It cannot reserve the device.
 
 ~~~bash
 set -eu
-d=$(mktemp -d)
+scratch=$(mktemp -d)
+d="$scratch/docs/penumbra-rt-query"
+mkdir -p "$d" "$scratch/crates/gpu/src"
+cp -r crates/gpu/src/{wavefront,path} "$scratch/crates/gpu/src/"
 cp -r docs/penumbra-rt-query/tests "$d/"
 cp Cargo.lock "$d/"
 cd "$d"
@@ -349,3 +352,33 @@ Check arms["scene.bin"] for the hardware result and arms["bvh.bin"] for
 the separate software enumeration control. --strict still requires both
 arms and every captured slot. A passing hardware arm alone does not
 qualify the complete experiment.
+
+## Production trace versus RT winner
+
+With the same exclusive reservation, use a fresh work directory per capture.
+The standalone build above retains the relative paths of the production
+shaders embedded at compile time.
+
+~~~bash
+python3 -B "$driver/queues.py" "$CAPTURE" --prepare "$work"
+RT_SCENE_DIR="$work" RT_SIDECAR_DIR="$CAPTURE" RT_WITNESS_EXCLUSIVE=1 \
+  "$bin" --ignored --exact abba::production --nocapture
+python3 -B "$driver/queues.py" "$CAPTURE" --verify-production "$work" --strict
+~~~
+
+Arm A restores the full incoming queue, pixel-indexed rays, camera, triangle
+buffer and unthreaded BVH. It calls Penumbra's trace and trace_filtered
+through the same prefix as intersect, recording distance, ID, error and
+one-based slot in trace.bin before recovery. Only the embedded HDR variant
+with inactive aging is supported. Captured source must match it byte for
+byte and is never compiled from disk at runtime. Arm B is the bvh_parity
+RT arm with compact rays and winner recomputation, writing scene.bin.
+
+Both arms reuse the frozen inputs across ABBA/BAAB rounds. Each is scored
+against the original reference.bin with the existing ID, error and distance
+criteria. production_byte_identity separately reports exact control equality.
+Partial projections are unsupported. Timings include each arm's own memory
+layout and access pattern. The control reuses captured nodes while RT builds
+its acceleration structures once, timed separately. This isolates traversal
+on recorded paths and excludes downstream transport, queue regeneration
+and final image quality. It cannot establish an end-to-end rendering speedup.
