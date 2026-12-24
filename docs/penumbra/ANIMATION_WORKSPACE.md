@@ -154,6 +154,8 @@ The interactive CAD monitor shows the incoming camera with an MP4 percentage ind
 
 In Markers, enter a label, set its start frame, tick Show caption in monitor and MP4, and choose a duration. Apply saves it in the motion study. Clearing the checkbox turns the caption back into a bookmark. Existing markers remain bookmarks unless explicitly enabled. Captions share a single lane and must stay within the study, last at least one frame, and avoid overlapping each other. Ordinary bookmarks may fall within a caption.
 
+The lower edge of the Markers row shows caption intervals. Click a band to select its marker. Drag its right edge to change the duration, then release to save one undoable edit. Escape cancels the drag. Snap rounds the change to whole frames. The edge stops at the next caption or the end of the study. If the end is outside the visible range, zoom out or pan to it. The diamonds above the bands still select individual markers, including bookmarks inside a caption.
+
 During review the monitor follows the pose actually on screen. MP4 export includes a selectable default mov_text subtitle stream when any caption is visible in the selected frames. The player controls subtitle visibility and styling. In and Out clip this stream along with the video. The rendered pixels stay unchanged. These captions are screen text and do not attach to model geometry.
 
 ### Demonstrate a joint with a camera orbit

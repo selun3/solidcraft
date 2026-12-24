@@ -1,0 +1,203 @@
+//! Caption timing occupies the bottom of the marker row. The centre remains
+//! available for bookmarks, including those inside a caption.
+use super::{FPS, TimeAxis};
+use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_engine::doc::motion::{MotionStudy, StudyMarker, validate_markers};
+use solidcraft_theme::Tokens;
+
+#[derive(Clone, Copy)]
+pub(super) struct Track<'a> {
+    pub study: &'a MotionStudy,
+    pub revision: u64,
+    pub editable: bool,
+    pub snap: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    revision: u64,
+    study: u64,
+    index: usize,
+    x: f32,
+    scale: f64,
+    cancelled: bool,
+}
+
+pub(super) enum Action {
+    Pass,
+    Hold,
+    Select(f64),
+    Resize(usize, f64),
+}
+
+fn duration(study: &MotionStudy, index: usize, delta: f64, snap: bool) -> Option<f64> {
+    let marker = study.markers.get(index)?;
+    let old = marker.caption_duration?;
+    let limit = study.markers[index + 1..].iter().find(|m| m.caption_duration.is_some()).map_or(f64::from(study.steps), |m| m.step);
+    let delta = if snap { delta.round() } else { delta };
+    if !delta.is_finite() || limit - marker.step < 1.0 {
+        return None;
+    }
+    Some((old + delta).clamp(1.0, limit - marker.step))
+}
+
+pub(super) fn resized(study: &MotionStudy, index: usize, length: f64) -> Option<Vec<StudyMarker>> {
+    let mut markers = study.markers.clone();
+    let value = markers.get_mut(index)?.caption_duration.as_mut()?;
+    if *value == length {
+        return None;
+    }
+    *value = length;
+    validate_markers(study.steps, &markers).ok()?;
+    Some(markers)
+}
+
+fn span(start: f64, end: f64, first: f64, last: f64) -> Option<(f64, f64, bool)> {
+    let a = start.max(first);
+    let b = end.min(last);
+    (a < b).then_some((a, b, end <= last))
+}
+
+impl Track<'_> {
+    pub(super) fn show(self, ui: &egui::Ui, hit: &egui::Response, axis: TimeAxis, left: f32, right: f32) -> Action {
+        let t = Tokens::get();
+        let r = hit.rect;
+        let y = r.bottom() - t.space_6;
+        let lower = |p: egui::Pos2| r.contains(p) && p.y > r.center().y + t.space_6;
+        let x_at = |step| axis.x(left, right, step);
+        let painter = ui.painter_at(r);
+        let enabled = self.editable && ui.is_enabled();
+        let id = hit.id.with("caption_end");
+        let mut drag = ui.ctx().data(|d| d.get_temp::<Drag>(id));
+        let press = ui.input(|i| i.pointer.press_origin());
+        let hover = hit.hover_pos().filter(|p| lower(*p));
+        let nearest = |p: egui::Pos2| {
+            self.study
+                .markers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    let end = m.step + m.caption_duration?;
+                    let distance = (x_at(end) - p.x).abs();
+                    (end > axis.first() && end <= axis.end() && distance <= t.space_6).then_some((i, distance))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|pair| pair.0)
+        };
+        if hit.drag_started() {
+            drag = press.filter(|p| lower(*p)).and_then(|p| {
+                Some(Drag {
+                    revision: self.revision,
+                    study: self.study.id,
+                    index: nearest(p)?,
+                    x: p.x,
+                    scale: (axis.end() - axis.first()) / f64::from(right - left),
+                    cancelled: !enabled,
+                })
+            });
+        }
+        let mut preview = None;
+        if let Some(mut d) = drag {
+            d.cancelled |= !enabled || d.revision != self.revision || d.study != self.study.id || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if !d.cancelled
+                && (hit.dragged() || hit.drag_stopped())
+                && let Some(p) = hit.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            {
+                preview = duration(self.study, d.index, f64::from(p.x - d.x) * d.scale, self.snap).map(|length| (d.index, length));
+            }
+            if hit.dragged() {
+                ui.ctx().data_mut(|data| data.insert_temp(id, d));
+            } else {
+                ui.ctx().data_mut(|data| data.remove::<Drag>(id));
+            }
+        }
+        let handle = hover.and_then(nearest);
+        if enabled && (handle.is_some() || preview.is_some()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let mut action = Action::Pass;
+        for (i, m) in self.study.markers.iter().enumerate() {
+            let Some(original) = m.caption_duration else { continue };
+            let active = preview.filter(|(index, _)| *index == i);
+            let length = active.map_or(original, |(_, n)| n);
+            let end = m.step + length;
+            let Some((a, b, has_end)) = span(m.step, end, axis.first(), axis.end()) else { continue };
+            let (x0, x1) = (x_at(a), x_at(b));
+            let over = handle == Some(i) || (handle.is_none() && hover.is_some_and(|p| p.x >= x0 && p.x < x1));
+            let color = if !ui.is_enabled() {
+                t.text_dim
+            } else if over || active.is_some() {
+                t.accent
+            } else {
+                t.accent.gamma_multiply(0.7)
+            };
+            let band = egui::Rect::from_min_max(egui::pos2(x0, y - t.space_2), egui::pos2(x1, y + t.space_2));
+            painter.rect_filled(band, t.radius_sm, color);
+            if has_end {
+                let at = egui::pos2(x1, y);
+                painter.rect_filled(egui::Rect::from_center_size(at, egui::vec2(t.space_4, t.space_8)), t.radius_sm, color);
+                if ui.clip_rect().contains(at) {
+                    crate::scenario::publish_handle(&format!("animation:marker:end:{i}"), at);
+                }
+            }
+            if over && drag.is_none() && !hit.dragged() {
+                hit.clone().backing_on_hover_text(format!("{} · {:.3}–{:.3} s · {length:.2} f", m.name, m.step / FPS, end / FPS));
+                if hit.clicked() {
+                    hit.request_focus();
+                    action = Action::Select(m.step);
+                } else {
+                    action = Action::Hold;
+                }
+            }
+        }
+        if hit.drag_stopped()
+            && let Some((index, length)) = preview
+        {
+            return Action::Resize(index, length);
+        }
+        if drag.is_some() { Action::Hold } else { action }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn study() -> MotionStudy {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "name":"Caption", "steps":24, "keys":[],
+            "markers":[
+                {"step":2.5,"name":"First","caption_duration":4.5},
+                {"step":4,"name":"Bookmark"},
+                {"step":12,"name":"Next","caption_duration":3}
+            ]
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn caption_lane_limits_end_to_next_caption_not_bookmarks() {
+        let study = study();
+        assert_eq!(duration(&study, 0, -100., true), Some(1.));
+        assert_eq!(duration(&study, 0, 100., true), Some(9.5));
+        assert_eq!(duration(&study, 0, 1.75, false), Some(6.25));
+        assert_eq!(duration(&study, 0, 1.75, true), Some(6.5));
+        assert_eq!(duration(&study, 1, 1., true), None);
+        assert_eq!(duration(&study, 2, 100., true), Some(12.));
+        assert_eq!(duration(&study, 2, f64::NAN, false), None);
+        let mut edited = study.clone();
+        edited.markers = resized(&study, 0, 9.5).unwrap();
+        assert_eq!(edited.markers[1..], study.markers[1..]);
+        assert_eq!(edited.caption_at(11.9 / 24.).unwrap().name, "First");
+        assert_eq!(edited.caption_at(0.5).unwrap().name, "Next");
+        assert!(resized(&study, 0, 4.5).is_none());
+        assert!(resized(&study, 0, 9.6).is_none());
+        assert!(resized(&study, 1, 4.).is_none());
+        assert!(resized(&study, 2, 13.).is_none());
+    }
+    #[test]
+    fn caption_lane_never_fakes_an_end_at_the_zoom_edge() {
+        assert_eq!(span(2., 8., 4., 6.), Some((4., 6., false)));
+        assert_eq!(span(2., 8., 4., 8.), Some((4., 8., true)));
+        assert_eq!(span(2., 8., 8., 12.), None);
+        assert_eq!(span(12., 16., 8., 12.), None);
+    }
+}
