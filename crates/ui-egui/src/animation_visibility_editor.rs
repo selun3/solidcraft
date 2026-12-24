@@ -10,10 +10,22 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn select(&mut self, study: &MotionStudy, step: f64) {
-        if let Some(key) = study.visibility_keys.iter().find(|k| k.step == step) {
+        if self.path.is_empty()
+            && let Some(key) = study.visibility_keys.iter().find(|k| k.step == step)
+        {
             self.path.clone_from(&key.path);
         }
         self.draft = None;
+    }
+
+    pub(super) fn focused_keys(&self, study: &MotionStudy) -> Option<Vec<(f64, f64)>> {
+        (!self.path.is_empty())
+            .then(|| study.visibility_keys.iter().filter(|k| k.path == self.path).map(|k| (k.step, f64::from(u8::from(k.hidden)))).collect())
+    }
+
+    pub(super) fn label(&self, app: &SolveApp) -> String {
+        let name = app.session.occurrence_placement(&self.path).map(|p| p.name).unwrap_or_default();
+        format!("{name} {:?}", self.path)
     }
 
     pub(super) fn controls(
@@ -31,10 +43,9 @@ impl State {
                 self.path = app.session.occurrence_children(&[]).ok()?.into_iter().next()?.path;
             }
         }
-        let name = app.session.occurrence_placement(&self.path).map(|p| p.name).unwrap_or_default();
-        let label = format!("{name} {:?}", self.path);
+        let label = self.label(app);
         let mut next = None;
-        ui_kit::compact_dropdown_menu(ui, "animation:visibility:menu", &label, |ui| {
+        let menu = ui_kit::bounded_dropdown_menu(ui, "animation:visibility:menu", &label, ui.available_width(), |ui| {
             egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
                 let parent = &self.path[..self.path.len() - 1];
                 if !parent.is_empty() && ui_kit::list_picker(ui, "animation:visibility:up", "↑", false).clicked() {
@@ -55,6 +66,7 @@ impl State {
                 }
             });
         });
+        crate::scenario::publish_target("animation:visibility:menu", menu.rect);
         if let Some(path) = next {
             self.path = path;
             self.draft = None;
@@ -90,5 +102,47 @@ impl State {
         }
         self.draft = None;
         Some(keys)
+    }
+}
+
+/// Local hide overrides are held until the next key, even when the start is offscreen.
+pub(super) fn hidden_spans(keys: &[(f64, f64)], first: f64, end: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+    keys.iter().enumerate().filter_map(move |(i, &(step, hidden))| {
+        let a = step.max(first);
+        let b = keys.get(i + 1).map_or(end, |k| k.0.min(end));
+        (hidden != 0.0 && b > a).then_some((a, b))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_lane_keeps_nested_occurrence_when_seeking_a_sibling_key() {
+        let study: MotionStudy = serde_json::from_value(serde_json::json!({
+            "id":1, "name":"Test", "steps":24, "keys":[],
+            "visibility_keys":[
+                {"step":0,"path":[1,2],"hidden":true},
+                {"step":0,"path":[1,3],"hidden":true},
+                {"step":6,"path":[1,2],"hidden":false},
+                {"step":12.5,"path":[1,3],"hidden":false},
+                {"step":20,"path":[1,3],"hidden":true}
+            ]
+        }))
+        .unwrap();
+        let mut editor = State::default();
+        assert!(editor.focused_keys(&study).is_none());
+        editor.select(&study, 12.5);
+        for step in [0., 6., 8.] {
+            editor.select(&study, step);
+            assert_eq!(editor.path, [1, 3]);
+        }
+        let keys = editor.focused_keys(&study).unwrap();
+        assert_eq!(keys, [(0., 1.), (12.5, 0.), (20., 1.)]);
+        assert_eq!(hidden_spans(&keys, 4., 22.).collect::<Vec<_>>(), [(4., 12.5), (20., 22.)]);
+        assert_eq!(hidden_spans(&keys, 12.5, 20.).count(), 0);
+        editor.path = vec![1];
+        assert_eq!(editor.focused_keys(&study), Some(vec![]));
     }
 }
