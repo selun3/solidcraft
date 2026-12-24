@@ -154,21 +154,6 @@ struct Hw {
     out: w::Buffer,
 }
 fn hardware(device: &w::Device, queue: &w::Queue, rt: &RtGeometry, qs: &[Q]) -> R<Hw> {
-    let start = Instant::now();
-    let v = device.push_error_scope(w::ErrorFilter::Validation);
-    let a = device.push_error_scope(w::ErrorFilter::OutOfMemory);
-    let module = device.create_shader_module(w::ShaderModuleDescriptor {
-        label: None,
-        source: w::ShaderSource::Wgsl(include_str!("probe.wgsl").into()),
-    });
-    let pipe = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &module,
-        entry_point: Some("classify"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
     let input = qs
         .iter()
         .flat_map(|&(o, d, end, ex)| {
@@ -189,14 +174,42 @@ fn hardware(device: &w::Device, queue: &w::Queue, rt: &RtGeometry, qs: &[Q]) -> 
         })
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
+    hardware_input(device, queue, rt, &input, include_str!("probe.wgsl"))
+}
+
+fn hardware_input(
+    device: &w::Device,
+    queue: &w::Queue,
+    rt: &RtGeometry,
+    input: &[u8],
+    shader: &str,
+) -> R<Hw> {
+    if input.is_empty() || input.len() % 48 != 0 {
+        return Err("invalid ray records".into());
+    }
+    let start = Instant::now();
+    let v = device.push_error_scope(w::ErrorFilter::Validation);
+    let a = device.push_error_scope(w::ErrorFilter::OutOfMemory);
+    let module = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: None,
+        source: w::ShaderSource::Wgsl(shader.into()),
+    });
+    let pipe = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("classify"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
     let ib = device.create_buffer_init(&w::util::BufferInitDescriptor {
         label: None,
-        contents: &input,
+        contents: input,
         usage: w::BufferUsages::STORAGE,
     });
     let out = device.create_buffer(&w::BufferDescriptor {
         label: None,
-        size: N as u64 * 16,
+        size: input.len() as u64 / 48 * 16,
         usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
@@ -415,59 +428,7 @@ fn fixture_classes() {
 #[test]
 #[ignore = "requires an idle RADV RX 9070 XT and explicit experimental feature opt-in"]
 fn classify_contacts() -> R<()> {
-    assert_eq!(std::env::var("RT_WITNESS_EXCLUSIVE").as_deref(), Ok("1"));
-    let mut desc = w::InstanceDescriptor::new_without_display_handle();
-    desc.backends = w::Backends::VULKAN;
-    let instance = w::Instance::new(desc);
-    let mut set = pollster::block_on(instance.enumerate_adapters(w::Backends::VULKAN))
-        .into_iter()
-        .filter(|a| {
-            let i = a.get_info();
-            i.vendor == 0x1002
-                && i.device == 0x7550
-                && i.name.contains("RX 9070 XT")
-                && i.driver.to_ascii_lowercase().contains("radv")
-        });
-    let adapter = set.next().ok_or("pinned Radeon missing")?;
-    assert!(set.next().is_none());
-    let info = adapter.get_info();
-    let caps = adapter.limits();
-    let highest = SIZES[2];
-    println!(
-        "adapter={:?} driver={} {} api_max_blas={} api_max_buffer={}",
-        info.name,
-        info.driver,
-        info.driver_info,
-        caps.max_blas_primitive_count,
-        caps.max_buffer_size
-    );
-    // wgpu validation conservatively counts vertex_count for unindexed BLAS.
-    let vertex_envelope = highest
-        .checked_mul(3)
-        .ok_or("unindexed RT limit overflow")?;
-    assert!(
-        caps.max_blas_primitive_count >= vertex_envelope
-            && caps.max_buffer_size >= 36 * u64::from(highest)
-    );
-    let feat = w::Features::EXPERIMENTAL_RAY_QUERY | w::Features::TIMESTAMP_QUERY;
-    assert!(adapter.features().contains(feat));
-    let limits = w::Limits {
-        max_blas_geometry_count: 1,
-        max_tlas_instance_count: 1,
-        max_blas_primitive_count: vertex_envelope,
-        max_acceleration_structures_per_shader_stage: 1,
-        max_buffers_and_acceleration_structures_per_shader_stage: 6,
-        max_storage_buffers_per_shader_stage: 6,
-        ..w::Limits::downlevel_defaults()
-    };
-    // SAFETY: this isolated opt-in probe requires the experimental Vulkan ray query feature checked above.
-    let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
-        label: Some("isolated large BLAS benchmark"),
-        required_features: feat,
-        required_limits: limits,
-        experimental_features: unsafe { w::ExperimentalFeatures::enabled() },
-        ..Default::default()
-    }))?;
+    let (device, queue) = pinned_device(SIZES[2])?;
     for n in SIZES {
         println!(
             "geometry_begin triangles={n} vertex_payload_bytes={}",
@@ -538,3 +499,62 @@ fn classify_contacts() -> R<()> {
     println!("native_scale_qualified");
     Ok(())
 }
+
+fn pinned_device(highest: u32) -> R<(w::Device, w::Queue)> {
+    assert_eq!(std::env::var("RT_WITNESS_EXCLUSIVE").as_deref(), Ok("1"));
+    let mut desc = w::InstanceDescriptor::new_without_display_handle();
+    desc.backends = w::Backends::VULKAN;
+    let instance = w::Instance::new(desc);
+    let mut set = pollster::block_on(instance.enumerate_adapters(w::Backends::VULKAN))
+        .into_iter()
+        .filter(|a| {
+            let i = a.get_info();
+            i.vendor == 0x1002
+                && i.device == 0x7550
+                && i.name.contains("RX 9070 XT")
+                && i.driver.to_ascii_lowercase().contains("radv")
+        });
+    let adapter = set.next().ok_or("pinned Radeon missing")?;
+    assert!(set.next().is_none());
+    let info = adapter.get_info();
+    let caps = adapter.limits();
+    println!(
+        "adapter={:?} driver={} {} api_max_blas={} api_max_buffer={}",
+        info.name,
+        info.driver,
+        info.driver_info,
+        caps.max_blas_primitive_count,
+        caps.max_buffer_size
+    );
+    // wgpu validation conservatively counts vertex_count for unindexed BLAS.
+    let vertex_envelope = highest
+        .checked_mul(3)
+        .ok_or("unindexed RT limit overflow")?;
+    assert!(
+        caps.max_blas_primitive_count >= vertex_envelope
+            && caps.max_buffer_size >= 36 * u64::from(highest)
+    );
+    let feat = w::Features::EXPERIMENTAL_RAY_QUERY | w::Features::TIMESTAMP_QUERY;
+    assert!(adapter.features().contains(feat));
+    let limits = w::Limits {
+        max_blas_geometry_count: 1,
+        max_tlas_instance_count: 1,
+        max_blas_primitive_count: vertex_envelope,
+        max_acceleration_structures_per_shader_stage: 1,
+        max_buffers_and_acceleration_structures_per_shader_stage: 6,
+        max_storage_buffers_per_shader_stage: 6,
+        ..w::Limits::downlevel_defaults()
+    };
+    // SAFETY: this isolated opt-in probe requires the experimental Vulkan ray query feature checked above.
+    let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+        label: Some("isolated large BLAS benchmark"),
+        required_features: feat,
+        required_limits: limits,
+        experimental_features: unsafe { w::ExperimentalFeatures::enabled() },
+        ..Default::default()
+    }))?;
+    Ok((device, queue))
+}
+
+#[path = "real/coverage.rs"]
+mod coverage;
