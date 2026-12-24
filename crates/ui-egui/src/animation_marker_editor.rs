@@ -41,19 +41,23 @@ impl State {
         app: &SolveApp,
         ui: &mut egui::Ui,
         study: &MotionStudy,
-        cursor: f64,
+        cursor: &mut f64,
         enabled: bool,
     ) -> Option<Vec<StudyMarker>> {
         ui.strong(tr!(app, "animation.markers.edit"));
         if ui_kit::text_button(ui, tr!(app, "animation.markers.add"), enabled).clicked() {
-            self.begin(cursor);
+            self.begin(*cursor);
         }
         for (i, marker) in study.markers.iter().enumerate() {
             let label = match marker.caption_duration {
                 Some(length) => format!("{} · {:.3}–{:.3} s", marker.name, marker.step / 24.0, (marker.step + length) / 24.0),
                 None => format!("{} · {:.3} s", marker.name, marker.step / 24.0),
             };
-            if ui_kit::list_picker(ui, &format!("animation:marker:select:{i}"), &label, self.selected == Some(marker.step)).clicked() {
+            let id = format!("animation:marker:select:{i}");
+            let item = ui.add_enabled_ui(enabled, |ui| ui_kit::list_picker(ui, &id, &label, self.selected == Some(marker.step))).inner;
+            crate::scenario::publish_target(&id, item.rect);
+            if item.clicked() {
+                *cursor = marker.step;
                 self.select(marker);
             }
         }
