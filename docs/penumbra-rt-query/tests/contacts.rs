@@ -231,7 +231,7 @@ fn run_test(
     queue: &w::Queue,
     plan: &[Pass<'_>],
     out: &w::Buffer,
-    expected: &[u8],
+    expected: &[[u8; 2]],
     name: &str,
     ts: bool,
     n: u32,
@@ -305,13 +305,16 @@ fn run_test(
     let buf = get(&read)?;
     let mut vis = Vec::new();
     for p in buf.chunks_exact(16) {
-        if p[0] > 3 || p[1..] != [0; 15] {
+        if p[0] > 3 || p[4] > 3 || p[1..4] != [0; 3] || p[5..] != [0; 11] {
             return Err("software or hardware shader diagnostic".into());
         }
-        vis.push(p[0]);
+        vis.push([p[0], p[4]]);
     }
+    assert_eq!(vis.len(), expected.len());
+    let deferred = vis.iter().filter(|v| v[1] == 3).count();
+    println!("mixed_fallback={deferred}");
     let diff = vis.iter().zip(expected).filter(|(x, y)| x != y).count();
-    let sha = format!("{:x}", Sha256::digest(&vis));
+    let sha = format!("{:x}", Sha256::digest(vis.as_flattened()));
     if let Some(buf) = &res_rb {
         let mut ns = get(buf)?
             .chunks_exact(16)
@@ -345,11 +348,11 @@ fn fixture(n: u32) -> Mesh {
         let x = (i % 2048) as f32 * 2.;
         let y = (i / 2048) as f32 * 2.;
         // Each cell has an optical face and a second opaque face.
-        // Even cells touch. Odd cells have a small separation.
-        let z = if primitive % 2 == 1 && i % 2 == 1 {
-            -0.0001
-        } else {
+        // Vary the separation independently of the eight query classes.
+        let z = if primitive % 2 == 0 {
             0.0
+        } else {
+            [0.0, -0.0001, 0.0001, -f32::EPSILON][(i / 8 % 4) as usize]
         };
         local.push([[x, y, z], [x + 1., y, z], [x, y + 1., z]]);
     }
@@ -358,7 +361,7 @@ fn fixture(n: u32) -> Mesh {
         instances: vec![[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]],
     }
 }
-fn queries(n: u32, phase: u32, dx: f32) -> (Vec<Q>, Vec<u8>) {
+fn queries(n: u32, phase: u32, dx: f32) -> (Vec<Q>, Vec<[u8; 2]>) {
     (0..N as u32)
         .map(|k| {
             let i = k.wrapping_mul(1_048_583).wrapping_add(phase * 82_069) % (n / 2);
@@ -374,7 +377,18 @@ fn queries(n: u32, phase: u32, dx: f32) -> (Vec<Q>, Vec<u8>) {
             };
             (
                 ([ox, sy + 0.25, 1.], [0., 0., -1.], cap, excluded),
-                expected,
+                [
+                    expected,
+                    if expected == 3 {
+                        match i / 8 % 4 {
+                            1 => 2, // optical in front
+                            2 => 1, // opaque in front
+                            _ => 3, // contact or one ULP: require fallback
+                        }
+                    } else {
+                        expected
+                    },
+                ],
             )
         })
         .unzip()
@@ -387,8 +401,11 @@ fn fixture_classes() {
         for phase in 0..5 {
             let (q, e) = queries(n, phase, 0.);
             assert_eq!(q.len(), N);
+            for route in 1..=3 {
+                assert!(e.contains(&[3, route]));
+            }
             for class in 0..4 {
-                assert_eq!(e.iter().filter(|&&v| v == class).count(), N / 4);
+                assert_eq!(e.iter().filter(|v| v[0] == class).count(), N / 4);
             }
         }
     }
@@ -501,7 +518,7 @@ fn classify_contacts() -> R<()> {
         let rt = prepare_as(&device, &queue, &m, Some(rt))?;
         let (q, mut e) = queries(n, 0, 0.5);
         for mask in &mut e {
-            *mask &= 1;
+            *mask = [mask[0] & 1; 2];
         }
         let h = hardware(&device, &queue, &rt, &q)?;
         assert_eq!(

@@ -17,6 +17,8 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
     let eps = 1e-5;
     let end = ray.origin_end.w;
     var mask = 0u;
+    var opaque = end;
+    var optical = end;
     var q: ray_query;
     // Force non-opaque candidates. Never commit a hit or reduce tMax here.
     rayQueryInitialize(&q, scene, RayDesc(2u, 255u, eps, end, ray.origin_end.xyz, ray.direction.xyz));
@@ -24,8 +26,20 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
         let h = rayQueryGetCandidateIntersection(&q);
         let ord = h.instance_custom_data * ray.exclude_count.y + h.primitive_index;
         if h.kind == 1u && ord != ray.exclude_count.x && h.t > eps && h.t < end {
-            mask |= select(1u, 2u, (ord & 1u) == 0u);
+            if (ord & 1u) == 0u {
+                optical = min(optical, h.t);
+                mask |= 2u;
+            } else {
+                opaque = min(opaque, h.t);
+                mask |= 1u;
+            }
         }
     }
-    results[id.x] = vec4(mask, 0u, 0u, 0u);
+    // Never use enumeration order to break mixed contacts. This window
+    // screens the synthetic unit-distance fixture, not arbitrary geometry.
+    var route = mask;
+    if mask == 3u && abs(opaque - optical) > 4.8e-7 * max(1.0, min(opaque, optical)) {
+        route = select(1u, 2u, optical < opaque);
+    }
+    results[id.x] = vec4(mask, route, 0u, 0u);
 }
