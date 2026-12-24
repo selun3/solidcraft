@@ -617,7 +617,7 @@ fn pinned_device(highest: u32) -> R<(w::Device, w::Queue)> {
         max_tlas_instance_count: 1,
         max_blas_primitive_count: vertex_envelope,
         max_acceleration_structures_per_shader_stage: 1,
-        max_buffers_and_acceleration_structures_per_shader_stage: 6,
+        max_buffers_and_acceleration_structures_per_shader_stage: 7,
         max_storage_buffers_per_shader_stage: 6,
         ..w::Limits::downlevel_defaults()
     };

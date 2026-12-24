@@ -47,7 +47,7 @@ def kind(index, geometry):
             0xfffffffc: "scatter", 0xfffffffb: "volume_origin"}.get(index, "unknown")
 
 
-def project(root):
+def project(root, hybrid=False):
     manifest = (root / "manifest.json").read_bytes()
     meta = json.loads(manifest)
     info = {key: meta[key] for key in ("width", "height", "seed", "sample", "bounce", "rays", "triangles")}
@@ -85,10 +85,9 @@ def project(root):
         require(all(map(math.isfinite, (*o, *d, medium))) and any(d), "invalid segment")
         source = kind(skip, geom)
         sources[source] += 1
-        # The experiment accepts exactly one triangle or MISS. Never
-        # reinterpret analytic or volume-origin provenance as MISS.
+        # Only the hybrid replays native exclusions through both trace calls.
         projected = 0
-        if skip != MISS and skip >= tris:
+        if not hybrid and skip != MISS and skip >= tris:
             excluded[source] += 1
         else:
             rays.extend(RAY.pack(*o, FAR, *d, 0., skip, 0, 0, 0))
@@ -107,8 +106,8 @@ def project(root):
     return info, files, reference
 
 
-def prepare(root, work):
-    info, files, _ = project(root)
+def prepare(root, work, hybrid=False):
+    info, files, _ = project(root, hybrid)
     work.mkdir(mode=0o700)
     for name, blob in files.items():
         with (work / name).open("xb") as f:
@@ -167,8 +166,26 @@ def compare(info, files, reference, output, trace=False):
                 matches_submitted=not metrics["disagreements"])
 
 
-def verify(root, work, production=False):
-    info, files, reference = project(root)
+def routes(info, files, output, diagnostic):
+    counts, by_source, by_target = Counter(), Counter(), Counter()
+    geom = files["geometry.bin"]
+    for mark, _, skip, projected in MAP.iter_unpack(files["slots.bin"]):
+        offset = (mark-1)*16
+        _, target, _, stamp = TRACE.unpack_from(diagnostic, offset)
+        require(projected == mark and stamp & 0x7fffffff == mark, "stale route")
+        require(output[offset:offset+12] == diagnostic[offset:offset+12], "route pass altered hit")
+        fallback = bool(stamp & 0x80000000)
+        require(skip == MISS or skip < info["triangles"] or fallback, "sentinel escaped fallback")
+        route = "fallback" if fallback else "rt_miss" if target == MISS else "rt_hit"
+        counts[route] += 1
+        by_source[f"{kind(skip, geom)}->{route}"] += 1
+        by_target[f"{route}->{kind(target, geom)}"] += 1
+    return dict(counts=counts, by_source=by_source, by_target=by_target)
+
+
+def verify(root, work, production=False, hybrid=False):
+    production = production or hybrid
+    info, files, reference = project(root, hybrid)
     for name, blob in files.items():
         require(read(work / name, len(blob)) == blob, f"stale input: {name}")
     require(info["submitted"] > 0, "no representable segments")
@@ -176,12 +193,18 @@ def verify(root, work, production=False):
     if production:
         require(not info["excluded"], "production requires every frozen ray")
         info["reference_sha256"] = digest(reference)
-    for name in ("trace.bin" if production else "bvh.bin", "scene.bin"):
-        arms[name] = compare(info, files, reference, read(work / name, info["submitted"]*16), trace=name == "trace.bin")
+    for name in ("trace.bin" if production else "bvh.bin", "hybrid.bin" if hybrid else "scene.bin"):
+        output = read(work / name, info["submitted"]*16)
+        arms[name] = compare(info, files, reference, output, trace=hybrid or name == "trace.bin")
+        if name == "hybrid.bin":
+            info["routes"] = routes(info, files, output, read(work/"routes.bin", len(output)))
+            info["hybrid_byte_identity"] = output == reference
     if production:
         info["production_byte_identity"] = arms["trace.bin"]["sha256"] == info["reference_sha256"]
     info["arms"] = arms
     info["full_queue_matches"] = not info["excluded"] and all(a["matches_submitted"] for a in arms.values())
+    if hybrid:
+        info["full_queue_matches"] &= info["production_byte_identity"] and info["hybrid_byte_identity"]
     return info
 
 
@@ -192,9 +215,16 @@ if __name__ == "__main__":
     action.add_argument("--prepare", type=Path)
     action.add_argument("--verify", type=Path)
     action.add_argument("--verify-production", type=Path)
+    action.add_argument("--prepare-hybrid", type=Path)
+    action.add_argument("--verify-hybrid", type=Path)
     parser.add_argument("--strict", action="store_true", help="require both arms and complete queue agreement")
     args = parser.parse_args()
-    result = prepare(args.capture, args.prepare) if args.prepare else verify(args.capture, args.verify or args.verify_production, bool(args.verify_production))
+    preparing = args.prepare or args.prepare_hybrid
+    if preparing:
+        result = prepare(args.capture, preparing, hybrid=bool(args.prepare_hybrid))
+    else:
+        result = verify(args.capture, args.verify or args.verify_production or args.verify_hybrid,
+                        production=bool(args.verify_production), hybrid=bool(args.verify_hybrid))
     print(json.dumps(result, sort_keys=True), flush=True)
-    if not result["submitted"] or (not args.prepare and args.strict and not result["full_queue_matches"]):
+    if not result["submitted"] or (not preparing and args.strict and not result["full_queue_matches"]):
         raise SystemExit("unqualified dispatch")
