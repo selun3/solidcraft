@@ -14,6 +14,10 @@ fn scalar(row: &[u8], i: usize) -> f32 {
 }
 
 pub(super) fn check_input(rays: &[u8], triangles: u32) -> R<u32> {
+    check_segments(rays, triangles, false)
+}
+
+pub(super) fn check_segments(rays: &[u8], triangles: u32, full: bool) -> R<u32> {
     if rays.is_empty() || rays.len() % 48 != 0 || rays.len() > 48_000_000 {
         return Err("invalid segment stream length".into());
     }
@@ -23,7 +27,7 @@ pub(super) fn check_input(rays: &[u8], triangles: u32) -> R<u32> {
             || !(4..7).any(|i| scalar(ray, i) != 0.0)
             || scalar(ray, 7) < 0.0
             || scalar(ray, 7) >= scalar(ray, 3)
-            || (exclude != NONE && exclude >= triangles)
+            || (!full && exclude != NONE && exclude >= triangles)
             || ray[36..].iter().any(|b| *b != 0)
         {
             return Err("invalid segment, exclusion or reserved fields".into());
@@ -80,7 +84,7 @@ fn segment_contract() -> R<()> {
     Ok(())
 }
 
-fn readback(device: &w::Device, buffer: &w::Buffer) -> R<Vec<u8>> {
+pub(super) fn readback(device: &w::Device, buffer: &w::Buffer) -> R<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let slice = buffer.slice(..);
     slice.map_async(w::MapMode::Read, move |r| {
@@ -141,7 +145,7 @@ fn full_scene() -> R<()> {
         "triangles={triangles} rays={count} device_us={init_us} setup_including_device_us={}",
         setup.elapsed().as_micros()
     );
-    let bytes = measure(&device, &queue, &[&hw], &rays, triangles, false)?
+    let bytes = measure(&device, &queue, &[&hw], &rays, triangles, 0)?
         .pop()
         .ok_or("no output")?;
     println!("blas_builds=1 tlas_builds=1");
@@ -155,9 +159,9 @@ pub(super) fn measure(
     arms: &[&Hw],
     rays: &[u8],
     triangles: u32,
-    production_control: bool,
+    trace_arms: usize,
 ) -> R<Vec<Vec<u8>>> {
-    let count = check_input(rays, triangles)?;
+    let count = check_segments(rays, triangles, trace_arms == 2)?;
     let schedule = match arms.len() {
         1 => vec![0; 9],
         2 => schedule(),
@@ -238,7 +242,7 @@ pub(super) fn measure(
                     "arm={arm} copy={copy} trial={trial} post_fence_readback_us={}",
                     start.elapsed().as_micros() - fence
                 );
-                if production_control && arm == 0 {
+                if arm < trace_arms {
                     production::check(&hits, count)?;
                 } else {
                     check_hits(rays, &hits, triangles)?;

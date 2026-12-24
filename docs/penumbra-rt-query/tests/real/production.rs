@@ -167,6 +167,59 @@ fn load(root: &Path, work: &Path, camera: &[u8], triangles: usize, count: usize)
     })
 }
 
+// Frozen from rt-host 681b1a37733768a9804d6e36ffbbe74485142dee.
+mod hybrid {
+    //! Compose the experimental ray-query variant after lighting and recovery.
+    //! The existing trace_filtered remains the authority for ambiguous hits.
+    const DISPATCH: &str = "    return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);";
+
+    pub(super) fn compose(source: &str, binding: u32) -> Option<String> {
+        if !(8..=10).contains(&binding)
+            || source.matches(DISPATCH).count() != 1
+            || source.contains("wgpu_ray_query")
+        {
+            return None;
+        }
+        let body = source.replacen(
+            DISPATCH,
+            "    let candidate=rt_candidate(o,d,end,medium,excluded,origin_low);
+    if candidate.error==0u {return candidate;}
+    return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);",
+            1,
+        );
+        let query = include_str!("rt_query.wgsl");
+        Some(format!(
+            "enable wgpu_ray_query;\n{body}\n@group(0) @binding({binding}) var rt_scene: acceleration_structure;\n{query}"
+        ))
+    }
+}
+
+fn hybrid_source(base: &str, routes: bool) -> R<String> {
+    let mut source = hybrid::compose(base, 9).ok_or("invalid hybrid dispatch")?;
+    if routes {
+        // Diagnostic pass only. Annotate the high bit of the result ordinal
+        // whenever trace takes the retry path, keeping all hit words intact.
+        let retry = "    if candidate.error==0u {return candidate;}";
+        let stamp = "h.error,id.x+1u";
+        if source.matches(retry).count() != 1 || source.matches(stamp).count() != 1 {
+            return Err("unsupported diagnostic markers".into());
+        }
+        source = source
+            .replace(retry, &format!("{retry}\n    retry_stamp=0x80000000u;"))
+            .replace(stamp, "h.error,(id.x+1u)|retry_stamp");
+        source.push_str("\nvar<private> retry_stamp:u32;\n");
+    }
+    Ok(source)
+}
+
+#[test]
+fn diagnostic_instrumentation_is_opt_in() -> R<()> {
+    let base = source()? + include_str!("trace.wgsl");
+    assert!(!hybrid_source(&base, false)?.contains("retry_stamp"));
+    assert!(hybrid_source(&base, true)?.contains("retry_stamp=0x80000000u"));
+    Ok(())
+}
+
 pub(super) fn pipeline(
     device: &w::Device,
     queue: &w::Queue,
@@ -174,11 +227,15 @@ pub(super) fn pipeline(
     camera: &[u8],
     geometry: &[u8],
     count: usize,
+    hybrid: Option<(&RtGeometry, bool)>,
 ) -> R<Hw> {
     let root =
         std::path::PathBuf::from(std::env::var_os("RT_SIDECAR_DIR").ok_or("set RT_SIDECAR_DIR")?);
     let start = Instant::now();
-    let frozen = load(&root, work, camera, geometry.len() / 144, count)?;
+    let mut frozen = load(&root, work, camera, geometry.len() / 144, count)?;
+    if let Some((_, routes)) = hybrid {
+        frozen.shader = hybrid_source(&frozen.shader, routes)?;
+    }
     let prepare = start.elapsed().as_micros();
     let validation = device.push_error_scope(w::ErrorFilter::Validation);
     let alloc = device.push_error_scope(w::ErrorFilter::OutOfMemory);
@@ -222,13 +279,13 @@ pub(super) fn pipeline(
         compilation_options: Default::default(),
         cache: None,
     });
-    let entries: Vec<_> = [
+    let mut entries: Vec<_> = [
         (0, &cam),
         (1, &tri),
         (2, &nodes),
         (3, &rays),
         (4, &incoming),
-        (9, &out),
+        (10, &out),
     ]
     .into_iter()
     .map(|(binding, b)| w::BindGroupEntry {
@@ -236,6 +293,12 @@ pub(super) fn pipeline(
         resource: b.as_entire_binding(),
     })
     .collect();
+    if let Some((rt, _)) = hybrid {
+        entries.push(w::BindGroupEntry {
+            binding: 9,
+            resource: rt.tlas.as_binding(),
+        });
+    }
     let bind = device.create_bind_group(&w::BindGroupDescriptor {
         label: None,
         layout: &pipe.get_bind_group_layout(0),
@@ -250,7 +313,12 @@ pub(super) fn pipeline(
     )?;
     let total = start.elapsed().as_micros();
     println!(
-        "arm=0 nodes={} queue={} verify_restore_us={prepare} upload_fence_us={upload} pipeline_bind_us={} setup_us={total}",
+        "arm={} nodes={} queue={} verify_restore_us={prepare} upload_fence_us={upload} pipeline_bind_us={} setup_us={total}",
+        match hybrid {
+            None => "0",
+            Some((_, false)) => "1",
+            Some((_, true)) => "diagnostic",
+        },
         frozen.nodes.len() / 32,
         count,
         total - prepare - upload

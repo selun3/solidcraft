@@ -382,3 +382,33 @@ layout and access pattern. The control reuses captured nodes while RT builds
 its acceleration structures once, timed separately. This isolates traversal
 on recorded paths and excludes downstream transport, queue regeneration
 and final image quality. It cannot establish an end-to-end rendering speedup.
+
+## Production trace versus the frozen hybrid
+
+Use the same isolated binary and exclusive device reservation as above.
+Use a new work directory for each captured queue, including deep SSS bounces.
+
+~~~bash
+python3 -B "$driver/queues.py" "$CAPTURE" --prepare-hybrid "$work"
+RT_SCENE_DIR="$work" RT_SIDECAR_DIR="$CAPTURE" RT_WITNESS_EXCLUSIVE=1 \
+  "$bin" --ignored --exact abba::hybrid --nocapture
+python3 -B "$driver/queues.py" "$CAPTURE" --verify-hybrid "$work" --strict
+~~~
+
+Both timed arms restore the original incoming indices, full path records,
+camera, geometry and BVH. A runs the production trace. B adds the hybrid
+dispatch and rt_query.wgsl frozen from 681b1a37733768a9804d6e36ffbbe74485142dee
+with the HDR binding layout. Its candidate can trigger a full trace_filtered
+retry. The hybrid projection retains every exclusion word including
+SUBSURFACE_ORIGIN. Both trace.bin and hybrid.bin must match the independent
+captured reference.bin byte for byte with no trace errors. The distance
+tolerance counts are diagnostics only for this comparison.
+
+A separate untimed replay writes routes.bin with the ordinal high bit set
+when the candidate requests a retry. The verifier checks every hit word
+against timed B, validates the ordinal, requires retries on non-triangle
+origins other than MISS, and reports fallback, rt_hit and rt_miss by origin
+and returned class. Fallback includes both pre-query rejection and retries
+after a query. These counts describe the instrumented replay. Device
+or pipeline setup failure aborts the experiment. No film or transport
+steps are timed and the production application is unchanged.

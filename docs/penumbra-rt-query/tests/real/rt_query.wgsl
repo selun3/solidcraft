@@ -1,0 +1,61 @@
+// The hardware query proposes a primitive. Keep the existing distance
+// predicates and return a private retry signal for the canonical BVH.
+// No error bit from this helper is propagated into a film.
+fn rt_candidate(o:vec3<f32>, d:vec3<f32>, end:f32, medium:f32, excluded:u32, low:vec3<f32>) -> Hit {
+    let retry=Hit(end,MISS,1u);
+    // BLAS geometry does not represent analytic volumes, compensated
+    // starts, or scattering events inside a volume.
+    if camera.optical_meta.x!=camera.optical_meta.z || any(low!=vec3(0.0)) ||
+        (excluded!=MISS && excluded>=arrayLength(&triangles)) || !(end>EPS) {
+        return retry;
+    }
+    var q:ray_query;
+    // Force non-opaque candidates. An opaque commit could hide the next
+    // surface when the first intersection is the producing triangle.
+    rayQueryInitialize(&q,rt_scene,RayDesc(2u,255u,0.0,end,o,d));
+    var first=end;
+    var second=end;
+    var index=MISS;
+    var margin=0.0;
+    while rayQueryProceed(&q) {
+        let hit=rayQueryGetCandidateIntersection(&q);
+        if hit.kind!=1u || hit.primitive_index==excluded {continue;}
+        if hit.t<first {
+            second=first;
+            first=hit.t;
+            index=hit.primitive_index;
+            let uv=hit.barycentrics;
+            margin=min(min(uv.x,uv.y),1.0-uv.x-uv.y);
+        } else {
+            second=min(second,hit.t);
+        }
+    }
+    if index==MISS {
+        if medium>0.0 {return retry;}
+        return Hit(end,MISS,0u);
+    }
+    // A close pair, seam or grazing contact requires the original
+    // traversal order, orientation and ownership rules.
+    if first<=EPS || second-first<=8.0e-6*max(1.0,first) || margin<=8.0e-6 {
+        return retry;
+    }
+    let t=triangles[index];
+    var distance=end;
+    if camera.optical_meta.x>0u && t.glass.w>0.0 {
+        let occupied=medium==t.a.w;
+        let parent=select(0.0,t.brush.y,camera.optical_upper.z!=0u);
+        if t.brush.x<=0.0 || (!occupied && medium!=parent) {return retry;}
+        var same_previous=false;
+        if excluded<arrayLength(&triangles) {
+            let prev=triangles[excluded];
+            same_previous=prev.glass.w>0.0 && prev.brush.x>0.0 && prev.a.w==t.a.w;
+            if same_previous && prev.brush.x==t.brush.x {return retry;}
+        }
+        distance=shell_triangle_hit(t,o,d,end,same_previous,occupied,low,false);
+    } else {
+        if t.color.w<0.0 && (medium>0.0 || camera.optical[0].planes[4].w>0.0) {return retry;}
+        distance=triangle_hit(t,o,d,end);
+    }
+    if !(distance<end) || abs(distance-first)>8.0e-6*max(1.0,first) {return retry;}
+    return Hit(distance,index,0u);
+}

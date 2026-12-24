@@ -110,3 +110,28 @@ class Queue(unittest.TestCase):
         self.outputs(b"".join(HIT.pack(MISS, FAR, 0, i+1) for i in range(3)))
         result = verify(self.root, self.work)
         self.assertEqual(result["arms"]["scene.bin"]["metrics"]["disagreements"], 3)
+
+    def test_hybrid_preserves_native_sentinels_and_requires_exact_hits(self):
+        struct.pack_into("<I", self.before, 116, 0xfffffffb)
+        self.save(2)
+        info = prepare(self.root, self.work, hybrid=True)
+        self.assertEqual(info["submitted"], 3)
+        trace, hybrid, routes = (self.work / name for name in ("trace.bin", "hybrid.bin", "routes.bin"))
+        for path in (trace, hybrid, routes):
+            path.write_bytes(self.reference)
+        with self.assertRaisesRegex(ValueError, "sentinel escaped"):
+            verify(self.root, self.work, hybrid=True)
+        def diagnostic(blob):
+            routes.write_bytes(TRACE.pack(FAR, MISS, 0, 0x80000001)+blob[16:])
+        diagnostic(self.reference)
+        info = verify(self.root, self.work, hybrid=True)
+        self.assertTrue(info["full_queue_matches"])
+        self.assertEqual(info["routes"]["by_source"]["volume_origin->fallback"], 1)
+        perturbed = self.reference[:16]+TRACE.pack(2.00000024, 1, 0, 2)+self.reference[32:]
+        hybrid.write_bytes(perturbed)
+        with self.assertRaisesRegex(ValueError, "route pass altered"):
+            verify(self.root, self.work, hybrid=True)
+        diagnostic(perturbed)
+        result = verify(self.root, self.work, hybrid=True)
+        self.assertFalse(result["full_queue_matches"])
+        self.assertTrue(result["arms"]["hybrid.bin"]["matches_submitted"])

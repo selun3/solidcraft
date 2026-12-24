@@ -158,7 +158,14 @@ fn production() -> R<()> {
     compare(Arms::TraceVsParity)
 }
 
+#[test]
+#[ignore = "exclusive RADV plus a complete frozen queue"]
+fn hybrid() -> R<()> {
+    compare(Arms::TraceVsHybrid)
+}
+
 enum Arms {
+    TraceVsHybrid,
     TraceVsParity,
     BvhVsParity,
     BvhVsRaw,
@@ -218,6 +225,8 @@ fn compare(arms: Arms) -> R<()> {
         "bvh.bin",
         "raw_rt.bin",
         "trace.bin",
+        "hybrid.bin",
+        "routes.bin",
         "fallback.txt",
     ] {
         if root.join(path).exists() {
@@ -235,9 +244,13 @@ fn compare(arms: Arms) -> R<()> {
     let m = coverage::mesh(&geo)?;
     let triangles = u32::try_from(m.local.len())?;
     let rays = read("rays.bin", 48_000_000)?;
-    let count = scene::check_input(&rays, triangles)?;
+    let is_hybrid = matches!(arms, Arms::TraceVsHybrid);
+    let count = scene::check_segments(&rays, triangles, is_hybrid)?;
     let start = Instant::now();
-    let sidecar = if matches!(arms, Arms::BvhVsParity | Arms::TraceVsParity) {
+    let sidecar = if matches!(
+        arms,
+        Arms::BvhVsParity | Arms::TraceVsParity | Arms::TraceVsHybrid
+    ) {
         let state = parity::load(&root, &geo, &rays, RAW)?;
         println!(
             "sidecar_us={} additional_bytes={}",
@@ -262,7 +275,7 @@ fn compare(arms: Arms) -> R<()> {
     );
     let start = Instant::now();
     let (a, name) = match arms {
-        Arms::TraceVsParity => (
+        Arms::TraceVsParity | Arms::TraceVsHybrid => (
             super::production::pipeline(
                 &device,
                 &queue,
@@ -270,6 +283,7 @@ fn compare(arms: Arms) -> R<()> {
                 &sidecar.as_ref().ok_or("missing camera")?.camera,
                 &geo,
                 count as usize,
+                None,
             )?,
             "trace.bin",
         ),
@@ -284,7 +298,19 @@ fn compare(arms: Arms) -> R<()> {
         start.elapsed().as_micros()
     );
     let start = Instant::now();
+    let hybrid_pipeline = |routes| {
+        super::production::pipeline(
+            &device,
+            &queue,
+            &root,
+            &sidecar.as_ref().ok_or("missing camera")?.camera,
+            &geo,
+            count as usize,
+            Some((&rt, routes)),
+        )
+    };
     let (b, refined) = match arms {
+        Arms::TraceVsHybrid => (hybrid_pipeline(false)?, true),
         Arms::BvhVsParity | Arms::TraceVsParity => {
             let state = sidecar.as_ref().ok_or("missing path metadata")?;
             (
@@ -317,9 +343,37 @@ fn compare(arms: Arms) -> R<()> {
         &[&a, &b],
         &rays,
         triangles,
-        matches!(arms, Arms::TraceVsParity),
+        match arms {
+            Arms::TraceVsHybrid => 2,
+            Arms::TraceVsParity => 1,
+            _ => 0,
+        },
     )?;
-    for (path, bytes) in [name, "scene.bin"].into_iter().zip(results) {
+    if is_hybrid {
+        let diagnostic = hybrid_pipeline(true)?;
+        let size = u64::from(count) * 16;
+        let output = device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size,
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&diagnostic.pipe);
+            pass.set_bind_group(0, &diagnostic.bind, &[]);
+            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&diagnostic.out, 0, &output, 0, size);
+        wait(&device, Some(queue.submit([enc.finish()])))?;
+        let routes = scene::readback(&device, &output)?;
+        std::fs::File::create_new(root.join("routes.bin"))?.write_all(&routes)?;
+    }
+    for (path, bytes) in [name, if is_hybrid { "hybrid.bin" } else { "scene.bin" }]
+        .into_iter()
+        .zip(results)
+    {
         std::fs::File::create_new(root.join(path))?.write_all(&bytes)?;
     }
     Ok(())
