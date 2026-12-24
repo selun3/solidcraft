@@ -19,9 +19,9 @@ def unpack(path, width):
 
 def audit(geometry, snapshot, output):
     triangles = unpack(geometry, 36)
-    records = unpack(snapshot, 28)
+    records = unpack(snapshot, 32)
     pixels = records[:, :24]
-    counters = records[:, 24:]
+    counters = records[:, 24:28]
     if (not np.isfinite(counters).all() or np.any(counters < 0)
             or np.any(counters >= 2**24) or np.any(counters != np.floor(counters))):
         raise ValueError("invalid or saturated counters")
@@ -29,13 +29,33 @@ def audit(geometry, snapshot, output):
     if (np.any(interior > occupied) or np.any(interior > total) or np.any(ties > total)
             or np.any((total > 0) != (pixels[:, 19] != 0))
             or np.any((ties > 0) != (pixels[:, 18] != 0))
-            or np.any((ties == 0) & ((interior > 0) != (pixels[:, 3] != 0)))):
+            or np.any((ties == 0) & ((interior > 0) != (records[:, 31] != 0)))):
         raise ValueError("inconsistent contest priority")
     ids = np.flatnonzero(pixels[:, 19])
     if not len(ids):
         raise ValueError("no same-shell contests recorded")
     # Independent double precision check of the reported orientation.
-    # Refuse to infer ownership for nested media without camera flags.
+    # Validate the packed parent graph separately from the active medium.
+    mesh = triangles[(triangles[:, 35] > 0) & (triangles[:, 16] > 0)]
+    links = np.unique(mesh[:, [3, 17]], axis=0)
+    if (not np.isfinite(links).all() or np.any(links != np.floor(links))
+            or np.any(links[:, 0] <= 0) or np.any(links[:, 1] < 0)):
+        raise ValueError("invalid shell or parent identifier")
+    graph = dict(links.tolist())
+    if len(graph) != len(links):
+        raise ValueError("inconsistent shell parents")
+    for start in graph:
+        node = start
+        path = set()
+        while node:
+            if node in path or node not in graph:
+                raise ValueError("cyclic or missing parent")
+            path.add(node)
+            node = graph[node]
+    parent, shell, enabled, occupied = records[ids, 28:].T
+    if (not np.isin(enabled, [0, 1]).all() or np.any(enabled != enabled[0])
+            or np.any((parent != 0) & (enabled == 0))):
+        raise ValueError("invalid nesting flag")
     rows = pixels[ids]
     if not np.isfinite(rows).all():
         raise ValueError("nonfinite capture")
@@ -49,13 +69,16 @@ def audit(geometry, snapshot, output):
         if not np.isfinite(tri[:, :12]).all():
             raise ValueError("invalid vertices")
         inside = rows[:, 3] == tri[:, 3]
-        if np.any(tri[:, 17] != 0) or np.any(~inside & (rows[:, 3] != 0)):
-            raise ValueError("nested or unrelated medium")
+        if np.any(shell != tri[:, 3]) or np.any(parent != tri[:, 17]):
+            raise ValueError("shell or parent differs from triangle")
+        if np.any(inside != occupied) or np.any(~inside & (rows[:, 3] != parent)):
+            raise ValueError("unrelated active medium")
         normal = np.cross(tri[:, 4:7] - tri[:, :3], tri[:, 8:11] - tri[:, :3])
         side = np.einsum("ij,ij->i", normal, rows[:, 4:7])
         if np.any(side == 0) or np.any(rows[:, 16 + slot] != np.where(inside, side > 0, side < 0)):
             raise ValueError("unverified orientation")
-    stats = Counter()
+    stats = Counter(nested_entry=int(np.sum((parent != 0) & (occupied == 0))),
+                    nested_exit=int(np.sum((parent != 0) & (occupied == 1))))
     seen = set()
     output.mkdir()
     with (output / "ownership.jsonl").open("x") as log:
@@ -107,7 +130,8 @@ def audit(geometry, snapshot, output):
                     stats["inside"] += int(row[3] == a[3])
                     stats["compensated"] += int(any(row[8:11]))
                     print(json.dumps(dict(pixel=int(pixel), xy=[x, y], sample=sample, previous=previous,
-                                          shell=float(a[3]), indices=[i, j], planes=[float(a[16]), float(b[16])],
+                                          shell=float(a[3]), parent=float(a[17]), medium=float(row[3]),
+                                          indices=[i, j], planes=[float(a[16]), float(b[16])],
                                           oriented=[first, second], ambiguous=ambiguous,
                                           local=winner, geometric=result)), file=log)
     events = dict(zip(("occupied_hits", "comparisons", "interior_comparisons", "ambiguous_comparisons"),
