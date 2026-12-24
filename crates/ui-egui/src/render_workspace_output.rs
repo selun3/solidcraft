@@ -20,6 +20,7 @@ pub(super) struct View {
     pub checked: Option<Review>,
     quality_plans: Option<[Result<Value, String>; 3]>,
     quality_source: Option<QualitySource>,
+    reviewed_environments: Vec<ReviewedEnvironment>,
     scene_info: Option<Review>,
     selection_appearance: selection_appearance::View,
     pub(super) resolution: Resolution,
@@ -264,6 +265,86 @@ const QUICK_ENVIRONMENTS: &[(&str, &str, &str)] = &[
     ("overcast", "render.quick_environment_overcast", "NATIVE-STUDIO-017"),
 ];
 
+// Only a successful reviewed transaction identifies a native studio. A matching
+// HDR alone does not establish its fitted floor, exposure or lighting. Keep this
+// evidence local to the document and bounded independently of undo history.
+#[derive(Clone, Debug)]
+struct ReviewedEnvironment {
+    owner: u64,
+    shot: String,
+    id: &'static str,
+    hdr: solidcraft_engine::doc::render_resources::HdrId,
+    rotation: f64,
+    intensity: f64,
+    exposure: f64,
+    stage: solidcraft_engine::render::stage::Stage,
+}
+
+fn quick_hdr(view: &super::ViewState) -> Option<(solidcraft_engine::doc::render_resources::HdrId, f64, f64, bool)> {
+    let studio = &view.studio;
+    match view.method {
+        ImageMethod::CpuRaytrace if view.cpu.environment == cpu::Environment::Hdr => {
+            let options = &view.raytrace;
+            let passive = !studio.sun_enabled
+                && options.preset.is_none()
+                && options.lights.as_ref().is_some_and(Vec::is_empty)
+                && options.punctual_lights.as_ref().is_some_and(Vec::is_empty)
+                && options.area_lights.as_ref().is_some_and(Vec::is_empty);
+            Some((view.cpu.hdr.resource()?, view.cpu.rotation_rad, view.cpu.intensity, passive))
+        }
+        ImageMethod::GpuRaytrace if studio.environment == studio::Environment::Hdr => {
+            let passive = studio.lighting_enabled
+                && !studio.sun_enabled
+                && !studio.assume_linear_srgb
+                && studio.ambient == [0.0; 3]
+                && studio.area_lights.is_empty()
+                && studio.directional_lights.is_empty()
+                && studio.punctual_lights.is_empty();
+            Some((studio.hdr.resource()?, studio.rotation_rad, studio.intensity, passive))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn remember_quick_environment(app: &mut SolveApp, applied: &Value) {
+    let Some(&(_, _, id)) = QUICK_ENVIRONMENTS.iter().find(|(_, _, id)| Some(*id) == applied.as_str()) else { return };
+    let view = &mut app.render_workspace.view;
+    let Some((hdr, rotation, intensity, true)) = quick_hdr(view) else { return };
+    let entries = &mut view.inspector.reviewed_environments;
+    entries.retain(|entry| entry.owner == app.session.uid && (entry.shot != view.name || entry.id != id));
+    if entries.len() >= 32 {
+        entries.remove(0);
+    }
+    entries.push(ReviewedEnvironment {
+        owner: app.session.uid,
+        shot: view.name.clone(),
+        id,
+        hdr,
+        rotation,
+        intensity,
+        exposure: view.draft.exposure_ev,
+        stage: view.draft.stage.clone(),
+    });
+}
+
+// Navigation, output resolution and sample budgets do not change a studio.
+fn quick_environment(app: &SolveApp) -> Option<(&'static str, bool)> {
+    let view = &app.render_workspace.view;
+    let (hdr, rotation, intensity, passive) = quick_hdr(view)?;
+    let entry = view
+        .inspector
+        .reviewed_environments
+        .iter()
+        .rev()
+        .find(|entry| entry.owner == app.session.uid && entry.shot == view.name && entry.hdr == hdr)?;
+    let exact = passive
+        && entry.rotation == rotation
+        && entry.intensity == intensity
+        && entry.exposure == view.draft.exposure_ev
+        && entry.stage == view.draft.stage;
+    Some((entry.id, exact))
+}
+
 fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     let title = tr!(app, "render.quick_setup").to_string();
     ui_kit::section(ui, "render_quick_setup", &title, true, |ui| {
@@ -271,10 +352,14 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
         let scene_disabled = (app.render_workspace.view.method == ImageMethod::Raster).then(|| tr!(app, "render.method_limit_raster").to_string());
         ui_kit::catalog_scope(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let active = quick_environment(app);
                 for &(key, label, id) in QUICK_ENVIRONMENTS {
                     let target = format!("render:quick:environment:{key}");
-                    let response =
-                        ui.add_enabled(scene_disabled.is_none(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, &target, app.tr_by_id(label), false));
+                    let modified = (active == Some((id, false))).then(|| format!("{} · {}", app.tr_by_id(label), tr!(app, "render.quality_custom")));
+                    let text = modified.as_deref().unwrap_or_else(|| app.tr_by_id(label));
+                    let response = ui.add_enabled(scene_disabled.is_none(), |ui: &mut egui::Ui| {
+                        ui_kit::choice_chip(ui, &target, text, active == Some((id, true)))
+                    });
                     if let Some(reason) = &scene_disabled {
                         response.clone().backing_on_disabled_hover_text(reason);
                     }
