@@ -128,8 +128,22 @@ enum DefaultRoute {
     Unavailable,
 }
 
+// A persisted GPU job already declares its renderer. Preserve the full image
+// request (including the current camera and runtime bindings), and prepare
+// the same native host that will actually execute it.
+fn saved_gpu(app: &SolveApp) -> bool {
+    let v = &app.render_workspace.view;
+    !app.preferences.render_legacy_image_defaults
+        && !v.explicit_image_method
+        && !v.explicit_penumbra
+        && v.clean_persisted
+        && v.clean_name == v.name
+        && v.method == ImageMethod::GpuRaytrace
+        && app.session.doc.render.setups.get(&v.name).is_some_and(|s| matches!(s.job, Some(RenderJob::GpuPath { .. })))
+}
+
 fn default_route(app: &SolveApp) -> Option<DefaultRoute> {
-    if !prepare::enabled(app) || !eligible_new_shot(app) {
+    if !prepare::enabled(app) || !(saved_gpu(app) || eligible_new_shot(app)) {
         return None;
     }
     Some(match &app.render_workspace.penumbra_host {
@@ -191,6 +205,8 @@ pub(super) fn automatic_request(app: &SolveApp) -> Option<Result<Value, String>>
         DefaultRoute::Preparing => Some(Err(tr!(app, "render.gpu_path_preparing").to_string())),
         DefaultRoute::Penumbra => Some(if app.session.model.is_stale() {
             Err(tr!(app, "render.image_scene_stale").to_string())
+        } else if saved_gpu(app) {
+            super::execution_request(app)
         } else {
             // Method and saved settings are untouched. Only this bounded
             // request chooses Penumbra; preparation still owns scene admission.
@@ -526,6 +542,32 @@ mod tests {
             assert_eq!(params["samples"], 64);
             assert_eq!((setup.width, setup.height), (800, 480));
         }
+    }
+
+    #[test]
+    fn saved_gpu_routes_through_penumbra_without_rewriting_the_shot() {
+        let mut h = fixture();
+        let name = "Saved GPU";
+        let camera = h.app.cam;
+        h.app.run("render.settings.set", json!({"name":name,"set":{"camera":camera,"width":640,"height":400,
+            "job":{"method":"gpu_path","options":{"samples":12,"seed":123,"max_depth":8,"linear_exr":false}}}})).unwrap();
+        h.app.render_workspace.view.name = name.into();
+        super::super::setups::load(&mut h.app);
+        let doc = h.app.session.doc.clone();
+        h.app.render_workspace.path_host = PathHost::Failed("wrong adapter".into());
+        h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap());
+        assert!(saved_gpu(&h.app));
+        h.app.cam.yaw += 0.1;
+        let params = super::super::single_image_params(&h.app).unwrap();
+        assert_eq!(params["experimental_executor"], "wavefront_v2");
+        assert_eq!(params["settings"]["camera"], json!(h.app.cam));
+        assert_eq!(params["settings"]["job"]["options"]["samples"], 12);
+        assert_ne!(params["settings"]["job"]["options"]["linear_exr"], true);
+        h.app.render_workspace.penumbra_host = PathHost::Failed("device unavailable".into());
+        assert!(automatic_request(&h.app).unwrap().unwrap_err().contains("device unavailable"));
+        h.app.preferences.render_legacy_image_defaults = true;
+        assert!(automatic_request(&h.app).is_none());
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
     }
 
     #[test]
