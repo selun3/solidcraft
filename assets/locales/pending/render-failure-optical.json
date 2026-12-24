@@ -1,0 +1,44 @@
+{
+  "ar": {
+    "render.failure.optical_gap": "اترك فجوة بين السطحين المحددين ثم أعد التصيير."
+  },
+  "ca": {
+    "render.failure.optical_gap": "Deixa espai entre les dues superfícies indicades i torna a renderitzar."
+  },
+  "de": {
+    "render.failure.optical_gap": "Lass zwischen den beiden genannten Flächen einen Abstand und rendere erneut."
+  },
+  "en": {
+    "render.failure.optical_gap": "Leave a gap between the two listed surfaces and render again."
+  },
+  "es": {
+    "render.failure.optical_gap": "Deja espacio entre las dos superficies indicadas y vuelve a renderizar."
+  },
+  "fr": {
+    "render.failure.optical_gap": "Laissez un espace entre les deux surfaces indiquées et relancez le rendu."
+  },
+  "he": {
+    "render.failure.optical_gap": "יש להשאיר מרווח בין שני המשטחים המצוינים ולרנדר שוב."
+  },
+  "it": {
+    "render.failure.optical_gap": "Lascia uno spazio tra le due superfici indicate e ripeti il rendering."
+  },
+  "ja": {
+    "render.failure.optical_gap": "表示された 2 つの面の間に隙間を設け、再度レンダリングしてください。"
+  },
+  "ko": {
+    "render.failure.optical_gap": "표시된 두 표면 사이에 간격을 두고 다시 렌더링하세요."
+  },
+  "pt-BR": {
+    "render.failure.optical_gap": "Deixe um espaço entre as duas superfícies indicadas e renderize novamente."
+  },
+  "pt-PT": {
+    "render.failure.optical_gap": "Deixe espaço entre as duas superfícies indicadas e volte a renderizar."
+  },
+  "vi": {
+    "render.failure.optical_gap": "Tạo khoảng hở giữa hai bề mặt được nêu rồi kết xuất lại."
+  },
+  "zh": {
+    "render.failure.optical_gap": "请在所示的两个表面之间留出间隙，然后重新渲染。"
+  }
+}

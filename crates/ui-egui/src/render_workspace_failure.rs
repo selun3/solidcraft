@@ -38,6 +38,11 @@ impl Notice {
         // LimitExceeded also covers geometry, samples and optical work.
         // Match only the host's own diagnostics, never infer free VRAM or a
         // configurable cap from a byte count. Preserve all technical detail.
+        if self.message.starts_with("InvalidScene: Penumbra rejects touching or overlapping surfaces (render.scene indices:")
+            || self.message.starts_with("InvalidScene: Penumbra cannot certify sufficient optical clearance (render.scene indices:")
+        {
+            return Some("render.failure.optical_gap");
+        }
         if !self.capacity {
             return None;
         }

@@ -1628,7 +1628,7 @@ fn prepare_scene_geometry(
             if workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
                 if recover {
                     let (rejected, contains) =
-                        retained_separation::incompatible_shells(&geometry, &glass, scene.meshes.len(), cancel, true, nested_mesh_pair)?;
+                        retained_separation::incompatible_shells(&geometry, &glass, scene, cancel, true, nested_mesh_pair)?;
                     mesh_contains = contains;
                     if !rejected.is_empty() {
                         for triangle in &mut geometry {
@@ -1646,10 +1646,10 @@ fn prepare_scene_geometry(
                     // Failure is fatal in strict mode. Only a proven relation
                     // may supply a parent, never the bounds test alone.
                     let (_, contains) =
-                        retained_separation::incompatible_shells(&geometry, &glass, scene.meshes.len(), cancel, false, nested_mesh_pair)?;
+                        retained_separation::incompatible_shells(&geometry, &glass, scene, cancel, false, nested_mesh_pair)?;
                     mesh_contains = contains;
                 } else {
-                    retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+                    retained_separation::validate(&geometry, &glass, scene, cancel)?;
                 }
             }
             if recover {

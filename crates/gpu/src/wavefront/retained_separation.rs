@@ -2,7 +2,7 @@
 //! The caller has already certified each dielectric shell and supplies the
 //! exact camera-relative f32 coordinates that the GPU will traverse.
 use super::optical_components::{MembershipBudget, Triangle, component_membership};
-use super::{OpticalVolume, Triangle as PackedTriangle, scene_error};
+use super::{OpticalVolume, ProductScene, Triangle as PackedTriangle, scene_error};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     job::{CancelToken, ErrorCode, JobError, Result},
@@ -205,8 +205,32 @@ fn pair_context(mut error: JobError, optical: usize, other: usize) -> JobError {
     error
 }
 
-pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count: usize, cancel: &CancelToken) -> Result<()> {
-    incompatible_shells(packed, glass, count, cancel, false, |_, _| false).map(|_| ())
+// Diagnose the captured scene, never the current (possibly edited) document.
+// Keep user-authored labels bounded and single-line, even in CLI diagnostics.
+fn body_label(name: &str) -> String {
+    let mut chars = name.chars();
+    let mut label: String = chars.by_ref().take(48).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if chars.next().is_some() {
+        label.push('…');
+    }
+    label
+}
+
+fn describe_contact(error: &mut JobError, optical: &str, other: &str, clearance: f64) {
+    if error.code == ErrorCode::InvalidScene
+        && (error.message.starts_with("Penumbra rejects touching or overlapping surfaces")
+            || error.message.starts_with("Penumbra cannot certify sufficient optical clearance"))
+    {
+        error.message.push_str(&format!(
+            ". {:?} / {:?}. Required gap > {clearance} mm.",
+            body_label(optical),
+            body_label(other)
+        ));
+    }
+}
+
+pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], scene: &ProductScene, cancel: &CancelToken) -> Result<()> {
+    incompatible_shells(packed, glass, scene, cancel, false, |_, _| false).map(|_| ())
 }
 
 /// Collect only optical occurrences implicated by a failed pair proof.
@@ -215,11 +239,12 @@ pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count
 pub(super) fn incompatible_shells(
     packed: &[PackedTriangle],
     glass: &[OpticalVolume],
-    count: usize,
+    scene: &ProductScene,
     cancel: &CancelToken,
     recover: bool,
     allow_nested: impl Fn(&OpticalVolume, &OpticalVolume) -> bool,
 ) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
+    let count = scene.meshes.len();
     let mut contains = Vec::new();
     let mut incompatible = std::collections::BTreeSet::new();
     let mut bodies = vec![Vec::<Triangle>::new(); count];
@@ -265,8 +290,9 @@ pub(super) fn incompatible_shells(
                 certify_pair(&bodies[shell.body], body, other.is_some(), clearance, &mut budget, cancel)
             };
             if let Err(error) = checked {
-                let error = pair_context(error, shell.body, i);
+                let mut error = pair_context(error, shell.body, i);
                 if !recover || !recoverable_optical_proof(&error) {
+                    describe_contact(&mut error, &scene.meshes[shell.body].name, &scene.meshes[i].name, clearance);
                     return Err(error);
                 }
                 if error.code == ErrorCode::LimitExceeded {
@@ -300,6 +326,19 @@ pub(super) fn incompatible_shells(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contact_detail_preserves_ordinals_and_bounds_labels() {
+        let mut error = pair_context(scene_error("Penumbra rejects touching or overlapping surfaces"), 3, 5);
+        describe_contact(&mut error, "Lens\nA", &"玻".repeat(90), 0.001);
+        assert!(error.message.contains("optical body 3, other body 5"));
+        assert!(error.message.contains("Lens A"));
+        assert_eq!(error.message.matches('玻').count(), 48);
+        assert!(error.message.ends_with("Required gap > 0.001 mm."));
+        let mut cancelled = JobError::new(ErrorCode::Cancelled, "stop");
+        describe_contact(&mut cancelled, "a", "b", 0.001);
+        assert_eq!(cancelled.message, "stop");
+    }
+
     #[test]
     fn proof_exhaustion_is_not_device_or_memory_exhaustion() {
         assert!(recoverable_optical_proof(&JobError::new(ErrorCode::InvalidScene, "contact")));
