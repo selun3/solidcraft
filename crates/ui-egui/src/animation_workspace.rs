@@ -123,6 +123,7 @@ pub(crate) struct State {
     metadata_request: Option<(u64, u64, Value)>,
     camera_request: Option<(u64, u64, Vec<solidcraft_engine::doc::study_camera::StudyCameraKey>)>,
     selected_keys: Selection,
+    copied_keys: Option<MovementClipboard>,
     marquee: Option<Marquee>,
     selection_revision: Option<u64>,
     active_track: Option<(u64, usize)>,
@@ -146,6 +147,15 @@ struct Marquee {
     step: f64,
     y_from_center: f32,
     additive: bool,
+}
+
+// Exact key addresses are stable only within this document/view, study and
+// revision. This clipboard never serializes user expressions into the OS.
+struct MovementClipboard {
+    study: u64,
+    revision: u64,
+    keys: Vec<MovementKey>,
+    first: f64,
 }
 
 #[derive(Clone)]
@@ -179,7 +189,33 @@ impl State {
         self.retime_request = Some(RetimeRequest { study, revision, keys: keys.to_vec(), offset, scale, duplicate });
     }
 
+    fn copy_keys(&mut self, revision: u64) {
+        let Some(Clip::Study(study)) = self.selected else { return };
+        if !can_retime(self) || self.selection_revision != Some(revision) {
+            return;
+        }
+        let keys = self.selected_keys.keys();
+        if let Some(first) = keys.iter().map(|k| k.step).min_by(f64::total_cmp) {
+            self.copied_keys = Some(MovementClipboard { study, revision, keys: keys.to_vec(), first });
+        }
+    }
+
+    fn paste_offset(&self, revision: u64, steps: u32) -> Option<f64> {
+        let copy = self.copied_keys.as_ref()?;
+        let offset = self.cursor - copy.first;
+        (copy.revision == revision
+            && self.selection_revision == Some(revision)
+            && self.selected == Some(Clip::Study(copy.study))
+            && !self.playing
+            && self.video.is_none()
+            && self.retime_request.is_none()
+            && offset != 0.0
+            && copy.keys.iter().all(|k| !self.locked_tracks.contains(&k.track()) && (0.0..=f64::from(steps)).contains(&(k.step + offset))))
+        .then_some(offset)
+    }
+
     fn clear_selection(&mut self) {
+        self.copied_keys = None;
         self.selected_keys.clear();
         self.marquee = None;
         self.active_track = None;
@@ -1210,6 +1246,28 @@ fn duplicate_at_playhead(app: &SolveApp, ui: &mut egui::Ui, state: &mut State, h
     }
 }
 
+fn movement_clipboard(app: &SolveApp, ui: &mut egui::Ui, state: &mut State, steps: u32, enabled: bool, area: &str) {
+    let revision = app.session.revision;
+    let copy = ui_kit::icon_action(ui, tr!(app, "ui.copy"), "copy", enabled && can_retime(state), false);
+    crate::scenario::publish_target(&format!("animation:{area}:copy"), copy.rect);
+    if copy.clicked() {
+        state.copy_keys(revision);
+    }
+    let count = state.copied_keys.as_ref().map_or(0, |copy| copy.keys.len());
+    let offset = state.paste_offset(revision, steps);
+    let label = format!("{} · {count}", tr!(app, "ui.paste"));
+    let paste = ui_kit::icon_action(ui, &label, "paste", enabled && offset.is_some(), false);
+    crate::scenario::publish_target(&format!("animation:{area}:paste"), paste.rect);
+    if paste.clicked()
+        && let (Some(copy), Some(offset)) = (&state.copied_keys, offset)
+    {
+        state.retime_request = Some(RetimeRequest { study: copy.study, revision, keys: copy.keys.clone(), offset, scale: 1.0, duplicate: true });
+    }
+    if count > 0 {
+        ui.label(format!("×{count}"));
+    }
+}
+
 fn retime_controls(app: &SolveApp, ui: &mut egui::Ui, state: &mut State, handle: &str) {
     let count = state.selected_keys.keys().len();
     ui.label(format!("{} · {count}", tr!(app, "ui.selection")));
@@ -1250,7 +1308,12 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                     if ui_kit::text_button(ui,tr!(app,"Motion"),true).clicked(){state.camera_editor.reset_selection();}
                     return;
                 }
-                ui.label(format!("{} · {}", tr!(app, "Motion"), study.keys.len()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{} · {}", tr!(app, "Motion"), study.keys.len()));
+                    if !study.keys.is_empty() {
+                        movement_clipboard(app, ui, state, study.steps, editable, "properties");
+                    }
+                });
                 for track in &study.keys {
                     let name = app.session.doc.joint(track.joint).map_or_else(|| format!("#{}", track.joint), |j| j.name.clone());
                     let label = format!("{name} · {}", track.index + 1);
@@ -1625,6 +1688,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         state.clear_selection();
         state.selection_revision = Some(app.session.revision);
     }
+    if state.copied_keys.as_ref().is_some_and(|copy| copy.revision != app.session.revision) {
+        state.copied_keys = None;
+    }
     let prior = state.selected;
     let was_back = state.back;
     state.selected = choose(&clips, prior);
@@ -1782,6 +1848,13 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             crate::scenario::publish_target("animation:tracks:movement:group", group.rect);
                             if group.clicked() {
                                 state.movement_folded = !state.movement_folded;
+                            }
+                            if prior == state.selected
+                                && ui.available_width() >= 5.0 * t.control_height
+                                && let Some(Clip::Study(study_id)) = state.selected
+                                && let Some(study) = sources.studies.iter().find(|s| s.id == study_id && !s.keys.is_empty())
+                            {
+                                movement_clipboard(app, ui, &mut state, study.steps, idle, "timeline");
                             }
                         }
 
@@ -2331,6 +2404,19 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         match app.run("motion.study", packet) {
             Ok(_) => {
                 let state = &mut app.animation_workspace_state;
+                // Paste may follow an entirely different selection. Only a
+                // successful insertion can advance the clipboard revision.
+                if edit.duplicate {
+                    if let Some(copy) = &mut state.copied_keys
+                        && copy.study == edit.study
+                        && copy.revision == edit.revision
+                        && copy.keys == edit.keys
+                    {
+                        copy.revision = app.session.revision;
+                    }
+                    state.active_track = edit.keys.first().map(|k| k.track());
+                    state.selected_keys = Selection::from_keys(edit.keys);
+                }
                 state.selected_keys.after_retime(edit.offset, edit.scale);
                 if let [key] = state.selected_keys.keys() {
                     state.cursor = key.step;
@@ -2417,6 +2503,122 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture_workspace(h: &mut crate::scenario::Harness, variable: &str, stem: &str, width: u32, height: u32) {
+        if let Ok(dir) = std::env::var(variable) {
+            std::fs::create_dir_all(&dir).unwrap();
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+            let mut textures = std::collections::HashMap::new();
+            for frame in 0..6 {
+                crate::scenario::clear_handles();
+                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                    h.app.logic(ui.ctx());
+                    h.app.ui(ui);
+                });
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                if frame == 5 {
+                    let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+                    image.save(std::path::Path::new(&dir).join(format!("{stem}-{width}x{height}.png"))).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_clipboard_respects_study_revision_locks_and_extent() {
+        let mut state = State { selected: Some(Clip::Study(1)), selection_revision: Some(3), cursor: 9.0, ..Default::default() };
+        let key = MovementKey { joint: 7, dof: 1, step: 5.25 };
+        state.selected_keys.replace(key);
+        state.selected_keys.toggle(MovementKey { step: 1.25, ..key });
+        state.copy_keys(3);
+        state.selected_keys.clear();
+        assert_eq!(state.paste_offset(3, 13), Some(7.75));
+        assert_eq!(state.paste_offset(3, 12), None);
+        assert_eq!(state.paste_offset(4, 13), None);
+        state.locked_tracks.insert(key.track());
+        assert_eq!(state.paste_offset(3, 13), None);
+        state.locked_tracks.clear();
+        state.playing = true;
+        assert_eq!(state.paste_offset(3, 13), None);
+        state.playing = false;
+        state.selected = Some(Clip::Study(2));
+        assert_eq!(state.paste_offset(3, 13), None);
+        state.enter_owner((7, 8), false);
+        assert!(state.copied_keys.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn timeline_clipboard_pastes_original_range_after_reselection_and_repeats() {
+        use egui::{Event, Modifiers, PointerButton};
+        assert!(enabled());
+        for (width, height) in [(900, 560), (1280, 720)] {
+            let mut h = joint_harness();
+            h.app
+                .run(
+                    "motion.study",
+                    json!({"steps":24,"keys":[
+                        {"joint":"Rail","index":0,"points":[[0,0],[4.25,10],[8.25,11],[24,40]],"easings":["linear","ease_in_out","linear"]}
+                    ]}),
+                )
+                .unwrap();
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.frames(4);
+            let click = |h: &mut crate::scenario::Harness, handle: &str| {
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(2);
+            };
+            click(&mut h, "ribbon:workspace");
+            click(&mut h, "workspace:menu:animation");
+            h.frames(5);
+            let doc = h.app.session.doc.clone();
+            let undo = h.app.session.undo.len();
+            let joint = doc.assembly.studies[0].keys[0].joint;
+            let key = |step| MovementKey { joint, dof: 0, step };
+            let select = |h: &mut crate::scenario::Harness, step: f32, shift| {
+                let row = crate::scenario::rect_of(&format!("animation:tracks:joint:{joint}:0")).unwrap();
+                let t = Tokens::get();
+                let left = row.left() + key_lane_left_inset(row.width(), &t);
+                let right = row.right() - t.space_12;
+                let pos = egui::pos2(left + (right - left) * step / 24.0, row.center().y);
+                let modifiers = Modifiers { shift, ..Default::default() };
+                let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+                h.frame_with_modifiers(vec![Event::PointerMoved(pos), button(true)], modifiers);
+                h.frame_with_modifiers(vec![button(false)], modifiers);
+                h.frame_with_modifiers(vec![], Modifiers::default());
+            };
+            select(&mut h, 4.25, false);
+            select(&mut h, 8.25, true);
+            assert_eq!(h.app.animation_workspace_state.selected_keys.keys(), [key(4.25), key(8.25)]);
+            let band = crate::scenario::rect_of("animation:timeline:band").unwrap();
+            for handle in ["animation:timeline:copy", "animation:timeline:paste"] {
+                assert!(band.contains_rect(crate::scenario::rect_of(handle).unwrap()));
+            }
+            click(&mut h, "animation:timeline:copy");
+            select(&mut h, 24.0, false);
+            assert_eq!(h.app.animation_workspace_state.selected_keys.keys(), [key(24.0)]);
+            assert_eq!(h.app.session.undo.len(), undo);
+            for (i, start) in [12.0, 17.0].into_iter().enumerate() {
+                select(&mut h, start as f32, false);
+                click(&mut h, "animation:timeline:paste");
+                assert_eq!(h.app.session.undo.len(), undo + i + 1);
+                assert_eq!(h.app.animation_workspace_state.selected_keys.keys(), [key(start), key(start + 4.0)]);
+                let track = &h.app.session.doc.assembly.studies[0].keys[0];
+                assert_eq!(track.easing(3 + 2 * i), track.easing(1));
+                assert_eq!(track.points[3 + 2 * i].1, track.points[1].1);
+            }
+            // A collision must leave the entire operation uncommitted.
+            click(&mut h, "animation:timeline:paste");
+            assert_eq!(h.app.session.undo.len(), undo + 2);
+            capture_workspace(&mut h, "SOLIDCRAFT_TIMELINE_EVIDENCE", "movement-paste", width, height);
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(2);
+            assert!(h.app.animation_workspace_state.copied_keys.is_none());
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc, doc);
+        }
+    }
 
     #[test]
     fn dense_cluster_pick_matches_paint_and_reports_count() {
@@ -2814,24 +3016,7 @@ mod tests {
             h.frames(3);
             click(&mut h, "toolbar:animation.quick.create");
             h.frames(2);
-            if let Ok(dir) = std::env::var("SOLIDCRAFT_QUICK_CREATE_EVIDENCE") {
-                std::fs::create_dir_all(&dir).unwrap();
-                let ctx = crate::fonts::test_context();
-                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
-                let mut textures = std::collections::HashMap::new();
-                for frame in 0..6 {
-                    crate::scenario::clear_handles();
-                    let output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                        h.app.logic(ui.ctx());
-                        h.app.ui(ui);
-                    });
-                    crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
-                    if frame == 5 {
-                        let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
-                        image.save(std::path::Path::new(&dir).join(format!("quick-orbit-{width}x{height}.png"))).unwrap();
-                    }
-                }
-            }
+            capture_workspace(&mut h, "SOLIDCRAFT_QUICK_CREATE_EVIDENCE", "quick-orbit", width, height);
             let revision = h.app.session.revision;
             h.app
                 .run("motion.study", json!({"study":id,"camera_clip":{"revision":revision,"operation":{"op":"cut","clip":clip.id,"at":start+6.0}}}))
