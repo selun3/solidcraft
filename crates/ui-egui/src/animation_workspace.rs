@@ -122,6 +122,7 @@ pub(crate) struct State {
     camera_editor: camera_editor::State,
     clip_editor: clip_editor::State,
     marker_editor: marker_editor::State,
+    reveal_metadata: bool,
     light_editor: Option<light_editor::State>,
     metadata_request: Option<(u64, u64, Value)>,
     camera_request: Option<(u64, u64, Vec<solidcraft_engine::doc::study_camera::StudyCameraKey>)>,
@@ -231,6 +232,7 @@ impl State {
         self.clip_editor.reset();
         self.light_editor = None;
         self.marker_editor.reset();
+        self.reveal_metadata = false;
         self.metadata_request = None;
         self.ribbon_track = None;
     }
@@ -1031,12 +1033,19 @@ pub(crate) fn edit_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rec
         body.horizontal_wrapped(|ui| {
             let can = matches!(state.selected, Some(Clip::Study(_))) && !state.playing && state.video.is_none();
             ui.add_enabled_ui(can, |ui| {
-                let menu = ui_kit::compact_dropdown_menu(ui, "animation:metadata:menu", tr!(app, "animation.camera.edit"), |ui| {
-                    for (i, label) in [tr!(app, "animation.camera.edit"), tr!(app, "animation.clips.edit"), tr!(app, "animation.markers.edit"), tr!(app, "render.tree_lights")]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let btn = ui_kit::list_picker(ui, &format!("animation:metadata:{i}"), label, false);
+                let labels = [tr!(app, "animation.camera.edit"), tr!(app, "animation.clips.edit"), tr!(app, "animation.markers.edit"), tr!(app, "render.tree_lights")];
+                let active = if state.clip_editor.open {
+                    Some(1)
+                } else if state.marker_editor.open {
+                    Some(2)
+                } else if state.light_editor.is_some() {
+                    Some(3)
+                } else {
+                    state.camera_editor.open.then_some(0)
+                };
+                let menu = ui_kit::compact_dropdown_menu(ui, "animation:metadata:menu", labels[active.unwrap_or(0)], |ui| {
+                    for (i, label) in labels.into_iter().enumerate() {
+                        let btn = ui_kit::list_picker(ui, &format!("animation:metadata:{i}"), label, active == Some(i));
                         crate::scenario::publish_target(&format!("animation:metadata:select:{i}"), btn.rect);
                         if btn.clicked() {
                             state.camera_editor.reset_selection();
@@ -1049,6 +1058,8 @@ pub(crate) fn edit_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rec
                                 2 => state.marker_editor.begin(state.cursor),
                                 _ => state.light_editor = Some(Default::default()),
                             }
+                            state.reveal_metadata = true;
+                            state.timeline_panel.minimized = false;
                             state.properties_tab = true;
                             state.monitor_maximized = false;
                             state.selected_keys.clear();
@@ -1320,7 +1331,7 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                     return;
                 }
                 if state.marker_editor.open {
-                    if let Some(markers)=state.marker_editor.controls(app,ui,study,state.cursor,editable){
+                    if let Some(markers)=state.marker_editor.controls(app,ui,study,&mut state.cursor,editable){
                         state.metadata_request=Some((app.session.revision,study.id,json!({"study":study.id,"markers":markers})));
                     }
                     if ui_kit::text_button(ui,tr!(app,"Motion"),true).clicked(){state.marker_editor.reset();}
@@ -1588,6 +1599,7 @@ fn draw_monitor(
     };
     head.add(egui::Label::new(preview).truncate());
     crate::shell::register_panel(app, "animation:monitor:header", Some(header));
+    let mut footer_caption = None;
     let footer_h = t.control_height.min((inner.bottom() - header.bottom()).max(0.0));
     let picture = egui::Rect::from_min_max(egui::pos2(inner.left(), header.bottom()), egui::pos2(inner.right(), inner.bottom() - footer_h));
     if picture.is_positive() {
@@ -1641,11 +1653,19 @@ fn draw_monitor(
                 let painter = viewport.painter_at(canvas);
                 let width = (canvas.width() - 4.0 * t.space_8).max(1.0);
                 let galley = painter.layout(caption.name.clone(), egui::FontId::proportional(t.font_body), t.text, width);
-                let origin = egui::pos2(canvas.center().x - galley.size().x * 0.5, canvas.bottom() - galley.size().y - t.space_12);
+                // Keep a compact model unobstructed. On larger monitors,
+                // position captions above the actual navigation controls.
+                let bar = crate::canvas::nav_bar_in(ui.ctx(), canvas);
+                let bottom = bar.filter(|r| r.bottom() > canvas.center().y).map_or(canvas.bottom(), |r| r.top());
+                let origin = egui::pos2(canvas.center().x - galley.size().x * 0.5, bottom - galley.size().y - t.space_12);
                 let bounds = egui::Rect::from_min_size(origin, galley.size()).expand(t.space_4);
-                painter.rect_filled(bounds, t.radius_sm, t.panel);
-                painter.galley(origin, galley, t.text);
-                crate::scenario::publish_rect("animation:monitor:caption", bounds.intersect(canvas));
+                if compact_monitor(app, canvas) || bounds.top() < canvas.center().y || bar.is_some_and(|r| r.intersects(bounds)) {
+                    footer_caption = Some(caption.name.clone());
+                } else {
+                    painter.rect_filled(bounds, t.radius_sm, t.panel);
+                    painter.galley(origin, galley, t.text);
+                    crate::scenario::publish_rect("animation:monitor:caption", bounds.intersect(canvas));
+                }
             }
             if review_camera.is_some() {
                 app.cam = stored_camera;
@@ -1686,7 +1706,14 @@ fn draw_monitor(
             || format!("{} · {:.2} s", status, state.cursor / FPS),
             |shown| format!("{} · {:.2} / {:.2} s", status, shown, state.cursor / FPS),
         );
-        row.add(egui::Label::new(text).truncate());
+        if let Some(caption) = footer_caption {
+            let width = row.available_width() * 0.5;
+            row.add_sized([width, footer_h], egui::Label::new(text).truncate());
+            let response = row.add(egui::Label::new(egui::RichText::new(&caption).strong()).truncate()).on_hover_text(caption);
+            crate::scenario::publish_rect("animation:monitor:caption", response.rect.intersect(footer));
+        } else {
+            row.add(egui::Label::new(text).truncate());
+        }
         crate::scenario::publish_rect("animation:monitor:status", footer);
     }
 }
@@ -2224,6 +2251,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                         _ => {}
                                     }
                                 }
+                                // Scroll only on an explicit ribbon request. Do not pin
+                                // the selected track while the user scrolls other lanes.
+                                let reveal = std::mem::take(&mut state.reveal_metadata);
+                                let reveal_row = |ui: &egui::Ui| {
+                                    let rect = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(1.0, key_lane_height(&t, true)));
+                                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                };
+                                if reveal && (state.camera_editor.open || state.clip_editor.open) {
+                                    reveal_row(ui);
+                                }
                                 if let Some(packet) =
                                     state.clip_editor.lane(app, ui, lane_width, axis, study, idle && !state.playing && state.video.is_none())
                                 {
@@ -2284,6 +2321,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 if !light_keys.is_empty() || state.light_editor.is_some() {
+                                    if reveal && state.light_editor.is_some() {
+                                        reveal_row(ui);
+                                    }
                                     let selected = state.light_editor.as_ref().map(|_| state.cursor);
                                     let event = ui.add_enabled_ui(idle, |ui| {
                                         ui.push_id("light_lane", |ui| {
@@ -2300,6 +2340,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                         state.light_editor.get_or_insert_with(Default::default).select(study, state.cursor);
                                         state.properties_tab = true;
                                     }
+                                }
+                                if reveal && state.marker_editor.open {
+                                    reveal_row(ui);
                                 }
                                 let marker = ui
                                     .add_enabled_ui(idle, |ui| {
@@ -2593,6 +2636,33 @@ mod tests {
                     image.save(std::path::Path::new(&dir).join(format!("{stem}-{width}x{height}.png"))).unwrap();
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the isolated native animation workspace"]
+    fn marker_picker_reveals_lane_and_seeks_without_editing() {
+        for (width, height) in [(900, 560), (1280, 720)] {
+            let mut h = joint_harness();
+            h.app.run("motion.study", json!({
+                "steps":24,"keys":[{"joint":"Rail","index":0,"points":[[0,0],[24,40]]}],
+                "markers":[{"name":"Inspect","step":6,"caption_duration":4}],
+                "light_keys":[{"step":0,"intensity":1,"azimuth":30,"elevation":45}]
+            })).unwrap();
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.frames(5);
+            let doc = h.app.session.doc.clone();
+            for handle in ["ribbon:workspace", "workspace:menu:animation", "tab:ANIMATION EDIT",
+                           "animation:timeline:minimize", "animation:metadata:menu", "animation:metadata:select:2",
+                           "animation:marker:select:0"] {
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(15);
+            }
+            assert_eq!(h.app.animation_workspace_state.cursor, 6.0);
+            assert!(!h.app.animation_workspace_state.timeline_panel.minimized);
+            let marker = crate::scenario::rect_of("animation:tracks:markers").unwrap();
+            assert!(crate::scenario::rect_of("animation:timeline:band").unwrap().contains(marker.center()));
+            assert!(Arc::ptr_eq(&h.app.session.doc, &doc));
         }
     }
 
