@@ -141,3 +141,9 @@ Select the incoming camera clip in Properties. When its start touches the previo
 The cut time belongs to the incoming clip. At that time the picture still shows the outgoing terminal camera. During the fade the assembly advances in both views, while the incoming camera follows its authored path. The output mixes finished PNG channels linearly in display space. At the end of the fade only the incoming picture remains. An export starting within a fade uses the original study time. Two distinct views render serially, so mixed frames may take about twice as long. Pause takes effect after both pictures have been combined and sent to the encoder.
 
 The interactive CAD monitor shows the incoming camera with an MP4 percentage indicator during review. It does not composite images. The transition applies to Penumbra MP4 only. Existing studies without transitions omit the optional crossfades array.
+
+### Timed captions
+
+In Markers, enter a label, set its start frame, tick Show caption in monitor and MP4, and choose a duration. Apply saves it in the motion study. Clearing the checkbox turns the caption back into a bookmark. Existing markers remain bookmarks unless explicitly enabled. Captions share a single lane and must stay within the study, last at least one frame, and avoid overlapping each other. Ordinary bookmarks may fall within a caption.
+
+During review the monitor follows the pose actually on screen. MP4 export includes a selectable default mov_text subtitle stream when any caption is visible in the selected frames. The player controls subtitle visibility and styling. In and Out clip this stream along with the video. The rendered pixels stay unchanged. These captions are screen text and do not attach to model geometry.
