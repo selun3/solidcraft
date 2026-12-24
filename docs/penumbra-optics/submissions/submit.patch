@@ -1,0 +1,125 @@
+diff --git a/crates/gpu/src/wavefront/core.rs b/crates/gpu/src/wavefront/core.rs
+index 93a223ddf018f..81b9e14dad8b6 100644
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -986,6 +986,7 @@ pub(super) struct Run {
+     gpu: Arc<Device>,
+     params: wgpu::Buffer,
+     ordinals: Option<wgpu::Buffer>,
++    group_submissions: bool,
+     q0: wgpu::Buffer,
+     q1: wgpu::Buffer,
+     film: wgpu::Buffer,
+@@ -1453,6 +1454,8 @@ impl Run {
+         Ok(Self {
+             gpu,
+             params,
++            group_submissions: ordinals.is_some()
++                && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_GROUP_SUBMISSIONS").as_deref() == Some(std::ffi::OsStr::new("1")),
+             ordinals,
+             primitive_buffer: triangles,
+             bvh,
+@@ -1582,14 +1585,23 @@ impl Run {
+             return Err("invalid wavefront sample batch".into());
+         }
+         let end = self.sample.checked_add(count).ok_or("wavefront sample ordinal overflow")?;
+-        // Each ordinal gets its own write + submit. A single shared uniform
+-        // write before a combined submission would change the RNG sequence.
+-        // Wait for the last submission, which also completes earlier ones.
++        // A queue write precedes the entire submission. Group only when
++        // every ordinal is copied in its own command buffer, in order.
++        let grouped = self.group_submissions && count > 1 && self.ordinals.as_ref().is_some_and(|table| u64::from(end) * 4 <= table.size());
+         let start = self.timestamp_profile.as_ref().map(|_| std::time::Instant::now());
+-        let mut last = self.submit_sample(self.sample, 0);
+-        for ordinal in self.sample + 1..end {
+-            last = self.submit_sample(ordinal, ordinal - self.sample);
+-        }
++        let last = if grouped {
++            if self.sample == 0 && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
++                eprintln!("PERF_ROUTE,group_submissions,{count}");
++            }
++            let commands: Vec<_> = (self.sample..end).map(|ordinal| self.encode_sample(ordinal, ordinal - self.sample)).collect();
++            self.gpu.queue.submit(commands)
++        } else {
++            let mut last = self.gpu.queue.submit([self.encode_sample(self.sample, 0)]);
++            for ordinal in self.sample + 1..end {
++                last = self.gpu.queue.submit([self.encode_sample(ordinal, ordinal - self.sample)]);
++            }
++            last
++        };
+         let mapped = self.timestamp_profile.as_ref().map(|p| p.map(count));
+         // Include mapping registration in the host submission interval.
+         let submit = start.map(|t| t.elapsed());
+@@ -1615,7 +1627,7 @@ impl Run {
+         self.sample = end;
+         Ok(())
+     }
+-    fn submit_sample(&self, ordinal: u32, slot: u32) -> wgpu::SubmissionIndex {
++    fn encode_sample(&self, ordinal: u32, slot: u32) -> wgpu::CommandBuffer {
+         let block_count = self.pixels.div_ceil(64);
+         let mut pass_index = 0;
+         let mut dispatch =
+@@ -1663,7 +1675,7 @@ impl Run {
+         if let Some(profile) = &self.timestamp_profile {
+             profile.resolve(&mut encoder, slot);
+         }
+-        queue.submit([encoder.finish()])
++        encoder.finish()
+     }
+     pub(super) fn emit_gpu_profile(&self) {
+         if let Some(sparse) = &self.sparse_tail {
+diff --git a/docs/penumbra-optics/ordinal_abba.py b/docs/penumbra-optics/ordinal_abba.py
+index 0425c4afa4b15..108cea25ef1c0 100644
+--- a/docs/penumbra-optics/ordinal_abba.py
++++ b/docs/penumbra-optics/ordinal_abba.py
+@@ -12,7 +12,7 @@ import time
+ from motion_quality import read
+
+
+-def bench(cli, source, root, samples, repeats):
++def bench(cli, source, root, samples, repeats, batch):
+     root.mkdir()
+     tag = f"matte-8-{samples}"
+     for name in ("input.hdr", tag + ".sc"):
+@@ -26,7 +26,9 @@ def bench(cli, source, root, samples, repeats):
+         stem = root / f"{idx:02d}-{arm}"
+         output = stem.with_suffix(".png")
+         env = dict(os.environ, PENUMBRA_BENCH_DIAGNOSTICS="1",
+-                   SOLIDCRAFT_EXPERIMENTAL_ORDINAL_TABLE=str(int(arm == "B")))
++                   SOLIDCRAFT_EXPERIMENTAL_ORDINAL_TABLE=str(int(batch > 1 or arm == "B")),
++                   SOLIDCRAFT_EXPERIMENTAL_SAMPLE_BATCH=str(batch),
++                   SOLIDCRAFT_EXPERIMENTAL_GROUP_SUBMISSIONS=str(int(batch > 1 and arm == "B")))
+         command = [cli, "render", tag + ".sc", "--setup", "Optics | Penumbra",
+                    "--out", output, "--timeout", "150"]
+         start = time.perf_counter_ns()
+@@ -37,13 +39,15 @@ def bench(cli, source, root, samples, repeats):
+         proc.check_returncode()
+         receipt, angle, _ = read(stem, samples)
+         active = b"PERF_ROUTE,ordinal_table,2048" in proc.stderr.splitlines()
+-        if (active != (arm == "B") or receipt != baseline or angle != yaw
++        grouped = any(line.startswith(b"PERF_ROUTE,group_submissions,") for line in proc.stderr.splitlines())
++        if (active != (batch > 1 or arm == "B") or grouped != (batch > 1 and arm == "B")
++                or receipt != baseline or angle != yaw
+                 or receipt[-1]["source_sha256"] != digest or output.read_bytes() != expected):
+             raise ValueError(f"{stem}: unexpected route, scene or PNG")
+         if idx >= 2:
+             times[arm].append(ms)
+     a, b = (statistics.median(values) for values in times.values())
+-    print(json.dumps(dict(samples=samples, elapsed_ms=times, median_a=a, median_b=b,
++    print(json.dumps(dict(samples=samples, batch=batch, elapsed_ms=times, median_a=a, median_b=b,
+                           delta_percent=100 * (b/a - 1))), flush=True)
+
+
+@@ -53,9 +57,11 @@ if __name__ == "__main__":
+     parser.add_argument("source", type=Path)
+     parser.add_argument("output", type=Path)
+     parser.add_argument("--repeats", type=int, default=3)
++    parser.add_argument("--group-batch", type=int, choices=(2, 4), default=1,
++                        help="hold the ordinal table and batch size fixed, compare separate vs grouped submits")
+     args = parser.parse_args()
+     if args.repeats < 1:
+         parser.error("at least one ABBA block is required")
+     args.output.mkdir()
+     for spp in (16, 64, 256):
+-        bench(args.cli.resolve(), args.source, args.output.resolve() / str(spp), spp, args.repeats)
++        bench(args.cli.resolve(), args.source, args.output.resolve() / str(spp), spp, args.repeats, args.group_batch)
