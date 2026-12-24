@@ -1078,6 +1078,26 @@ fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
     )
 }
 
+// Keep the PCG draw so panel coordinates and all subsequent draws keep
+// their original dimensions. A separate digital shift for each film pixel
+// gives every complete power-of-two prefix one draw per light-CDF stratum.
+// Do not stratify paths conditioned on earlier transport decisions.
+fn stratified_studio_shader(source: &str) -> Option<String> {
+    let old = "let draw=random(&direct_rng);";
+    if source.matches(old).count() != 1 {
+        return None;
+    }
+    Some(source.replace(
+        old,
+        r#"var draw=random(&direct_rng);
+        if primary_hit && count>1u && !directional && !HDR_ENABLED {
+            let panel_pixel=film_pixel(film_xy(i));
+            let panel_shift=hash32(panel_pixel ^ hash32(camera.dims.z ^ 0x50414e4cu));
+            draw=f32((reverseBits(camera.dims.w)^panel_shift)>>8u)/16777216.0;
+        }"#,
+    ))
+}
+
 impl Run {
     pub(super) fn diagnostic_queue_empty(&self) -> Option<bool> {
         self.gpu.ensure_available().ok()?;
@@ -1142,6 +1162,20 @@ impl Run {
             std::borrow::Cow::Owned(super::textured::shader(SHADER)?)
         } else {
             std::borrow::Cow::Borrowed(SHADER)
+        };
+        let source = if adaptive.is_none()
+            && hdr_data.is_none()
+            && caustic_data.is_none()
+            && !gpu.uses_finite_tree()
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_STUDIO_STRATA").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            let variant = stratified_studio_shader(&source).ok_or("missing studio panel draw")?;
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,studio_strata");
+            }
+            std::borrow::Cow::Owned(variant)
+        } else {
+            source
         };
         let source = if gpu.importance_lights {
             let from = "const IMPORTANCE_LIGHTS: bool = false;";
@@ -1958,7 +1992,11 @@ mod tiled_diagnostic_tests {
 fn penumbra_final_shader_variants_validate_without_a_device() {
     let textured = super::textured::shader(SHADER).unwrap();
     assert_ne!(textured, SHADER);
-    for source in [SHADER, textured.as_str()] {
+    let stratified = stratified_studio_shader(SHADER).unwrap();
+    let textured_stratified = stratified_studio_shader(&textured).unwrap();
+    assert!(stratified_studio_shader(&stratified).is_none());
+    assert!(stratified_studio_shader(&[SHADER, SHADER].concat()).is_none());
+    for source in [SHADER, textured.as_str(), &stratified, &textured_stratified] {
         let source = &[source, "\n", aging_program().unwrap(), include_str!("aging_wavefront.wgsl")].concat();
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
