@@ -224,21 +224,28 @@ def audit(work, files, triangles, winners, stats):
             f.write(exact)
     else:
         compare_stream(raw, files, triangles, best, counts, stats)
-        sibling = work / "bvh.bin"
-        if sibling.exists():
+        controls = [work / name for name in ("bvh.bin", "raw_rt.bin") if (work / name).exists()]
+        if len(controls) > 1:
+            raise ValueError("ambiguous baseline")
+        if controls:
+            sibling = controls[0]
             if sibling.stat().st_size != len(raw):
-                raise ValueError("incomplete BVH output")
-            bvh = sibling.read_bytes()
-            baseline = Counter(gpu_sha256=hashlib.sha256(bvh).hexdigest())
-            compare_stream(bvh, files, triangles, best, counts, baseline)
-            stats["bvh"] = dict(baseline)
+                raise ValueError("incomplete baseline output")
+            control = sibling.read_bytes()
+            baseline = Counter(gpu_sha256=hashlib.sha256(control).hexdigest())
+            compare_stream(control, files, triangles, best, counts, baseline)
+            stats[sibling.stem] = dict(baseline)
             pairs = Counter()
-            for a, b in zip(RESULT.iter_unpack(bvh), RESULT.iter_unpack(raw), strict=True):
+            for a, b in zip(RESULT.iter_unpack(control), RESULT.iter_unpack(raw), strict=True):
                 pairs["different_id"] += int(a[0] != b[0])
                 pairs["different_count"] += int(a[2] != b[2])
                 pairs["different_distance"] += int(a[1] != b[1])
                 pairs["distance_outside_tolerance"] += int(abs(a[1]-b[1]) > 4.8e-7*max(1., a[1]))
             stats["paired"] = dict(pairs)
+            if sibling.stem == "raw_rt":
+                stats["refinement_pass"] = bool(
+                    stats["raw_id_distance_pass"] and not stats["candidate_count_mismatch"]
+                    and not pairs["different_id"] and not pairs["different_count"])
             stats["both_arms_pass"] = bool(
                 stats["raw_id_distance_pass"] and baseline["raw_id_distance_pass"]
                 and not (stats["candidate_count_mismatch"] or baseline["candidate_count_mismatch"]
@@ -289,11 +296,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare", type=Path)
     mode.add_argument("--verify", type=Path)
-    mode.add_argument("--verify-abba", type=Path, help="require both hardware and software readbacks")
+    mode.add_argument("--verify-abba", type=Path, help="require both ABBA readbacks")
     parser.add_argument("--strict", action="store_true", help="fail on raw ID or distance disagreement")
     args = parser.parse_args()
     if args.verify_abba:
-        if not (args.verify_abba / "bvh.bin").is_file() or not (args.verify_abba / "scene.bin").is_file():
+        controls = sum((args.verify_abba / name).is_file() for name in ("bvh.bin", "raw_rt.bin"))
+        if controls != 1 or not (args.verify_abba / "scene.bin").is_file():
             raise ValueError("both ABBA outputs are required")
         args.verify = args.verify_abba
     if args.prepare or args.verify:
