@@ -568,6 +568,8 @@ pub enum CameraClipOperation {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyMarkerSchema {
+    #[serde(default)]
+    pub caption_duration: Option<f64>,
     pub step: f64,
     pub name: String,
 }

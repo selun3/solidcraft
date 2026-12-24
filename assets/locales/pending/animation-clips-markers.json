@@ -10,7 +10,9 @@
     "animation.markers.edit": "Markers",
     "animation.markers.name": "Marker name",
     "animation.clips.crossfade": "Crossfade",
-    "animation.clips.remove_crossfade": "Remove crossfade"
+    "animation.clips.remove_crossfade": "Remove crossfade",
+    "animation.markers.caption": "Show caption in monitor and MP4",
+    "animation.markers.duration": "Caption duration"
   },
   "es": {
     "animation.clips.convert": "Convertir claves en clip",
@@ -23,7 +25,9 @@
     "animation.markers.edit": "Marcadores",
     "animation.markers.name": "Nombre del marcador",
     "animation.clips.crossfade": "Fundido cruzado",
-    "animation.clips.remove_crossfade": "Quitar fundido"
+    "animation.clips.remove_crossfade": "Quitar fundido",
+    "animation.markers.caption": "Mostrar subtítulo en monitor y MP4",
+    "animation.markers.duration": "Duración del subtítulo"
   },
   "ca": {
     "animation.clips.convert": "Converteix claus en clip",
@@ -36,7 +40,9 @@
     "animation.markers.edit": "Marcadors",
     "animation.markers.name": "Nom del marcador",
     "animation.clips.crossfade": "Fosa encadenada",
-    "animation.clips.remove_crossfade": "Elimina la fosa"
+    "animation.clips.remove_crossfade": "Elimina la fosa",
+    "animation.markers.caption": "Mostra el subtítol al monitor i a l’MP4",
+    "animation.markers.duration": "Durada del subtítol"
   },
   "de": {
     "animation.clips.convert": "Schlüssel in Clip umwandeln",
@@ -49,7 +55,9 @@
     "animation.markers.edit": "Marker",
     "animation.markers.name": "Markername",
     "animation.clips.crossfade": "Überblendung",
-    "animation.clips.remove_crossfade": "Überblendung entfernen"
+    "animation.clips.remove_crossfade": "Überblendung entfernen",
+    "animation.markers.caption": "Untertitel in Monitor und MP4",
+    "animation.markers.duration": "Untertiteldauer"
   },
   "ar": {
     "animation.clips.convert": "تحويل المفاتيح إلى مقطع",
@@ -62,7 +70,9 @@
     "animation.markers.edit": "العلامات",
     "animation.markers.name": "اسم العلامة",
     "animation.clips.crossfade": "تلاشي متقاطع",
-    "animation.clips.remove_crossfade": "إزالة التلاشي"
+    "animation.clips.remove_crossfade": "إزالة التلاشي",
+    "animation.markers.caption": "عرض الترجمة في الشاشة وMP4",
+    "animation.markers.duration": "مدة الترجمة"
   },
   "he": {
     "animation.clips.convert": "המרת מפתחות לקליפ",
@@ -75,7 +85,9 @@
     "animation.markers.edit": "סמנים",
     "animation.markers.name": "שם הסמן",
     "animation.clips.crossfade": "מעבר הדרגתי",
-    "animation.clips.remove_crossfade": "הסרת מעבר"
+    "animation.clips.remove_crossfade": "הסרת מעבר",
+    "animation.markers.caption": "הצגת כתוביות בצג וב־MP4",
+    "animation.markers.duration": "משך הכתובית"
   },
   "ja": {
     "animation.clips.convert": "キーをクリップに変換",
@@ -88,7 +100,9 @@
     "animation.markers.edit": "マーカー",
     "animation.markers.name": "マーカー名",
     "animation.clips.crossfade": "クロスフェード",
-    "animation.clips.remove_crossfade": "クロスフェードを削除"
+    "animation.clips.remove_crossfade": "クロスフェードを削除",
+    "animation.markers.caption": "モニターとMP4に字幕を表示",
+    "animation.markers.duration": "字幕の長さ"
   },
   "ko": {
     "animation.clips.convert": "키를 클립으로 변환",
@@ -101,7 +115,9 @@
     "animation.markers.edit": "마커",
     "animation.markers.name": "마커 이름",
     "animation.clips.crossfade": "크로스페이드",
-    "animation.clips.remove_crossfade": "크로스페이드 제거"
+    "animation.clips.remove_crossfade": "크로스페이드 제거",
+    "animation.markers.caption": "모니터 및 MP4에 자막 표시",
+    "animation.markers.duration": "자막 지속 시간"
   },
   "vi": {
     "animation.clips.convert": "Chuyển khóa thành clip",
@@ -114,7 +130,9 @@
     "animation.markers.edit": "Dấu mốc",
     "animation.markers.name": "Tên dấu mốc",
     "animation.clips.crossfade": "Mờ chéo",
-    "animation.clips.remove_crossfade": "Xóa mờ chéo"
+    "animation.clips.remove_crossfade": "Xóa mờ chéo",
+    "animation.markers.caption": "Hiện phụ đề trên màn hình và MP4",
+    "animation.markers.duration": "Thời lượng phụ đề"
   },
   "zh": {
     "animation.clips.convert": "将关键帧转换为片段",
@@ -127,6 +145,8 @@
     "animation.markers.edit": "标记",
     "animation.markers.name": "标记名称",
     "animation.clips.crossfade": "交叉淡化",
-    "animation.clips.remove_crossfade": "移除淡化"
+    "animation.clips.remove_crossfade": "移除淡化",
+    "animation.markers.caption": "在监视器和 MP4 中显示字幕",
+    "animation.markers.duration": "字幕时长"
   }
 }

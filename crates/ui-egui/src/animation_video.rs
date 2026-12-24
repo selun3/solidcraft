@@ -56,9 +56,10 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
-        // Only our two known outputs, never recursively delete an external path.
+        // Only our known staging files, never recursively delete an external path.
         let _ = std::fs::remove_file(self.0.join("movie.mp4"));
         let _ = std::fs::remove_file(self.0.join("encoder.log"));
+        let _ = std::fs::remove_file(self.0.join("captions.vtt"));
         let _ = std::fs::remove_dir(&self.0);
     }
 }
@@ -554,6 +555,31 @@ fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, stop: &AtomicBool) -> Re
     Ok(result)
 }
 
+/// Sample exactly the exported poses. An annotation already active at In
+/// begins at zero, even when its original start was between two poses.
+fn caption_track(study: &solidcraft_engine::doc::motion::MotionStudy, span: ExportSpan) -> Option<String> {
+    if !study.markers.iter().any(|marker| marker.caption_duration.is_some()) {
+        return None;
+    }
+    let timestamp = |frame: usize| {
+        let ms = frame * 1000 / FPS as usize;
+        format!("00:{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
+    };
+    let mut track = String::new();
+    let mut frames = span.output().enumerate().peekable();
+    let at = |i: usize| study.caption_at(i as f64 / (span.solver_pose_count() - 1) as f64);
+    while let Some((start, i)) = frames.next() {
+        let Some(marker) = at(i) else { continue };
+        while frames.peek().is_some_and(|&(_, next)| at(next) == Some(marker)) {
+            frames.next();
+        }
+        let end = frames.peek().map_or(span.output_frames(), |&(index, _)| index);
+        let text = marker.name.trim().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        track.push_str(&format!("{} --> {}\n{text}\n\n", timestamp(start), timestamp(end)));
+    }
+    (!track.is_empty()).then(|| format!("WEBVTT\n\n{track}"))
+}
+
 fn encode(
     source: &mut solidcraft_engine::Session,
     motion: &Value,
@@ -575,14 +601,27 @@ fn encode(
     let output = workspace.0.join("movie.mp4");
     let log_path = workspace.0.join("encoder.log");
     let log = std::fs::File::create_new(&log_path).map_err(|e| e.to_string())?;
-    let ffmpeg = Command::new("ffmpeg")
+    let mut encoder = Command::new("ffmpeg");
+    encoder
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-f", "image2pipe", "-framerate"])
         .arg(FPS.to_string())
+        .args(["-c:v", "png", "-i", "pipe:0"]);
+    if let Some(track) = camera_study.as_ref().and_then(|study| caption_track(study, span)) {
+        let captions = workspace.0.join("captions.vtt");
+        std::fs::File::create_new(&captions).and_then(|mut file| file.write_all(track.as_bytes())).map_err(|e| e.to_string())?;
+        encoder.args(["-f", "webvtt", "-i"]).arg(captions).args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:s:0",
+            "-c:s",
+            "mov_text",
+            "-disposition:s:0",
+            "default",
+        ]);
+    }
+    let ffmpeg = encoder
         .args([
-            "-c:v",
-            "png",
-            "-i",
-            "pipe:0",
             "-an",
             "-c:v",
             "libx264",
@@ -724,6 +763,52 @@ mod tests {
             Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]).output().unwrap();
         assert!(decoded.status.success());
         assert_eq!(decoded.stdout.len(), 3 * 160 * 90 * 3);
+    }
+
+    #[test]
+    fn caption_track_clips_to_output_frames_and_escapes_webvtt_markup() {
+        let (mut source, _, _, _) = swinging_studio_fixture();
+        let id = source.doc.assembly.studies[0].id;
+        command(
+            &mut source,
+            "motion.study",
+            &json!({"study":id,"markers":[
+                {"step":1,"name":"A < B & C","caption_duration":5.5},
+                {"step":4,"name":"Only a marker"},
+                {"step":7,"name":"Giro","caption_duration":6}
+            ]}),
+        )
+        .unwrap();
+        let study = &source.doc.assembly.studies[0];
+        let track = caption_track(study, ExportSpan::new(16, Some(4..10)).unwrap()).unwrap();
+        assert_eq!(track, "WEBVTT\n\n00:00:00.000 --> 00:00:00.125\nA &lt; B &amp; C\n\n00:00:00.125 --> 00:00:00.250\nGiro\n\n");
+        assert!(caption_track(study, ExportSpan::new(16, Some(13..16)).unwrap()).is_none());
+    }
+
+    #[test]
+    #[ignore = "native Penumbra and FFmpeg integration"]
+    fn native_caption_track_roundtrips_in_trimmed_penumbra_mp4() {
+        let (mut source, _, camera, options) = swinging_studio_fixture();
+        let id = source.doc.assembly.studies[0].id;
+        command(
+            &mut source,
+            "motion.study",
+            &json!({"study":id,"markers":[
+                {"step":2,"name":"Girar 45°","caption_duration":5},{"step":7,"name":"Bookmark"}
+            ]}),
+        )
+        .unwrap();
+        source.register_render_job_host(crate::render_workspace::animation_video_new_host().unwrap()).unwrap();
+        let output = Workspace::new(&std::env::temp_dir()).unwrap();
+        let path = output.0.join("movie.mp4");
+        let control = JobControl::default();
+        let span = ExportSpan::new(16, Some(4..8)).unwrap();
+        encode(&mut source.scratch(), &json!({"study":id}), &path, span, &options, camera, &control).unwrap();
+        assert_eq!(control.snapshot().done, 4);
+        let decoded = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(["-map", "0:s:0", "-f", "srt", "pipe:1"]).output().unwrap();
+        assert!(decoded.status.success());
+        let text = String::from_utf8(decoded.stdout).unwrap();
+        assert!(text.contains("00:00:00,000 --> 00:00:00,125") && text.contains("Girar 45°") && !text.contains("Bookmark"), "{text}");
     }
 
     fn swinging_studio_fixture() -> (solidcraft_engine::Session, Value, solidcraft_viewport::Camera, Options) {
