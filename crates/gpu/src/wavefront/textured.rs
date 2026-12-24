@@ -55,8 +55,14 @@ pub(super) fn validate(
     if !gpu.supports_texture_storage() {
         return Err(invalid("Penumbra texture maps require seven compute storage buffers"));
     }
-    if options.texture_filtering || maps.filtering() || options.lens.is_some_and(|lens| lens.aperture_radius_mm != 0.0) {
-        return Err(invalid("Penumbra planar maps do not yet support anisotropic filtering or lens blur"));
+    if options.texture_filtering != maps.filtering() {
+        return Err(invalid("Penumbra texture filtering must match the captured atlas"));
+    }
+    if maps.filtering() && policy != AtlasPolicy::Standard {
+        return Err(invalid("Penumbra anisotropic filtering requires a standard atlas (16 bindings, 16 MiB)"));
+    }
+    if options.lens.is_some_and(|lens| lens.aperture_radius_mm != 0.0) {
+        return Err(invalid("Penumbra planar maps do not yet support lens blur"));
     }
     let (binding_limit, message) = policy.bindings();
     if maps.bindings().len() > binding_limit {
@@ -124,7 +130,8 @@ pub(super) fn select_maps(
     };
     match validate(gpu, maps, scene, origin, options, policy).and_then(|_| certify(maps)) {
         Ok(()) => return Ok(Some(maps.clone())),
-        Err(e) if recover && acceptable(&e) => log::warn!("Penumbra texture recovery: {}", e.message),
+        // Filtered jobs require all captured channels, even on desktop.
+        Err(e) if recover && !options.texture_filtering && !maps.filtering() && acceptable(&e) => log::warn!("Penumbra texture recovery: {}", e.message),
         Err(e) => return Err(e),
     }
     let mut retained = Vec::new();

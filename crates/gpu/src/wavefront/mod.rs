@@ -880,11 +880,6 @@ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
     if o.samples > 512 {
         return Err(JobError::new(ErrorCode::LimitExceeded, format!("Penumbra requested {} samples per pixel, maximum 512", o.samples)));
     }
-    // A stored filter preference has no effect without bound maps. Never
-    // silently downgrade a filtered atlas to the unfiltered sampler.
-    if request.textures.as_ref().is_some_and(|maps| o.texture_filtering || maps.filtering()) {
-        return Err(invalid("Penumbra does not support anisotropic texture filtering on bound maps. Disable texture filtering to use bilinear LOD 0."));
-    }
     if request.integrator != Integrator::Raster
         || request.raytrace.as_ref().is_some_and(|rt| !rt.surface_emissions_only())
         || request.studio_weights.is_some()
