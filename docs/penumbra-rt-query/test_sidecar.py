@@ -36,6 +36,27 @@ class Capture(unittest.TestCase):
         self.assertEqual(list(HIT.iter_unpack((self.root / "reference.bin").read_bytes())),
                          [(1, 0xFFFFFFFF, 0, 1), (4, 0, 131073, 2)])
 
+    def test_preserve_sky_and_reject_invalid_bindings(self):
+        path = self.root / "environment.bin"
+        header = struct.pack("<4I4f", 1, 1, 1, 0, 1, 0, 0.62, 0)
+        texel = struct.pack("<5f3I", 1, 2, 3, 0.125, 1, 0, 0, 0)
+        path.write_bytes(header + texel)
+        with self.assertRaises(ValueError):
+            extract(self.root)
+        (self.root / "source.wgsl").write_text("const HDR_ENABLED: bool = true;\n@group(0) @binding(8) var<storage,read> hdr_map: HdrMap;")
+        for bad in (header, header + texel[:-1], header + texel[:20] + struct.pack("<3I", 1, 0, 0)):
+            path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                extract(self.root)
+        path.write_bytes(header + texel)
+        result = extract(self.root)
+        self.assertIn("environment.bin", result["sha256"])
+        self.assertEqual(result["environment"]["binding"], 8)
+        self.assertAlmostEqual(result["environment"]["intensity"], 0.62)
+        path.unlink()
+        with self.assertRaises(ValueError):
+            extract(self.root)
+
     def test_bad_dispatch(self):
         for offset in (4, 12+576+24, len(self.raw)-4):
             damaged = self.raw.copy()

@@ -11,9 +11,28 @@ SETUP = r'''
         let sample = std::env::var("PENUMBRA_SAMPLE")?.parse::<u32>()?;
         let bounce = std::env::var("PENUMBRA_BOUNCE")?.parse::<u32>()?;
         if !root.is_absolute() || bounce >= depth || pixels == 0 || pixels > 1_000_000 || triangle_count > 262_144
-            || sample >= 16_777_216 || adaptive.is_some() || caustic_data.is_some() || texture_data.is_some() || hdr_data.is_some()
+            || sample >= 16_777_216 || adaptive.is_some() || caustic_data.is_some() || texture_data.is_some()
         {
-            return Err("unsupported capture envelope".into());
+            return Err(format!("unsupported capture envelope: pixels={pixels}, triangles={triangle_count}, sample={sample}, bounce={bounce}/{depth}, adaptive={}, caustics={}, textures={}, absolute={}",
+                adaptive.is_some(), caustic_data.is_some(), texture_data.is_some(), root.is_absolute()).into());
+        }
+        // A procedural sky is also a packed HDR table. Preserve its exact upload.
+        let hdr_binding = "@group(0) @binding(8) var<storage,read> hdr_map: HdrMap;";
+        if source.contains("const HDR_ENABLED: bool = true;") != hdr_data.is_some()
+            || source.contains(hdr_binding) != hdr_data.is_some()
+        {
+            return Err("unrecognized environment binding".into());
+        }
+        if let Some(data) = &hdr_data {
+            if data.len() < 64 || data.len() as u64 > binding_limit {
+                return Err("invalid environment capture size".into());
+            }
+            let width = u32::from_le_bytes(data[0..4].try_into()?);
+            let height = u32::from_le_bytes(data[4..8].try_into()?);
+            let count = u32::from_le_bytes(data[8..12].try_into()?);
+            if width.checked_mul(height) != Some(count) || data.len() as u64 != 32 + 32 * u64::from(count) {
+                return Err("invalid environment capture layout".into());
+            }
         }
         let staging_size = 4 + u64::from(pixels) * (4 + 144 + 144 + 32) + camera.len() as u64;
         if staging_size > device.limits().max_buffer_size
@@ -32,6 +51,9 @@ SETUP = r'''
         write("geometry.bin", &geo)?;
         write("nodes.bin", &node)?;
         write("lights.bin", &light_data)?;
+        if let Some(data) = &hdr_data {
+            write("environment.bin", data)?;
+        }
         write("source.wgsl", source.as_bytes())?;
         // Use exact numeric halves, never encode u32 sentinels as NaN floats.
         let source = std::borrow::Cow::<'_, str>::Owned(source.replace(mark, &format!("{mark}\n{}", r#"

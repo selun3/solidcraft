@@ -109,7 +109,7 @@ python3 -B "$probe/unpack_sidecar.py" "$OUT/dispatch"
 Use a new destination per zero-based sample and bounce. Start with bounce 0,
 then choose a nonempty secondary queue for optical cases. The probe requires
 one film, at most 1,000,000 pixels and 262,144 triangles, without adaptive,
-caustic, texture or HDR buffers. A second film or changed tile is unsupported.
+caustic or texture buffers. Sky gradients and HDR environments keep their packed lighting table at binding 8. A second film or changed tile is unsupported.
 A nonexistent ordinal produces no dispatch. Treat any render failure, image
 difference, invalid input, missing file or empty queue as unqualified. The
 staging allocation costs 324 bytes per pixel plus the uniform and four bytes.
@@ -128,6 +128,10 @@ The unpacker verifies queue bounds, uniqueness, slot tags and ordinal before
 writing the manifest. All binaries are little endian.
 
 * `geometry.bin`, `nodes.bin`, `lights.bin` contain the packed source uploads.
+  When HDR_ENABLED is true, bind the captured `environment.bin` as read-only
+  storage at binding 8. Procedural skies use this path too. The unpacker verifies
+  the shader declaration, table dimensions, transform, texels and alias bounds
+  and includes the table digest in the manifest.
   `camera.bin` is the effective camera including the optical table.
   `source.wgsl` is the final selected shader before adding capture writes.
   `probe.wgsl` is the diagnostic variant.
