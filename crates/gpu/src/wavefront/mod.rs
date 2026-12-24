@@ -1331,7 +1331,7 @@ fn optical_volume(
         let other_hi = bounded(other_bounds.max - target)?;
         let exact_mesh_gate = workload.exact_mesh_separation() && mesh && (other.transmission.is_none() || other.mesh.triangle_count() >= 13);
         let absorber_gate = workload.ideal_contact() && other.transmission.is_none();
-        let nested = recover
+        let nested = (recover || o.nested_media)
             && nested_box_material(b)
             && nested_box_material(other)
             && (nested_contains(lo, hi, other_lo, other_hi) || nested_contains(other_lo, other_hi, lo, hi));
@@ -1638,7 +1638,7 @@ fn prepare_scene_geometry(
                         }
                         glass.retain(|g| rejected.binary_search(&g.body).is_err());
                     }
-                } else if workload == Workload::TiledFinal && strict_mesh_containment() {
+                } else if workload == Workload::TiledFinal && (options.nested_media || strict_mesh_containment()) {
                     // Failure is fatal in strict mode. Only a proven relation
                     // may supply a parent, never the bounds test alone.
                     let (_, contains) =
@@ -2292,7 +2292,21 @@ impl ImageExecutor for Executor {
         if !self.gpu.available() {
             return Err(device_error("experimental Render v2 device is unavailable"));
         }
-        check_request(request, o)?;
+        if o.nested_media {
+            if self.workload != Workload::TiledFinal || self.gpu.recovers_scene() {
+                return Err(invalid("certified nested media requires strict tiled Penumbra"));
+            }
+            if scene.meshes.iter().any(|b| {
+                b.transmission.is_some() && !(nested_mesh_material(b) || nested_box_material(b))
+            }) {
+                return Err(scene_error("certified nested media requires polished closed meshes or boxes without scattering or transparent shadows"));
+            }
+            // Only the generic legacy-options gate consumes a copy. Geometry
+            // preparation below still receives the original certificate request.
+            check_request(request, JobOptions { nested_media: false, ..o })?;
+        } else {
+            check_request(request, o)?;
+        }
         if o.aging.active() && !self.supports_aging() {
             return Err(invalid("Penumbra aging is not yet qualified with brushed overrides or fixture caustics"));
         }

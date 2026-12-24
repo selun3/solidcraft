@@ -577,6 +577,29 @@ pub(super) struct Device {
     queue: wgpu::Queue,
 }
 impl Device {
+    /// Strict jobs share the existing physical device, queue and loss guard.
+    /// Keep mutable caches separate so a recovered layout cannot satisfy a proof.
+    pub(super) fn strict_view(&self) -> Self {
+        Self {
+            scene_recovery: false,
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            healthy: self.healthy.clone(),
+            info: self.info.clone(),
+            pipelines: PipelineCache::default(),
+            scanline_atlas: None,
+            scanline_geometry: None,
+            threaded_conversions: AtomicU64::new(0),
+            sparse_tail: self.sparse_tail,
+            tiled_final: self.tiled_final,
+            threaded_bvh: self.threaded_bvh,
+            importance_lights: self.importance_lights,
+            occlusion_hint: self.occlusion_hint,
+            light_tree: self.light_tree,
+            benchmark_panels: self.benchmark_panels.clone(),
+        }
+    }
+
     pub(super) fn open() -> Result<Self> {
         Self::open_with_storage_buffers(6)
     }

@@ -73,13 +73,15 @@ fn automatic_device(gpu: Device, light_tree: bool, recover: bool) -> Result<(Ima
     let gpu = Arc::new(if recover { gpu.with_scene_recovery() } else { gpu });
     let layout = Arc::new(LayoutCache::default());
     let whole = Executor { gpu: gpu.clone(), caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: Some((layout.clone(), true)) };
-    let host = ImageHost::with_executor(Arc::new(Automatic { whole, tiled: tiled_executor(gpu, layout.clone()) }))?;
+    let certified = recover.then(|| tiled_executor(Arc::new(gpu.strict_view()), Arc::new(LayoutCache::default())));
+    let host = ImageHost::with_executor(Arc::new(Automatic { whole, tiled: tiled_executor(gpu, layout.clone()), certified }))?;
     Ok((host, layout))
 }
 
 struct Automatic {
     whole: Executor,
     tiled: film::TiledExecutor,
+    certified: Option<film::TiledExecutor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +111,15 @@ fn needs_tiled_shell(faces: usize) -> bool {
 }
 
 impl Automatic {
+    fn tiled_for(&self, options: JobOptions) -> &film::TiledExecutor {
+        if options.nested_media { self.certified.as_ref().unwrap_or(&self.tiled) } else { &self.tiled }
+    }
+
     fn plan(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<(Film, Admission)> {
+        // An explicit certificate rules out sheet fallback, even in the desktop host.
+        if options.nested_media {
+            return self.tiled_for(options).admit(scene, request, options).map(|admission| (Film::Tiled, admission));
+        }
         if options.denoise {
             return self.tiled.admit(scene, request, options).map(|admission| (Film::Tiled, admission));
         }
@@ -165,6 +175,9 @@ impl ImageExecutor for Automatic {
     fn supports_glass_models(&self) -> bool {
         true
     }
+    fn supports_nested_media(&self) -> bool {
+        true
+    }
     fn supports_subsurface(&self) -> bool {
         true
     }
@@ -190,7 +203,7 @@ impl ImageExecutor for Automatic {
         cancel.check()?;
         match self.plan(scene, request, options)?.0 {
             Film::Whole => self.whole.validate_prepared(scene, request, options, cancel),
-            Film::Tiled => self.tiled.validate_prepared(scene, request, options, cancel),
+            Film::Tiled => self.tiled_for(options).validate_prepared(scene, request, options, cancel),
         }
     }
     fn begin(&self, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
@@ -200,7 +213,7 @@ impl ImageExecutor for Automatic {
         log::info!("engine=Penumbra executor={EXECUTOR_ID} gpu={:?} backend={:?} layout={layout:?} traversal=compute-bvh", info.name, info.backend);
         match layout {
             Film::Whole => self.whole.begin(scene, request, options, cancel),
-            Film::Tiled => self.tiled.begin_progressive(scene, request, options, cancel),
+            Film::Tiled => self.tiled_for(options).begin_progressive(scene, request, options, cancel),
         }
     }
 }
