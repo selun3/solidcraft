@@ -218,3 +218,57 @@ The frozen full-frame executable SHA-256 was
 - [Merrill & Garland, Single-pass Parallel Prefix Scan with Decoupled Look-back (2016)](https://research.nvidia.com/publication/2016-03_single-pass-parallel-prefix-scan-decoupled-look-back) describes scan-based compaction. Q used atomic reservation.
 - [AMD GPUOpen, Occupancy explained](https://gpuopen.com/learn/occupancy-explained/) distinguishes theoretical limits from measured occupancy.
 - [Shewchuk, Adaptive Precision Floating-Point Arithmetic and Fast Robust Predicates for Computational Geometry (1997)](https://www.cs.cmu.edu/~quake/robust.html) motivates certifying a sign before deciding. The paper does not establish correctness of these WGSL implementations.
+
+## Indirect pair queue with current wavefront records
+
+The archived pilot's interval and exact functions match the corresponding
+blocks in bounded.wgsl byte for byte. This experiment uses the normalized
+filter and the exact dyadic fallback. It packs oracle inputs into the current
+Triangle and Ray layouts, including the low-origin flag. It never imports
+the pilot's receiver tags into production geometry. Candidate discovery,
+material ownership, tie policy, shading and full-frame rendering remain
+outside the test.
+
+A resolves ambiguous pairs inline. B atomically reserves one slot per
+ambiguous pair, copies the group count to an indirect dispatch buffer and
+resolves only the queued indices. Capacity is the full input length. A
+completion bit distinguishes unwritten slots from genuine zero answers.
+Both paths check every order against the independent CPU oracle and each
+other, including a zero dispatch and a partial final group.
+
+Run the existing oracle and use the same Cargo dependencies as above. In
+the temporary package replace the copy of native.rs with a binary target
+pointing to the original queue.rs so its include paths stay relative to
+the checkout. From this documentation directory, with d set to the
+temporary package containing queries.bin and expected.bin, run
+
+~~~bash
+printf '\n[[bin]]\nname="pair-queue"\npath="%s/queue.rs"\n' "$PWD" >> "$d/Cargo.toml"
+(cd "$d" && cargo run --release --bin pair-queue -- software)
+# Only under an exclusive reservation on the specified Radeon
+(cd "$d" && for i in 1 2 3 4; do cargo run --release --bin pair-queue -- radeon > "$i.txt" || exit 1; done)
+python3 queue_report.py "$d"/[1234].txt
+~~~
+
+The recorded runs used rustc 1.99.1 with opt-level 1 and cached wgpu
+dependencies. Timings are host microseconds from queue reset through
+readback, excluding pipeline creation, input packing, buffer allocation
+and CPU checking. Each process warms both paths before ABBA and BAAB.
+The archived logs omit machine identifiers. Recompute with
+`python3 queue_report.py queue-results/*.txt`.
+
+| Input | Deferred / total | Inline median µs | Indirect median µs | Indirect wins / 8 blocks |
+|---|---:|---:|---:|---:|
+| Original | 2471 / 4608 | 2155.5 | 2024 | 5 |
+| No deferred | 0 / 4608 | 112 | 122 | 0 |
+| All deferred | 4608 / 4608 | 2115 | 2188.5 | 5 |
+| Sparse | 72 / 4608 | 545 | 610.5 | 0 |
+| Partial group | 65 / 65 | 580 | 662.5 | 1 |
+| Wide sparse | 1152 / 73728 | 1687 | 595.5 | 8 |
+| Wide clustered | 1152 / 73728 | 683.5 | 729.5 | 0 |
+| Repeated original | 39536 / 73728 | 4306 | 4020 | 8 |
+
+Wide sparse and clustered reuse identical ordered lists of easy and hard
+pairs. Only the interleaving changes. Density alone cannot justify a
+routing decision. The next measurement needs authentic candidate streams,
+including the cost of obtaining them. No product speedup is inferred.
