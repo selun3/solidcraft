@@ -348,6 +348,12 @@ pub struct ImageWorkPreview {
 
 /// One bounded quantum of image work. Implementations check cancellation between quanta.
 pub trait ImageWork: Send {
+    /// Optional, non-waiting observation of the device queue before native
+    /// task teardown. None means unavailable, never evidence of completion.
+    fn diagnostic_queue_empty(&self) -> Option<bool> {
+        None
+    }
+
     /// Bounded guide counts on the internal trace grid.
     fn denoise_diagnostics(&self) -> Option<DenoiseDiagnostics> {
         None

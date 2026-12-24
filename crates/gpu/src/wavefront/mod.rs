@@ -2747,6 +2747,10 @@ fn encode_png(request: &ImageRequest, options: JobOptions, linear: &[[f32; 4]], 
     PngTask::new(request, rgba, cancel.clone())
 }
 impl ImageWork for Work {
+    fn diagnostic_queue_empty(&self) -> Option<bool> {
+        self.run.as_ref()?.diagnostic_queue_empty()
+    }
+
     fn take_preview(&mut self) -> Option<ImageWorkPreview> {
         self.preview.take()
     }

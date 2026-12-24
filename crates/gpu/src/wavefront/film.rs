@@ -1005,6 +1005,10 @@ impl TiledWork {
     }
 }
 impl ImageWork for TiledWork {
+    fn diagnostic_queue_empty(&self) -> Option<bool> {
+        self.run.as_ref()?.diagnostic_queue_empty()
+    }
+
     fn take_preview(&mut self) -> Option<ImageWorkPreview> {
         self.preview.take()
     }
