@@ -107,7 +107,39 @@ No weighting of these four regions was used to infer full-frame savings.
 
 A future selector could compare stratified samples including setup, require
 repeatable savings and hold the choice stable while the geometry and material
-classification stay fixed. No selector has been validated here.
+classification stay fixed. The offline screening below tests a conservative decision rule on the
+synthetic receipts. Runtime selection remains unvalidated.
+
+## Offline screening of the synthetic receipts
+
+From this directory run `python3 -B -m unittest -v test_selector` and
+`python3 -B selector.py`. Neither command starts a renderer. The inputs are
+the existing synthetic runs in results.json. Private-scene rows are excluded.
+The tool reports one fixed choice per suite across its views. A candidate
+only merits another experiment. Nothing switches the renderer.
+
+The selector checks the recorded EXR hashes across A1/R1, A2/R2, diagnostics
+and forced overflow for each view. It rejects missing views and invalid
+timings, verifies per-bounce counts, and ignores mark density for selection.
+For each launch order separately it requires over 5% savings in both summed
+render time and summed GPU time, with no view losing over 5% on either metric.
+These thresholds are screening heuristics. The three pilot drivers start
+the render timer before prepare_submission, so adding prepare again would
+double count it. GPU milliseconds are assessed separately from render seconds.
+The percentages below are 100 × (1 − R/A) from the historical measurements.
+
+| Synthetic suite | Views | Render saving, orders 1 / 2 | GPU saving, orders 1 / 2 | Choice |
+|---|---:|---:|---:|---|
+| Mesh c | 9 | −3.61% / −4.18% | −3.05% / −6.81% | Control |
+| Overlap o | 2 | −4.29% / −4.04% | −4.52% / −4.93% | Control |
+| Contact t | 1 | −3.11% / −4.68% | +14.42% / −24.51% | Control |
+
+The positive unit test uses fabricated timings. Two historical orders give
+no confidence interval or current-build speed estimate. At b9af917314d9
+the pilot's mixed_compare and retained_crossing.rs are absent. A port needs
+an exact comparator and replay of the original ray before shading, including
+the recovery path, followed by new image and timing qualification. The
+current floating-point tie handling cannot substitute for that comparator.
 
 ## Reproduce the portable checks
 
