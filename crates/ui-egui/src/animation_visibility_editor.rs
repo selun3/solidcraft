@@ -25,7 +25,8 @@ impl State {
 
     pub(super) fn label(&self, app: &SolveApp) -> String {
         let name = app.session.occurrence_placement(&self.path).map(|p| p.name).unwrap_or_default();
-        format!("{name} {:?}", self.path)
+        let route = self.path.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(" › ");
+        if name.is_empty() { route } else { format!("{name} {route}") }
     }
 
     pub(super) fn controls(
@@ -45,7 +46,8 @@ impl State {
         }
         let label = self.label(app);
         let mut next = None;
-        let menu = ui_kit::bounded_dropdown_menu(ui, "animation:visibility:menu", &label, ui.available_width(), |ui| {
+        let width = ui.available_width();
+        let menu = ui_kit::bounded_dropdown_menu(ui, "animation:visibility:menu", &label, width, |ui| {
             egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
                 let parent = &self.path[..self.path.len() - 1];
                 if !parent.is_empty() && ui_kit::list_picker(ui, "animation:visibility:up", "↑", false).clicked() {
