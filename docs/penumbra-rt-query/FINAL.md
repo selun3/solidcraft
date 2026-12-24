@@ -61,3 +61,34 @@ remains healthy. A device failure must still be reported. Keep analytical
 checks, contact tests, new camera angles and animation sequences in the
 qualification set. An exact finite gallery does not prove equivalence for
 all meshes or portable performance across drivers.
+
+## Check an exported camera move
+
+For a short orbit, export the same full study in both desktop runs. Save
+the JSON result of `motion.list` for each run with only that study present.
+Use the same document, camera track, export settings and FFmpeg version.
+Confirm the routes separately in the application logs. Keep the clips,
+study files and logs private. After export this comparison needs only
+Python 3.11+, FFmpeg and ffprobe on the CPU.
+
+~~~bash
+python3 -B "$tools/compare_video.py" --baseline "$A/movie.mp4" --probe "$B/movie.mp4" \
+  --baseline-study "$A/study.json" --probe-study "$B/study.json" \
+  --width 1280 --height 720 --frames 6 --fps 24
+(cd "$tools" && python3 -B -m unittest discover -s tests -p test_compare_video.py)
+~~~
+
+The script checks normalized study JSON, full length, H.264 yuv420p,
+dimensions, frame rate and presentation times. Use a continuously moving
+shot with distinct frames. Any repeated decoded frame disqualifies this
+fixture, including intentional holds. Exit 0 means exact decoded RGB24,
+1 means pixel drift and 2 means invalid evidence. Frame numbers start at
+zero. Each differing pixel counts once per frame. The peak is the largest
+absolute channel difference on a 0–255 scale. SHA-256 values cover each
+MP4, each decoded frame and the normalized study. Container bytes may
+differ with identical RGB. Captions are outside this check.
+
+H.264 is lossy and predicts across frames. Encoding can hide small changes
+or propagate them into later frames. Investigate disagreements using
+pre-encode images. This comparison alone cannot establish the traversal
+route, confirm the source document, or prove equality of linear radiance.
