@@ -380,7 +380,7 @@ fn validate_footprint(channels: &[Channel]) -> bool {
     !channels.is_empty() && channels.len() <= MAX_STORED_FOOTPRINT && channels.iter().all(valid_channel)
 }
 
-fn move_clip(clip: ClipPlacement, to: f64) -> Result<ClipPlacement, EditRefusal> {
+pub(crate) fn move_clip(clip: ClipPlacement, to: f64) -> Result<ClipPlacement, EditRefusal> {
     let delta = to - clip.visible.start;
     let shift = |v: f64| {
         let shifted = v + delta;

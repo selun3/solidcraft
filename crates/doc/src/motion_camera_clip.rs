@@ -119,6 +119,32 @@ impl CameraClips {
         Ok(out)
     }
 
+    /// Reuse the same source and exact time mapping, including trims and holds.
+    /// The inspector also calls this to check availability without cloning keys.
+    pub fn duplicate_placement(&self, steps: u32, id: u64, at: f64) -> Result<ClipPlacement, &'static str> {
+        if self.clips.len() >= MAX_CLIPS || self.next == u64::MAX {
+            return Err("camera clip capacity exhausted");
+        }
+        let original = self.clips.iter().find(|c| c.id == id).ok_or("camera clip no longer exists")?;
+        let mut copy = crate::motion_preset_plan::move_clip(*original, at).map_err(|_| "cannot shift camera clip exactly")?;
+        if copy.visible.end > f64::from(steps) || self.clips.iter().any(|c| copy.visible.start < c.visible.end && c.visible.start < copy.visible.end)
+        {
+            return Err("duplicate exceeds the study or overlaps a camera clip");
+        }
+        copy.id = self.next;
+        Ok(copy)
+    }
+
+    pub fn duplicate(&self, steps: u32, id: u64, at: f64) -> Result<Self, &'static str> {
+        self.validate(steps)?;
+        let copy = self.duplicate_placement(steps, id, at)?;
+        let mut out = self.clone();
+        out.clips.push(copy);
+        out.next += 1;
+        out.validate(steps)?;
+        Ok(out)
+    }
+
     pub fn remove(&self, steps: u32, id: u64) -> Result<Self, &'static str> {
         let mut out = self.clone();
         let before = out.clips.len();
@@ -168,6 +194,26 @@ mod tests {
                 StudyCameraKey { at: 0.45, camera: other, easing: StudyEasing::Linear, name: String::new() },
                 StudyCameraKey { at: 1.0, camera: start, easing: StudyEasing::Linear, name: String::new() },
             ],
+        }
+    }
+
+    #[test]
+    fn duplicate_shares_source_preserves_trim_and_hold_and_rejects_conflicts() {
+        let film = CameraClips::empty(14).insert(24, 4.25, start()).unwrap();
+        let owner = Owner { document: 1, study: 14, revision: 3 };
+        let id = film.clips[0].id;
+        let film = film.edit(24, owner, id, edit::Change::Trim { start: 5.25, end: 13.0 }).unwrap();
+        for at in [5.25, 12.99, 17.0, f64::NAN] {
+            assert!(film.duplicate(24, id, at).is_err());
+        }
+        assert!(film.duplicate(24, id + 1, 13.0).is_err());
+        let copied = film.duplicate(24, id, 13.0).unwrap();
+        assert_eq!(copied.sources, film.sources);
+        assert_eq!(copied.clips[0], film.clips[0]);
+        assert_eq!(copied.clips[1].id, film.next);
+        let remaining = copied.remove(24, id).unwrap();
+        for offset in [0.0, 3.5, 7.5, 7.75] {
+            assert_eq!(remaining.camera_at(13.0 + offset), film.camera_at(5.25 + offset));
         }
     }
 

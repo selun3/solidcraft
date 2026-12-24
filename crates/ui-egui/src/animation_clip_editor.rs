@@ -212,6 +212,15 @@ impl State {
             if cut.clicked() {
                 result = Some(Self::packet(app, study, json!({"op":"cut","clip":clip.id,"at":cursor})));
             }
+            let duplicate = ui_kit::text_button(
+                ui,
+                tr!(app, "animation.selection.duplicate_at_cursor"),
+                enabled && film.duplicate_placement(study.steps, clip.id, cursor).is_ok(),
+            );
+            crate::scenario::publish_target("animation:clip:duplicate", duplicate.rect);
+            if duplicate.clicked() {
+                result = Some(Self::packet(app, study, json!({"op":"duplicate","clip":clip.id,"at":cursor})));
+            }
             let delete = ui_kit::text_button(ui, tr!(app, "ui.delete"), enabled);
             crate::scenario::publish_target("animation:clip:delete", delete.rect);
             if delete.clicked() {
