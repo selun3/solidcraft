@@ -567,6 +567,19 @@ pub enum CameraClipOperation {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct LightKeySchema {
+    pub step: f64,
+    pub intensity: f64,
+    pub azimuth: f64,
+    pub elevation: f64,
+}
+
+fn present_lights<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::study_light::LightKey>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StudyMarkerSchema {
     #[serde(default)]
     pub caption_duration: Option<f64>,
@@ -699,6 +712,9 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_camera_clip", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CameraClipEdit")]
     pub camera_clip: Option<CameraClipEdit>,
+    #[serde(default, deserialize_with = "present_lights", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<LightKeySchema>")]
+    pub light_keys: Option<Vec<solidcraft_doc::study_light::LightKey>>,
     #[serde(default, deserialize_with = "present_markers", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<StudyMarkerSchema>")]
     pub markers: Option<Vec<solidcraft_doc::motion::StudyMarker>>,
@@ -1161,6 +1177,9 @@ pub struct MotionStudyInfo {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<StudyMarkerSchema>")]
     pub markers: Vec<solidcraft_doc::motion::StudyMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<LightKeySchema>")]
+    pub light_keys: Vec<solidcraft_doc::study_light::LightKey>,
 }
 
 /// One step-keyed configuration switch of a motion study.

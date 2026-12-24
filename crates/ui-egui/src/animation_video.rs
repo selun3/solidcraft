@@ -580,6 +580,23 @@ fn caption_track(study: &solidcraft_engine::doc::motion::MotionStudy, span: Expo
     (!track.is_empty()).then(|| format!("WEBVTT\n\n{track}"))
 }
 
+// Rebuild the rig from the immutable shot for every pose. In particular,
+// a second camera during a dissolve must not append the same light twice.
+fn frame_lighting(base: &GpuJob, key: solidcraft_engine::doc::study_light::LightKey) -> Result<Value> {
+    use solidcraft_engine::render::job::{DirectionalLightOptions, DirectionalLights};
+    let mut rig = base.lighting.unwrap_or_default();
+    let mut lights: Vec<_> = rig.directional_lights.iter().copied().collect();
+    if base.lighting.is_none() && base.environment.is_none() && base.hdr.is_none() {
+        // Match wavefront::lighting's implicit setup when moving to explicit lights.
+        rig.environment = [0.08; 3];
+        lights.push(DirectionalLightOptions { direction: [0., 0.6, 0.8], color: [1.; 3], intensity: 1.4 });
+    }
+    lights.push(DirectionalLightOptions { direction: key.direction(), color: [1.; 3], intensity: key.intensity });
+    rig.directional_lights = DirectionalLights::new(&lights).map_err(|e| e.to_string())?;
+    rig.validate().map_err(|e| e.to_string())?;
+    serde_json::to_value(rig).map_err(|e| e.to_string())
+}
+
 fn encode(
     source: &mut solidcraft_engine::Session,
     motion: &Value,
@@ -592,11 +609,19 @@ fn encode(
     let frames = span.output_frames();
     validate(path, options.size, frames)?;
     let mut request = plan(source, options, camera)?;
-    let camera_study = motion.get("study").and_then(|id| source.doc.assembly.studies.iter().find(|study| id.as_u64() == Some(study.id))).cloned();
+    let camera_study = source.animation_study(motion).map_err(|e| e.to_string())?.cloned();
     let fixed_camera = request["settings"]["camera"].clone();
     if options.environment.is_some() {
         fit_studio_ground(source, motion, span, &mut request, control)?;
     }
+    let animated = if let Some(study) = camera_study.as_ref().filter(|s| !s.light_keys.is_empty()) {
+        let base: GpuJob = serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| e.to_string())?;
+        // Reject a full rig before starting the encoder.
+        frame_lighting(&base, study.light_keys[0])?;
+        Some((study, base))
+    } else {
+        None
+    };
     let workspace = Workspace::new(path.parent().ok_or("Missing video destination directory.")?)?;
     let output = workspace.0.join("movie.mp4");
     let log_path = workspace.0.join("encoder.log");
@@ -657,6 +682,11 @@ fn encode(
             let fade = camera_study.as_ref().and_then(|study| study.camera_clips.as_ref()?.crossfade_at(fraction * f64::from(study.steps)));
             let incoming = camera_study.as_ref().and_then(|study| study.camera_at(fraction));
             let fail = |e: String| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1));
+            if let Some((study, base)) = &animated {
+                let key = solidcraft_engine::doc::study_light::sample(&study.light_keys, fraction * f64::from(study.steps))
+                    .ok_or_else(|| fail("Missing animation light sample".into()))?;
+                request["settings"]["job"]["options"]["lighting"] = frame_lighting(base, key).map_err(fail)?;
+            }
             let render = |request: &mut Value, camera: Option<solidcraft_viewport::Camera>, progress| {
                 request["settings"]["camera"] = match camera {
                     Some(camera) => serde_json::to_value(camera).map_err(|e| e.to_string())?,
@@ -809,6 +839,59 @@ mod tests {
         assert!(decoded.status.success());
         let text = String::from_utf8(decoded.stdout).unwrap();
         assert!(text.contains("00:00:00,000 --> 00:00:00,125") && text.contains("Girar 45°") && !text.contains("Bookmark"), "{text}");
+    }
+
+    #[test]
+    fn study_light_preserves_base_rig_and_refuses_overflow() {
+        use solidcraft_engine::doc::study_light::LightKey;
+        let key = LightKey { step: 4., intensity: 5., azimuth: 90., elevation: 0. };
+        let mut job = GpuJob::default();
+        job.lighting = None;
+        let lit = frame_lighting(&job, key).unwrap();
+        assert_eq!(lit["directional_lights"].as_array().unwrap().len(), 2);
+        assert_eq!(lit["directional_lights"][1]["direction"][1], 1.);
+        assert_eq!(lit["directional_lights"][1]["intensity"], 5.);
+        assert!(job.lighting.is_none());
+        let mut full = lit.clone();
+        full["directional_lights"] = json!(vec![lit["directional_lights"][0].clone(); 8]);
+        job.lighting = Some(serde_json::from_value(full).unwrap());
+        assert!(frame_lighting(&job, key).is_err());
+    }
+
+    #[test]
+    #[ignore = "native Penumbra and FFmpeg integration"]
+    fn native_study_light_trim_uses_absolute_time() {
+        let (mut source, motion, camera, mut options) = swinging_studio_fixture();
+        options.environment = None;
+        let id = source.doc.assembly.studies[0].id;
+        let keys = json!([
+            {"step":0,"intensity":0,"azimuth":45,"elevation":80},
+            {"step":8,"intensity":12,"azimuth":45,"elevation":80}
+        ]);
+        command(&mut source, "motion.study", &json!({"study":id,"light_keys":keys})).unwrap();
+        source.register_render_job_host(crate::render_workspace::animation_video_new_host().unwrap()).unwrap();
+        let doc = source.doc.clone();
+        let output = Workspace::new(&std::env::temp_dir()).unwrap();
+        let render = |name: &str, motion: &Value, start: usize| {
+            let path = output.0.join(name);
+            let span = ExportSpan::new(16, Some(start..start + 1)).unwrap();
+            encode(&mut source.scratch(), motion, &path, span, &options, camera, &JobControl::default()).unwrap();
+            let decoded = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(path)
+                .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(decoded.status.success());
+            assert_eq!(decoded.stdout.len(), 160 * 90 * 3);
+            decoded.stdout
+        };
+        // The hinge holds its pose through step four. Only light changes.
+        let first = render("start.mp4", &motion, 0);
+        let lit = render("lit.mp4", &json!({"study":id}), 4);
+        assert_eq!(lit, render("repeat.mp4", &motion, 4));
+        assert!(lit.iter().zip(&first).filter(|(a, b)| a.abs_diff(**b) > 5).count() > 100);
+        assert_eq!(doc, source.doc);
     }
 
     fn swinging_studio_fixture() -> (solidcraft_engine::Session, Value, solidcraft_viewport::Camera, Options) {

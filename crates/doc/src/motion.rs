@@ -442,6 +442,8 @@ pub struct MotionStudy {
     pub camera_keys: Vec<crate::study_camera::StudyCameraKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_clips: Option<crate::motion_camera_clip::CameraClips>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light_keys: Vec<crate::study_light::LightKey>,
     /// Presentation-only, never applied to the design's original placements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explode: Option<StudyExplode>,
@@ -509,6 +511,7 @@ impl MotionStudy {
             }
             track.validate(self.steps)?;
         }
+        crate::study_light::validate(&self.light_keys, self.steps)?;
         validate_markers(self.steps, &self.markers)
     }
 
@@ -704,6 +707,7 @@ mod tests {
         doc.assembly.studies.push(MotionStudy {
             camera_keys: Vec::new(),
             explode: None,
+            light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),
             id: 1,
@@ -738,6 +742,7 @@ mod tests {
         let study = MotionStudy {
             camera_keys: Vec::new(),
             explode: None,
+            light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),
             id: 2,

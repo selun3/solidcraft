@@ -164,3 +164,24 @@ adds a full revolution around the inspection target while the joint moves out
 and back. At half time the joint reaches its peak and the camera faces the
 opposite side. The two tracks remain independently editable. One undo removes
 both. Existing camera keys or an overlapping camera clip hide the orbit choice.
+
+### Animated directional light
+
+In Animation, choose Edit, open the Camera keys menu and select Lights.
+At the playhead, set intensity (0–64), world azimuth and elevation, then
+Apply. Add a second key at another time. Click a diamond on the Lights lane
+to edit or delete it. Moving the playhead discards an unapplied draft.
+
+The track adds one white directional light to Penumbra MP4. Positive Z is
+up. Zero azimuth points toward +X and 90 degrees toward +Y. Elevation is
+measured from the XY plane. Angles interpolate without wrapping, so 0 to
+360 authors a complete revolution. Values hold before and after the keys.
+The CAD monitor reports the sampled values for the displayed pose. The
+lighting itself is evaluated in Penumbra. Both cameras in a dissolve share
+the same absolute sample, including when In or Out cuts into the shot.
+
+A full directional rig cannot accept another light. Remove one source or
+choose a different shot. No key changes the saved still setup. The study
+command accepts light_keys as an ordered array of step, intensity, azimuth
+and elevation objects. Omitting it preserves the track. An empty array
+removes the light. Legacy studies omit the field until a key is added.

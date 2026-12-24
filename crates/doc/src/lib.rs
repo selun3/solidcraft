@@ -143,6 +143,7 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_sections;
 pub mod study_camera;
+pub mod study_light;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;
