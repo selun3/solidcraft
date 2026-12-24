@@ -237,3 +237,32 @@ errors at 7/14/96 mm were 0.0008495 / 0.0009020 / 0.0007798.
 Native and CLI PNGs matched exactly at each radius. This tests integrated
 radiance in a regime requiring TIR, not arbitrary critical-angle
 transitions or the correctness of each individual transport event.
+
+### Critical-angle transition (#18)
+
+Repeat the guide procedure with a 28×28×40 mm square prism, index 1.15.
+Use angles 0.53, 0.59, 0.604, 0.62 and 0.68 radians from the top normal.
+Use a fresh directory per angle.
+
+```sh
+python -B prism.py generate 0.604 "$CLI" critical
+"$CLI" render critical/nested.sc --setup 'Optics | Penumbra' --out "$PWD/critical/cli.png" --timeout 150
+# Select the same shot in the desktop app. Render Final, export PNG and EXR.
+cmp critical/cli.png critical/desktop.png
+python -B prism.py check 0.604 critical/desktop.exr
+python -B -m unittest discover
+```
+
+For the central ray the transverse direction cosine in the glass is
+sin(angle)/1.15. The side wall starts transmitting when this exceeds
+sqrt(1−1/1.15²), at an external camera angle of 0.60394113 radians.
+The central crop spans the transition. The reference integrates 8×8
+subpixels per pixel, traces successive planar intersections, weights
+white-environment exits by Fresnel transmission and Beer attenuation,
+and follows the reflected branch through 14 internal encounters.
+
+On #83, RX 9070 XT, 512 spp, 64×64, maximum absolute linear channel
+mean errors in the central 16×16 were 0.000149, 0.000096, 0.000029,
+0.000150 and 0.000173 respectively (gate 0.005). All five native
+PNGs matched the CLI. This covers planar transitions, independently
+of #81's curved wall tests away from the critical angle.
