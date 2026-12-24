@@ -20,8 +20,14 @@ fn main() {
     let (d, q) = pollster::block_on(ad.request_device(&Default::default())).unwrap();
     let queries = std::fs::read("queries.bin").unwrap();
     let expected = std::fs::read("expected.bin").unwrap();
-    assert_eq!(queries.len(), 663552);
-    assert_eq!(expected.len(), 18432);
+    let capture = std::env::var_os("PAIR_REPLAY_CAPTURE").is_some();
+    let n = queries.len() / 144;
+    assert!((1..=73728).contains(&n));
+    assert_eq!(queries.len(), n * 144);
+    assert_eq!(expected.len(), n * 4);
+    if !capture {
+        assert_eq!(n, 4608);
+    }
     // Repack each oracle row (nine padded vec3s) into two 144-byte
     // Triangle records and one 144-byte Ray. Poison unused components.
     let mut records = Vec::new();
@@ -60,8 +66,13 @@ fn main() {
     let resolve = pipeline("resolve");
     let mut certified = Vec::new();
     let mut deferred = Vec::new();
-    let all: Vec<usize> = (0..4608).collect();
+    let all: Vec<usize> = (0..n).collect();
     for case in ["original", "empty", "full", "sparse", "tail", "wide_sparse", "wide_cluster", "wide_mixed"] {
+        // Preserve recorded pixel order, including batches with zero
+        // unresolved rows. Synthetic distributions require the fixture.
+        if capture && case != "original" {
+            break;
+        }
         let indices: Vec<usize> = match case {
             "original" => all.clone(),
             "empty" => certified.iter().copied().cycle().take(all.len()).collect(),
@@ -157,6 +168,7 @@ fn main() {
                 assert_eq!(word(&header[12..]), count);
             }
             match case {
+                "original" if capture => assert!(count as usize <= n),
                 "original" => assert!(count > 72 && count < 4608),
                 "empty" => assert_eq!(count, 0),
                 "full" => assert_eq!(count, 4608),
