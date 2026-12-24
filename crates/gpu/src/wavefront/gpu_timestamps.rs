@@ -3,7 +3,7 @@
 //! registered before the existing last-submission wait.
 use super::Result;
 
-const MAX_DEPTH: u32 = 16;
+const MAX_DEPTH: u32 = solidcraft_render::job::MAX_PATH_DEPTH as u32;
 const MAX_BATCH: u32 = 4;
 const RESOLVE_ALIGNMENT: u64 = 256;
 pub(super) const RESERVE_BYTES: u64 = 64 * 1024;
@@ -85,11 +85,17 @@ impl QueueTiming {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct SampleTiming {
     stages: [f64; 5],
     bounces: [[f64; 3]; MAX_DEPTH as usize],
     span: f64,
+}
+
+impl Default for SampleTiming {
+    fn default() -> Self {
+        Self { stages: [0.0; 5], bounces: [[0.0; 3]; MAX_DEPTH as usize], span: 0.0 }
+    }
 }
 
 impl SampleTiming {
