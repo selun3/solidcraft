@@ -1489,7 +1489,16 @@ fn draw_monitor(
             Some(study.camera_at(key.index as f64 / key.last.max(1) as f64).unwrap_or_else(|| state.export.output_base_camera(app)))
         })
         .flatten();
-    head.add(egui::Label::new(tr!(app, "Preview")).truncate());
+    let fade = review_camera.and_then(|_| {
+        let study = authored?;
+        let key = state.shown.as_ref()?.0;
+        study.camera_clips.as_ref()?.crossfade_at(key.index as f64 / key.last.max(1) as f64 * f64::from(study.steps))
+    });
+    let preview = match fade {
+        Some((_, mix)) => format!("MP4 · {} {:.0}%", tr!(app, "animation.clips.crossfade"), mix * 100.0),
+        None => tr!(app, "Preview").to_string(),
+    };
+    head.add(egui::Label::new(preview).truncate());
     crate::shell::register_panel(app, "animation:monitor:header", Some(header));
     let footer_h = t.control_height.min((inner.bottom() - header.bottom()).max(0.0));
     let picture = egui::Rect::from_min_max(egui::pos2(inner.left(), header.bottom()), egui::pos2(inner.right(), inner.bottom() - footer_h));

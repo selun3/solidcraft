@@ -1309,6 +1309,8 @@ fn edit_camera_clip(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Resu
         CameraClipOperation::Trim { clip, start, end } => data.edit(before.steps, owner, clip, Change::Trim { start, end }),
         CameraClipOperation::Move { clip, start } => data.edit(before.steps, owner, clip, Change::Move { start }),
         CameraClipOperation::Cut { clip, at } => data.edit(before.steps, owner, clip, Change::Cut { at }),
+        CameraClipOperation::Crossfade { left, right, duration } => data.set_crossfade(before.steps, left, right, Some(duration)),
+        CameraClipOperation::RemoveCrossfade { left, right } => data.set_crossfade(before.steps, left, right, None),
         CameraClipOperation::Duplicate { clip, at } => data.duplicate(before.steps, clip, at),
         CameraClipOperation::Delete { clip } => data.remove(before.steps, clip),
         CameraClipOperation::ConvertKeys => {

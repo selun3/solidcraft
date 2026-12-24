@@ -546,6 +546,15 @@ pub enum CameraClipOperation {
         clip: u64,
         at: f64,
     },
+    Crossfade {
+        left: u64,
+        right: u64,
+        duration: f64,
+    },
+    RemoveCrossfade {
+        left: u64,
+        right: u64,
+    },
     Duplicate {
         clip: u64,
         at: f64,
