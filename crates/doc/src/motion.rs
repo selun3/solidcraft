@@ -452,6 +452,9 @@ pub struct MotionStudy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StudyMarker {
+    /// Optional display length in study ticks. Plain bookmarks stay invisible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_duration: Option<f64>,
     pub step: f64,
     pub name: String,
 }
@@ -469,9 +472,27 @@ pub fn validate_markers(steps: u32, markers: &[StudyMarker]) -> Result<(), &'sta
     {
         return Err("markers require sorted distinct valid steps and names");
     }
+    let mut previous_end = 0.0;
+    for marker in markers {
+        if let Some(duration) = marker.caption_duration {
+            let end = marker.step + duration;
+            if marker.step < previous_end || !(duration >= 1.0 && end <= f64::from(steps)) {
+                return Err("captions must last at least one frame, stay inside the study and never overlap");
+            }
+            previous_end = end;
+        }
+    }
     Ok(())
 }
 impl MotionStudy {
+    /// Use the same absolute pose time for preview and trimmed video export.
+    pub fn caption_at(&self, fraction: f64) -> Option<&StudyMarker> {
+        let tick = fraction * f64::from(self.steps);
+        let before = self.markers.partition_point(|m| m.step <= tick);
+        let marker = self.markers[..before].iter().rev().find(|m| m.caption_duration.is_some())?;
+        (tick < marker.step + marker.caption_duration?).then_some(marker)
+    }
+
     pub fn has_camera_track(&self) -> bool {
         !self.camera_keys.is_empty() || self.camera_clips.as_ref().is_some_and(|film| !film.clips.is_empty())
     }

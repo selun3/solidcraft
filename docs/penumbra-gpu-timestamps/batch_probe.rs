@@ -131,23 +131,40 @@ fn main() -> R<()> {
     let open = Instant::now();
     let host = wavefront::tiled_final_host()?;
     println!("open,{}", open.elapsed().as_secs_f64());
+    let schedule = std::env::var("PENUMBRA_PIPELINE_PROBE").ok();
+    let (width, height, samples, groups, views) = match schedule.as_deref() {
+        None => (1920, 540, 8, 2, 2),
+        Some("alternating") => (320, 180, 2, 12, 1),
+        Some("grouped") => (320, 180, 2, 2, 6),
+        Some(_) => return Err("unknown pipeline probe schedule".into()),
+    };
     let options = JobOptions {
-        samples: 8,
+        samples,
         max_depth: 8,
         seed: 37,
         linear_exr: true,
         supersampling: 1,
         ..Default::default()
     };
-    for (k, kind) in ["opaque", "glass"].iter().enumerate() {
+    for k in 0usize..groups {
+        let kind = ["opaque", "glass"][k % 2];
         let capture = Instant::now();
-        let scene = fixture(k == 1)?;
+        let scene = fixture(k % 2 == 1)?;
+        // Glass and opaque materials normally share one shader. Select a
+        // real second WGSL variant independently of traversal specialization.
+        let mut options = options;
+        if schedule.is_some() && kind == "opaque" {
+            options.aging.push(solidcraft_render::job::aging::AgingLayer::default())?;
+            assert!(options.aging.active());
+            eprintln!("PROBE_VARIANT,aged_opaque");
+        }
         println!("capture,{kind},{}", capture.elapsed().as_secs_f64());
-        for n in 0..2 {
+        for view in 0u32..views {
+            let n = (k / 2) as u32 * views + view;
             let now = Instant::now();
             let req = ImageRequest {
-                width: 1920,
-                height: 540,
+                width,
+                height,
                 transparent_background: false,
                 background: [30, 40, 50],
                 camera: Camera {
@@ -169,7 +186,7 @@ fn main() -> R<()> {
             let a = p.admission();
             let mem = a.estimated_total_bytes;
             let prep = now.elapsed().as_secs_f64();
-            let serial = k as u64 * 2 + n as u64 + 1;
+            let serial = k as u64 * u64::from(views) + u64::from(view) + 1;
             let j = host.submit_prepared(
                 JobId {
                     session: 2900,
@@ -183,7 +200,7 @@ fn main() -> R<()> {
             assert_eq!(status.progress.phase, Phase::Completed, "{status:?}");
             let frame = j.frame()?.ok_or("missing frame")?;
             assert_eq!(frame.info.executor.as_str(), wavefront::EXECUTOR_ID);
-            assert_eq!((frame.info.width, frame.info.height), (1920, 540));
+            assert_eq!((frame.info.width, frame.info.height), (width, height));
             let wall = now.elapsed().as_secs_f64();
             fs::write(dir.join(format!("{kind}-{n}.png")), frame.png())?;
             fs::write(

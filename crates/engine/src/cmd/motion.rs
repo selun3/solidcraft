@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
-         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration} (add a free joint axis); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name}] (replace annotations); \
+         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration} (add a free joint axis); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name,caption_duration?}] (replace annotations); \
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
@@ -1309,6 +1309,9 @@ fn edit_camera_clip(s: &mut Session, p: &Value, index: usize, cmd: &str) -> Resu
         CameraClipOperation::Trim { clip, start, end } => data.edit(before.steps, owner, clip, Change::Trim { start, end }),
         CameraClipOperation::Move { clip, start } => data.edit(before.steps, owner, clip, Change::Move { start }),
         CameraClipOperation::Cut { clip, at } => data.edit(before.steps, owner, clip, Change::Cut { at }),
+        CameraClipOperation::Crossfade { left, right, duration } => data.set_crossfade(before.steps, left, right, Some(duration)),
+        CameraClipOperation::RemoveCrossfade { left, right } => data.set_crossfade(before.steps, left, right, None),
+        CameraClipOperation::Duplicate { clip, at } => data.duplicate(before.steps, clip, at),
         CameraClipOperation::Delete { clip } => data.remove(before.steps, clip),
         CameraClipOperation::ConvertKeys => {
             if before.camera_keys.is_empty() || !data.clips.is_empty() {

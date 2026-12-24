@@ -1489,7 +1489,16 @@ fn draw_monitor(
             Some(study.camera_at(key.index as f64 / key.last.max(1) as f64).unwrap_or_else(|| state.export.output_base_camera(app)))
         })
         .flatten();
-    head.add(egui::Label::new(tr!(app, "Preview")).truncate());
+    let fade = review_camera.and_then(|_| {
+        let study = authored?;
+        let key = state.shown.as_ref()?.0;
+        study.camera_clips.as_ref()?.crossfade_at(key.index as f64 / key.last.max(1) as f64 * f64::from(study.steps))
+    });
+    let preview = match fade {
+        Some((_, mix)) => format!("MP4 · {} {:.0}%", tr!(app, "animation.clips.crossfade"), mix * 100.0),
+        None => tr!(app, "Preview").to_string(),
+    };
+    head.add(egui::Label::new(preview).truncate());
     crate::shell::register_panel(app, "animation:monitor:header", Some(header));
     let footer_h = t.control_height.min((inner.bottom() - header.bottom()).max(0.0));
     let picture = egui::Rect::from_min_max(egui::pos2(inner.left(), header.bottom()), egui::pos2(inner.right(), inner.bottom() - footer_h));
@@ -1518,6 +1527,21 @@ fn draw_monitor(
                 app.cam = camera;
             }
             crate::viewport::show(app, &mut viewport);
+            if app.animation_preview.is_some()
+                && let Some((key, _)) = &state.shown
+                && let Clip::Study(study_id) = key.clip
+                && let Some(study) = app.session.doc.assembly.studies.iter().find(|study| study.id == study_id)
+                && let Some(caption) = study.caption_at(key.index as f64 / key.last.max(1) as f64)
+            {
+                let painter = viewport.painter_at(canvas);
+                let width = (canvas.width() - 4.0 * t.space_8).max(1.0);
+                let galley = painter.layout(caption.name.clone(), egui::FontId::proportional(t.font_body), t.text, width);
+                let origin = egui::pos2(canvas.center().x - galley.size().x * 0.5, canvas.bottom() - galley.size().y - t.space_12);
+                let bounds = egui::Rect::from_min_size(origin, galley.size()).expand(t.space_4);
+                painter.rect_filled(bounds, t.radius_sm, t.panel);
+                painter.galley(origin, galley, t.text);
+                crate::scenario::publish_rect("animation:monitor:caption", bounds.intersect(canvas));
+            }
             if review_camera.is_some() {
                 app.cam = stored_camera;
             }
@@ -2815,6 +2839,16 @@ mod tests {
             let split = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
             assert_eq!((split.clips.len(), split.sources.len()), (2, 1));
             assert_eq!(split.camera_at(start + 6.0), Some(side));
+            let original = split.clone();
+            let revision = h.app.session.revision;
+            h.app
+                .run("motion.study", json!({"study":id,"camera_clip":{"revision":revision,"operation":{"op":"duplicate","clip":clip.id,"at":42.0}}}))
+                .unwrap();
+            let copied = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
+            assert_eq!((copied.clips.len(), copied.sources.len()), (3, 1));
+            assert_eq!(copied.camera_at(45.0), original.camera_at(start + 3.0));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.assembly.studies[0].camera_clips.as_ref(), Some(&original));
             h.app.run("edit.undo", json!({})).unwrap();
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(h.app.session.doc, before);

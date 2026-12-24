@@ -127,8 +127,23 @@ The Edit ribbon owns movement track Add/Edit/Delete. Export exposes the MP4 In/O
 
 ### Authored camera keys
 
-A Motion Study can store named full-camera keys at normalized times. Edit opens Camera keys in Properties; capture uses the inspection view, and Insert cut holds the previous key until the new key. The inspector supports exact time, target, yaw/pitch/roll, distance, FOV, outgoing easing and removal. The monitor can review the output camera without overwriting the inspection view; playback follows the saved track. The CAD animation exporter uses saved cameras unless explicit transient camera_keys are supplied. Penumbra uses saved cameras instead of the selected shot's fixed camera (the shot still supplies lighting and other render settings), sampling by absolute frame/full timeline including trims. Projection/frame changes require Step. Format additions omit empty tracks on legacy studies. Camera placement clips, transitions and light tracks are separate work.
+A Motion Study can store named full-camera keys at normalized times. Edit opens Camera keys in Properties; capture uses the inspection view, and Insert cut holds the previous key until the new key. The inspector supports exact time, target, yaw/pitch/roll, distance, FOV, outgoing easing and removal. The monitor can review the output camera without overwriting the inspection view; playback follows the saved track. The CAD animation exporter uses saved cameras unless explicit transient camera_keys are supplied. Penumbra uses saved cameras instead of the selected shot's fixed camera (the shot still supplies lighting and other render settings), sampling by absolute frame/full timeline including trims. Projection/frame changes require Step. Format additions omit empty tracks on legacy studies. Light tracks remain separate work.
 
 ### Camera clips and markers
 
 Edit camera metadata opens Camera keys, Camera clips or Markers in Properties. Convert authored keys to an immutable camera source across the full study, or place a frozen inspection-view clip of a chosen duration. The shared timeline supports dragging the clip body and start/end grips; split at the playhead preserves source coordinates. Delete removes the placement and releases unused sources; gaps restore the base output view, adjacent clips are half-open, and the final full-study endpoint retains the terminal camera. Stable clip/source IDs are never recycled. Named markers are persisted annotations with exact frame positions, independent of export range; they participate in key navigation but do not modify geometry or exports. Native study edit commands validate ownership, revision, duration, conflicts and metadata on save/reopen.
+
+
+### Camera crossfades for Penumbra MP4
+
+Select the incoming camera clip in Properties. When its start touches the previous clip’s end, choose a duration from two frames to the length of the incoming clip and apply Crossfade. A diagonal on the timeline marks the interval. Remove the transition before moving the clips apart. Deleting either placement also removes its transition. Duplicating a clip shares the source curve and leaves transitions on their original boundaries.
+
+The cut time belongs to the incoming clip. At that time the picture still shows the outgoing terminal camera. During the fade the assembly advances in both views, while the incoming camera follows its authored path. The output mixes finished PNG channels linearly in display space. At the end of the fade only the incoming picture remains. An export starting within a fade uses the original study time. Two distinct views render serially, so mixed frames may take about twice as long. Pause takes effect after both pictures have been combined and sent to the encoder.
+
+The interactive CAD monitor shows the incoming camera with an MP4 percentage indicator during review. It does not composite images. The transition applies to Penumbra MP4 only. Existing studies without transitions omit the optional crossfades array.
+
+### Timed captions
+
+In Markers, enter a label, set its start frame, tick Show caption in monitor and MP4, and choose a duration. Apply saves it in the motion study. Clearing the checkbox turns the caption back into a bookmark. Existing markers remain bookmarks unless explicitly enabled. Captions share a single lane and must stay within the study, last at least one frame, and avoid overlapping each other. Ordinary bookmarks may fall within a caption.
+
+During review the monitor follows the pose actually on screen. MP4 export includes a selectable default mov_text subtitle stream when any caption is visible in the selected frames. The player controls subtitle visibility and styling. In and Out clip this stream along with the video. The rendered pixels stay unchanged. These captions are screen text and do not attach to model geometry.

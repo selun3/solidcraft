@@ -546,6 +546,19 @@ pub enum CameraClipOperation {
         clip: u64,
         at: f64,
     },
+    Crossfade {
+        left: u64,
+        right: u64,
+        duration: f64,
+    },
+    RemoveCrossfade {
+        left: u64,
+        right: u64,
+    },
+    Duplicate {
+        clip: u64,
+        at: f64,
+    },
     Delete {
         clip: u64,
     },
@@ -555,6 +568,8 @@ pub enum CameraClipOperation {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyMarkerSchema {
+    #[serde(default)]
+    pub caption_duration: Option<f64>,
     pub step: f64,
     pub name: String,
 }

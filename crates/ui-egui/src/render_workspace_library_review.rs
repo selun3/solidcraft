@@ -164,6 +164,9 @@ fn apply(app: &mut SolveApp, draft: &mut Draft) -> Result<(), String> {
             app.run(id, params.clone())?;
             if id.as_str() != "render.library.appearance.apply" {
                 setups::load(app);
+                if id.as_str() == "render.preset.apply" {
+                    super::super::inspector::remember_quick_environment(app, &params["id"]);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if automatic_environment {
                     super::super::penumbra::remember_native_environment(app);

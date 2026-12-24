@@ -22,7 +22,17 @@ pub struct Source {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Crossfade {
+    pub left: u64,
+    pub right: u64,
+    pub duration: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CameraClips {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossfades: Vec<Crossfade>,
     pub study: u64,
     /// Never recycle a formerly saved ID. A boundary keyed by two clip IDs must
     /// not bind to a different placement after delete and reimport.
@@ -33,7 +43,7 @@ pub struct CameraClips {
 
 impl CameraClips {
     pub fn empty(study: u64) -> Self {
-        Self { study, next: 1, sources: Vec::new(), clips: Vec::new() }
+        Self { crossfades: Vec::new(), study, next: 1, sources: Vec::new(), clips: Vec::new() }
     }
 
     pub fn validate(&self, steps: u32) -> Result<(), &'static str> {
@@ -72,7 +82,45 @@ impl CameraClips {
                 return Err("invalid, overlapping, or orphaned camera clip");
             }
         }
+        let mut incoming = BTreeSet::new();
+        for fade in &self.crossfades {
+            let left = self.clips.iter().find(|c| c.id == fade.left).ok_or("missing outgoing camera clip")?;
+            let right = self.clips.iter().find(|c| c.id == fade.right).ok_or("missing incoming camera clip")?;
+            if !incoming.insert(fade.right)
+                || left.visible.end != right.visible.start
+                || !(2.0..=right.visible.end - right.visible.start).contains(&fade.duration)
+            {
+                return Err("a crossfade needs adjacent clips and at least two frames inside the incoming clip");
+            }
+        }
         Ok(())
+    }
+
+    pub fn set_crossfade(&self, steps: u32, left: u64, right: u64, duration: Option<f64>) -> Result<Self, &'static str> {
+        self.validate(steps)?;
+        let mut out = self.clone();
+        out.crossfades.retain(|f| f.left != left || f.right != right);
+        if let Some(duration) = duration {
+            out.crossfades.push(Crossfade { left, right, duration });
+        } else if out.crossfades.len() == self.crossfades.len() {
+            return Err("camera crossfade no longer exists");
+        }
+        out.validate(steps)?;
+        Ok(out)
+    }
+
+    /// The incoming camera follows its original curve. Hold the outgoing view
+    /// at the cut, rendering both against the same animated assembly pose.
+    pub fn crossfade_at(&self, tick: f64) -> Option<(Camera, f64)> {
+        self.crossfades.iter().find_map(|fade| {
+            let left = self.clips.iter().find(|c| c.id == fade.left)?;
+            let mix = (tick - left.visible.end) / fade.duration;
+            if !(0.0..1.0).contains(&mix) {
+                return None;
+            }
+            let source = self.sources.iter().find(|src| src.id == left.source_id)?;
+            Some((study_camera::sample(&source.keys, left.terminal_tick()? / source.duration)?, mix))
+        })
     }
 
     pub fn insert(&self, steps: u32, at: f64, mut src: Source) -> Result<Self, &'static str> {
@@ -119,6 +167,39 @@ impl CameraClips {
         Ok(out)
     }
 
+    /// Reuse the same source and exact time mapping, including trims and holds.
+    /// The inspector also calls this to check availability without cloning keys.
+    pub fn duplicate_placement(&self, steps: u32, id: u64, at: f64) -> Result<ClipPlacement, &'static str> {
+        if self.clips.len() >= MAX_CLIPS || self.next == u64::MAX {
+            return Err("camera clip capacity exhausted");
+        }
+        let original = self.clips.iter().find(|c| c.id == id).ok_or("camera clip no longer exists")?;
+        let mut copy = crate::motion_preset_plan::move_clip(*original, at).map_err(|_| "cannot shift camera clip exactly")?;
+        if copy.visible.end > f64::from(steps) || self.clips.iter().any(|c| copy.visible.start < c.visible.end && c.visible.start < copy.visible.end)
+        {
+            return Err("duplicate exceeds the study or overlaps a camera clip");
+        }
+        // Holds use the first or last sampled integer frame. A fractional
+        // shift can move that frame to a different point on the source curve.
+        if original.playback_tick(original.visible.start) != copy.playback_tick(copy.visible.start)
+            || original.terminal_tick() != copy.terminal_tick()
+        {
+            return Err("duplicate would change a held camera frame");
+        }
+        copy.id = self.next;
+        Ok(copy)
+    }
+
+    pub fn duplicate(&self, steps: u32, id: u64, at: f64) -> Result<Self, &'static str> {
+        self.validate(steps)?;
+        let copy = self.duplicate_placement(steps, id, at)?;
+        let mut out = self.clone();
+        out.clips.push(copy);
+        out.next += 1;
+        out.validate(steps)?;
+        Ok(out)
+    }
+
     pub fn remove(&self, steps: u32, id: u64) -> Result<Self, &'static str> {
         let mut out = self.clone();
         let before = out.clips.len();
@@ -126,6 +207,7 @@ impl CameraClips {
         if out.clips.len() == before {
             return Err("camera clip no longer exists");
         }
+        out.crossfades.retain(|fade| fade.left != id && fade.right != id);
         out.sources.retain(|src| out.clips.iter().any(|clip| clip.source_id == src.id));
         out.validate(steps)?;
         Ok(out)
@@ -168,6 +250,50 @@ mod tests {
                 StudyCameraKey { at: 0.45, camera: other, easing: StudyEasing::Linear, name: String::new() },
                 StudyCameraKey { at: 1.0, camera: start, easing: StudyEasing::Linear, name: String::new() },
             ],
+        }
+    }
+
+    #[test]
+    fn crossfade_uses_absolute_adjacent_ids_and_legacy_films_stay_unchanged() {
+        let film = CameraClips::empty(14).insert(24, 0.0, start()).unwrap().insert(24, 7.5, start()).unwrap();
+        let legacy = serde_json::to_value(&film).unwrap();
+        assert!(legacy.get("crossfades").is_none());
+        assert_eq!(serde_json::from_value::<CameraClips>(legacy).unwrap(), film);
+        for duration in [1.0, 7.51, f64::NAN] {
+            assert!(film.set_crossfade(24, 2, 4, Some(duration)).is_err());
+        }
+        assert!(film.set_crossfade(24, 4, 2, Some(3.0)).is_err());
+        let faded = film.set_crossfade(24, 2, 4, Some(4.0)).unwrap();
+        let reopened: CameraClips = serde_json::from_slice(&serde_json::to_vec(&faded).unwrap()).unwrap();
+        reopened.validate(24).unwrap();
+        assert_eq!(reopened.crossfade_at(7.49), None);
+        assert_eq!(reopened.crossfade_at(7.5), Some((start().keys[2].camera, 0.0)));
+        assert_eq!(reopened.crossfade_at(9.5), Some((start().keys[2].camera, 0.5)));
+        assert_eq!(reopened.crossfade_at(11.5), None);
+        let owner = Owner { document: 1, study: 14, revision: 3 };
+        assert!(reopened.edit(24, owner, 4, edit::Change::Move { start: 9.0 }).is_err());
+        assert!(reopened.remove(24, 2).unwrap().crossfades.is_empty());
+        assert_eq!(reopened.set_crossfade(24, 2, 4, None).unwrap(), film);
+    }
+
+    #[test]
+    fn duplicate_shares_source_preserves_trim_and_hold_and_rejects_conflicts() {
+        let film = CameraClips::empty(14).insert(24, 4.25, start()).unwrap();
+        let owner = Owner { document: 1, study: 14, revision: 3 };
+        let id = film.clips[0].id;
+        let film = film.edit(24, owner, id, edit::Change::Trim { start: 5.25, end: 13.0 }).unwrap();
+        for at in [5.25, 12.99, 17.0, f64::NAN] {
+            assert!(film.duplicate(24, id, at).is_err());
+        }
+        assert!(film.duplicate(24, id + 1, 13.0).is_err());
+        assert!(film.duplicate(24, id, 13.0).is_err());
+        let copied = film.duplicate(24, id, 13.25).unwrap();
+        assert_eq!(copied.sources, film.sources);
+        assert_eq!(copied.clips[0], film.clips[0]);
+        assert_eq!(copied.clips[1].id, film.next);
+        let remaining = copied.remove(24, id).unwrap();
+        for offset in [0.0, 3.5, 7.5, 7.75] {
+            assert_eq!(remaining.camera_at(13.25 + offset), film.camera_at(5.25 + offset));
         }
     }
 

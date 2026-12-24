@@ -3183,6 +3183,43 @@ mod quality_button_contract {
     }
 
     #[test]
+    fn quick_setup_environment_tracks_confirmed_studio_and_live_edits() {
+        for method in [ImageMethod::CpuRaytrace, ImageMethod::GpuRaytrace] {
+            let mut h = fixture();
+            h.call("ui.resize", json!({"width":1440,"height":1600}));
+            super::super::super::select_image_method(&mut h.app, method);
+            h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+            h.frames(3);
+            let target = "render:quick:environment:studio";
+            reveal_inspector_target(&mut h, target);
+            h.step(&json!({"click":{"handle":target}})).unwrap();
+            assert!(quick_environment(&h.app).is_none());
+            h.step(&json!({"click":{"handle":"render:review:acknowledge"}})).unwrap();
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            let active = Some(("NATIVE-STUDIO-001", true));
+            let modified = Some(("NATIVE-STUDIO-001", false));
+            assert_eq!(quick_environment(&h.app), active, "{method:?}");
+            h.app.cam.fov = 0.6;
+            h.app.render_workspace.view.draft.width = 800;
+            assert_eq!(quick_environment(&h.app), active);
+            h.app.render_workspace.view.studio.sun_enabled = true;
+            assert_eq!(quick_environment(&h.app), modified);
+            h.app.render_workspace.view.studio.sun_enabled = false;
+            let floor = std::mem::take(&mut h.app.render_workspace.view.draft.stage);
+            assert_eq!(quick_environment(&h.app), modified);
+            h.app.render_workspace.view.draft.stage = floor;
+            assert_eq!(quick_environment(&h.app), active);
+            h.app.render_workspace.view.draft.exposure_ev += 1.0;
+            assert_eq!(quick_environment(&h.app), modified);
+            setups::load(&mut h.app);
+            assert_eq!(quick_environment(&h.app), active);
+            h.app.render_workspace.view.name.push_str(" copy");
+            assert!(quick_environment(&h.app).is_none());
+        }
+    }
+
+    #[test]
     fn quick_setup_quality_buttons_keep_resolution_camera_and_other_shot_settings() {
         let mut h = gpu_fixture();
         h.call("ui.resize", json!({"width":1440,"height":1600}));
