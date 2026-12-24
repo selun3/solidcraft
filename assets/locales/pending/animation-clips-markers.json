@@ -8,7 +8,9 @@
     "animation.clips.split": "Split at playhead",
     "animation.markers.add": "Add marker",
     "animation.markers.edit": "Markers",
-    "animation.markers.name": "Marker name"
+    "animation.markers.name": "Marker name",
+    "animation.clips.crossfade": "Crossfade",
+    "animation.clips.remove_crossfade": "Remove crossfade"
   },
   "es": {
     "animation.clips.convert": "Convertir claves en clip",
@@ -19,7 +21,9 @@
     "animation.clips.split": "Dividir en el cabezal",
     "animation.markers.add": "Añadir marcador",
     "animation.markers.edit": "Marcadores",
-    "animation.markers.name": "Nombre del marcador"
+    "animation.markers.name": "Nombre del marcador",
+    "animation.clips.crossfade": "Fundido cruzado",
+    "animation.clips.remove_crossfade": "Quitar fundido"
   },
   "ca": {
     "animation.clips.convert": "Converteix claus en clip",
@@ -30,7 +34,9 @@
     "animation.clips.split": "Divideix al capçal",
     "animation.markers.add": "Afegeix marcador",
     "animation.markers.edit": "Marcadors",
-    "animation.markers.name": "Nom del marcador"
+    "animation.markers.name": "Nom del marcador",
+    "animation.clips.crossfade": "Fosa encadenada",
+    "animation.clips.remove_crossfade": "Elimina la fosa"
   },
   "de": {
     "animation.clips.convert": "Schlüssel in Clip umwandeln",
@@ -41,7 +47,9 @@
     "animation.clips.split": "Am Abspielkopf teilen",
     "animation.markers.add": "Marker hinzufügen",
     "animation.markers.edit": "Marker",
-    "animation.markers.name": "Markername"
+    "animation.markers.name": "Markername",
+    "animation.clips.crossfade": "Überblendung",
+    "animation.clips.remove_crossfade": "Überblendung entfernen"
   },
   "ar": {
     "animation.clips.convert": "تحويل المفاتيح إلى مقطع",
@@ -52,7 +60,9 @@
     "animation.clips.split": "تقسيم عند المؤشر",
     "animation.markers.add": "إضافة علامة",
     "animation.markers.edit": "العلامات",
-    "animation.markers.name": "اسم العلامة"
+    "animation.markers.name": "اسم العلامة",
+    "animation.clips.crossfade": "تلاشي متقاطع",
+    "animation.clips.remove_crossfade": "إزالة التلاشي"
   },
   "he": {
     "animation.clips.convert": "המרת מפתחות לקליפ",
@@ -63,7 +73,9 @@
     "animation.clips.split": "פיצול בסמן הזמן",
     "animation.markers.add": "הוספת סמן",
     "animation.markers.edit": "סמנים",
-    "animation.markers.name": "שם הסמן"
+    "animation.markers.name": "שם הסמן",
+    "animation.clips.crossfade": "מעבר הדרגתי",
+    "animation.clips.remove_crossfade": "הסרת מעבר"
   },
   "ja": {
     "animation.clips.convert": "キーをクリップに変換",
@@ -74,7 +86,9 @@
     "animation.clips.split": "再生ヘッドで分割",
     "animation.markers.add": "マーカーを追加",
     "animation.markers.edit": "マーカー",
-    "animation.markers.name": "マーカー名"
+    "animation.markers.name": "マーカー名",
+    "animation.clips.crossfade": "クロスフェード",
+    "animation.clips.remove_crossfade": "クロスフェードを削除"
   },
   "ko": {
     "animation.clips.convert": "키를 클립으로 변환",
@@ -85,7 +99,9 @@
     "animation.clips.split": "재생 헤드에서 분할",
     "animation.markers.add": "마커 추가",
     "animation.markers.edit": "마커",
-    "animation.markers.name": "마커 이름"
+    "animation.markers.name": "마커 이름",
+    "animation.clips.crossfade": "크로스페이드",
+    "animation.clips.remove_crossfade": "크로스페이드 제거"
   },
   "vi": {
     "animation.clips.convert": "Chuyển khóa thành clip",
@@ -96,7 +112,9 @@
     "animation.clips.split": "Tách tại đầu phát",
     "animation.markers.add": "Thêm dấu mốc",
     "animation.markers.edit": "Dấu mốc",
-    "animation.markers.name": "Tên dấu mốc"
+    "animation.markers.name": "Tên dấu mốc",
+    "animation.clips.crossfade": "Mờ chéo",
+    "animation.clips.remove_crossfade": "Xóa mờ chéo"
   },
   "zh": {
     "animation.clips.convert": "将关键帧转换为片段",
@@ -107,6 +125,8 @@
     "animation.clips.split": "在播放头处分割",
     "animation.markers.add": "添加标记",
     "animation.markers.edit": "标记",
-    "animation.markers.name": "标记名称"
+    "animation.markers.name": "标记名称",
+    "animation.clips.crossfade": "交叉淡化",
+    "animation.clips.remove_crossfade": "移除淡化"
   }
 }

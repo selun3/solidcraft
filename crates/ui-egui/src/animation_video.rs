@@ -483,9 +483,18 @@ fn fit_studio_ground(source: &solidcraft_engine::Session, motion: &Value, span: 
     Ok(())
 }
 
-fn png(pose: &solidcraft_engine::Session, request: &Value, control: &JobControl) -> Result<(Arc<solidcraft_engine::render::job::RenderFrame>, f64)> {
+fn png(
+    pose: &solidcraft_engine::Session,
+    request: &Value,
+    control: &JobControl,
+    progress: Range<f32>,
+) -> Result<(Arc<solidcraft_engine::render::job::RenderFrame>, f64)> {
     use solidcraft_engine::render::job::Phase;
-    control.wait_at_boundary()?;
+    if progress.start == 0.0 {
+        control.wait_at_boundary()?;
+    } else {
+        check(&control.cancelled)?;
+    }
     // Pause waits for a completed frame on this render host; do not
     // charge time spent waiting at the frame boundary to the estimate.
     let start = Instant::now();
@@ -503,7 +512,7 @@ fn png(pose: &solidcraft_engine::Session, request: &Value, control: &JobControl)
         control.record(|s| {
             if status.progress.total > 0 {
                 let fraction = (status.progress.done as f64 / status.progress.total as f64).min(0.99) as f32;
-                s.frame = s.frame.max(fraction);
+                s.frame = s.frame.max(progress.start + fraction * (progress.end - progress.start));
             }
         });
         if status.progress.phase.terminal() && job.work_released() {
@@ -516,6 +525,33 @@ fn png(pose: &solidcraft_engine::Session, request: &Value, control: &JobControl)
         }
         std::thread::sleep(POLL);
     }
+}
+
+// A display-referred dissolve between the two finished Penumbra pictures.
+// Keep the original PNG channel layout throughout the FFmpeg image pipe.
+fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, stop: &AtomicBool) -> Result<Vec<u8>> {
+    use image::{ImageEncoder, ImageFormat, codecs::png::PngEncoder};
+    check(stop)?;
+    let a = image::load_from_memory_with_format(outgoing, ImageFormat::Png).map_err(|e| e.to_string())?;
+    check(stop)?;
+    let b = image::load_from_memory_with_format(incoming, ImageFormat::Png).map_err(|e| e.to_string())?;
+    let (w, h, color) = (a.width(), a.height(), a.color());
+    if !matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgba8) || (w, h, color) != (b.width(), b.height(), b.color()) {
+        return Err("Incompatible Penumbra crossfade pictures.".into());
+    }
+    let mut pixels = a.into_bytes();
+    let weight = (mix * 65536.0).round() as u32;
+    for (lhs, rhs) in pixels.chunks_mut(65536).zip(b.as_bytes().chunks(65536)) {
+        check(stop)?;
+        for (x, y) in lhs.iter_mut().zip(rhs) {
+            *x = ((u32::from(*x) * (65536 - weight) + u32::from(*y) * weight + 32768) >> 16) as u8;
+        }
+    }
+    check(stop)?;
+    let mut result = Vec::new();
+    PngEncoder::new(&mut result).write_image(&pixels, w, h, color.into()).map_err(|e| e.to_string())?;
+    check(stop)?;
+    Ok(result)
 }
 
 fn encode(
@@ -578,14 +614,34 @@ fn encode(
         span.output(),
         || control.cancelled(),
         |i, pose| {
-            if let Some(camera) = camera_study.as_ref().and_then(|study| study.camera_at(i as f64 / (span.solver_pose_count() - 1) as f64)) {
-                request["settings"]["camera"] = serde_json::to_value(camera).map_err(|e| solidcraft_engine::EngineError::Other(e.to_string()))?;
+            let fraction = i as f64 / (span.solver_pose_count() - 1) as f64;
+            let fade = camera_study.as_ref().and_then(|study| study.camera_clips.as_ref()?.crossfade_at(fraction * f64::from(study.steps)));
+            let incoming = camera_study.as_ref().and_then(|study| study.camera_at(fraction));
+            let fail = |e: String| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1));
+            let render = |request: &mut Value, camera: Option<solidcraft_viewport::Camera>, progress| {
+                request["settings"]["camera"] = match camera {
+                    Some(camera) => serde_json::to_value(camera).map_err(|e| e.to_string())?,
+                    None => fixed_camera.clone(),
+                };
+                png(pose, request, control, progress)
+            };
+            let first = fade.map(|(camera, _)| camera).or(incoming);
+            let dual = fade.filter(|(camera, mix)| *mix > 0.0 && Some(*camera) != incoming);
+            let (frame, mut elapsed) = render(&mut request, first, 0.0..if dual.is_some() { 0.5 } else { 1.0 }).map_err(fail)?;
+            let dissolved;
+            let picture = if let Some((_, mix)) = dual {
+                // Release the outgoing render reservation before starting the second view.
+                let outgoing = frame.png().to_vec();
+                drop(frame);
+                let (next, seconds) = render(&mut request, incoming, 0.5..1.0).map_err(fail)?;
+                let start = Instant::now();
+                dissolved = dissolve(&outgoing, next.png(), mix, &control.cancelled).map_err(fail)?;
+                elapsed += seconds + start.elapsed().as_secs_f64();
+                dissolved.as_slice()
             } else {
-                request["settings"]["camera"] = fixed_camera.clone();
-            }
-            let (frame, elapsed) =
-                png(pose, &request, control).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1)))?;
-            input.write_all(frame.png()).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: FFmpeg input: {e}", i + 1)))?;
+                frame.png()
+            };
+            input.write_all(picture).map_err(|e| fail(format!("FFmpeg input: {e}")))?;
             let output_index = span.output_index(i).ok_or_else(|| solidcraft_engine::EngineError::Other("Frame outside export range.".into()))?;
             control.complete_frame(output_index, elapsed);
             // Park only after the current frame has reached the encoder.
@@ -628,6 +684,48 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crossfade_blends_final_pixels_and_checks_cancellation_before_decoding() {
+        use image::{ImageEncoder, codecs::png::PngEncoder};
+        let encode_pixel = |pixel: [u8; 4]| {
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png).write_image(&pixel, 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+            png
+        };
+        let a = encode_pixel([10, 0, 40, 255]);
+        let b = encode_pixel([110, 200, 0, 255]);
+        let png = dissolve(&a, &b, 0.25, &AtomicBool::new(false)).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().as_bytes(), &[35, 50, 30, 255]);
+        assert!(dissolve(&[], &[], 0.5, &AtomicBool::new(true)).unwrap_err().contains("cancelled"));
+    }
+
+    #[test]
+    #[ignore = "native Penumbra and FFmpeg integration"]
+    fn native_crossfade_inside_trim_renders_two_cameras_as_one_frame() {
+        let (mut source, _, camera, options) = swinging_studio_fixture();
+        let id = source.doc.assembly.studies[0].id;
+        let mut edit = |operation: Value| {
+            let revision = source.revision;
+            command(&mut source, "motion.study", &json!({"study":id,"camera_clip":{"revision":revision,"operation":operation}})).unwrap();
+        };
+        for (at, yaw) in [(0, 0.5), (8, 1.6)] {
+            let view = solidcraft_viewport::Camera { yaw, ..camera };
+            edit(json!({"op":"insert","at":at,"duration":8,"name":"Shot","keys":[{"at":0,"camera":view},{"at":1,"camera":view}]}));
+        }
+        edit(json!({"op":"crossfade","left":2,"right":4,"duration":4}));
+        source.register_render_job_host(crate::render_workspace::animation_video_new_host().unwrap()).unwrap();
+        let output = Workspace::new(&std::env::temp_dir()).unwrap();
+        let path = output.0.join("movie.mp4");
+        let control = JobControl::default();
+        let span = ExportSpan::new(16, Some(9..12)).unwrap();
+        encode(&mut source.scratch(), &json!({"study":id}), &path, span, &options, camera, &control).unwrap();
+        assert_eq!(control.snapshot().done, 3);
+        let decoded =
+            Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]).output().unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), 3 * 160 * 90 * 3);
+    }
+
     fn swinging_studio_fixture() -> (solidcraft_engine::Session, Value, solidcraft_viewport::Camera, Options) {
         let mut source = solidcraft_engine::Session::default();
         for (name, corner, lengths) in [("Base", [0, -2, 0], [2, 4, 4]), ("Leaf", [3, 0, 2], [2, 20, 2])] {
