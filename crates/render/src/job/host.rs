@@ -1551,6 +1551,27 @@ fn terminal(handle: &JobHandle, error: JobError) {
 }
 
 impl Running {
+    // Called on the native worker after terminal publication, with no host
+    // locks held. A shared queue may contain unrelated work. An empty queue
+    // gives an upper bound on completion, not a time of VRAM reclamation.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancellation_queue_sample(&self) -> Option<(&'static str, std::time::Duration)> {
+        let record = &self.handle.0;
+        let start = record.ui_cancel_started.get()?;
+        if !record.cancel.is_cancelled() {
+            return None;
+        }
+        let status = match &self.task {
+            Some(WorkTask::Registered(work)) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.diagnostic_queue_empty())) {
+                Ok(Some(true)) => "empty",
+                Ok(Some(false)) => "busy",
+                _ => "unknown",
+            },
+            _ => "unknown",
+        };
+        Some((status, start.elapsed()))
+    }
+
     fn begin(mut work: Work) -> Option<Self> {
         let options = match work.handle.0.options() {
             Ok(options) => options,
@@ -3139,6 +3160,15 @@ fn native_worker(shared: Arc<Shared>) {
             if !running.guarded_step(4096) {
                 break;
             }
+        }
+        if let Some((status, duration)) = running.cancellation_queue_sample() {
+            use std::io::Write;
+            let JobId { session, serial, generation } = running.handle.0.id;
+            let _ = writeln!(
+                std::io::stderr(),
+                "solidcraft_ui_queue session={session} serial={serial} generation={generation} status={status} elapsed_ns={}",
+                duration.as_nanos()
+            );
         }
         if let Ok(mut active) = shared.active.lock() {
             *active = None;

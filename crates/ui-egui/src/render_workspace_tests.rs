@@ -7149,6 +7149,29 @@ fn render_workspace_capture(h: &mut Harness, width: i32, height: i32, name: &str
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn final_request_summary_wraps_native_refusal_at_compact_sizes() {
+    for (width, height) in [(900, 560), (1280, 720)] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        enter(&mut h.app, true).unwrap();
+        h.app.run("view.render_stage", json!({"stage":"output"})).unwrap();
+        h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
+        h.app.render_workspace.view.explicit_penumbra = true;
+        h.app.render_workspace.penumbra_host = PathHost::Failed("unavailable".into());
+        h.frames(5);
+        let request = single_image_params(&h.app);
+        let summary = inspector::final_request_summary(&h.app, &request);
+        assert!(summary.contains("Penumbra") && summary.contains(request.as_ref().unwrap_err().as_str()));
+        let note = crate::scenario::rect_of("dialog:note:render:final-request").unwrap();
+        let panel = crate::panel_runtime::egui_rect(test_panel(&h.app, "render-inspector").unwrap().body.unwrap());
+        assert!(note.is_positive() && panel.expand(1.0).contains_rect(note), "{width} × {height}: {note:?} in {panel:?}");
+        assert!(h.app.render_workspace.view.job.is_none());
+        render_workspace_capture(&mut h, width, height, "final-request");
+    }
+}
+
 #[test]
 fn render_failure_shows_and_dismisses_host_refusal_at_compact_sizes() {
     for (width, height) in [(900, 560), (1280, 720)] {
@@ -9190,6 +9213,30 @@ fn shot_card_export_uses_the_named_completed_image_and_never_the_selected_global
     h.step(&json!({"click":{"handle":"render:shots:delete:Front"}})).unwrap();
     assert!(inspector::confirmation_open(&h.app), "card deletion goes through the guarded confirmation");
     assert!(h.app.session.doc.render.setups.contains_key("Front"), "clicking Delete alone must not change the document");
+}
+
+#[test]
+fn shots_strip_reports_unsaved_render_only_for_its_name_and_product_camera() {
+    let mut h = output_viewer_fixture();
+    let ctx = crate::fonts::test_context();
+    let shot = h.app.render_workspace.view.name.clone();
+    assert!(!h.app.session.doc.render.setups.contains_key(&shot));
+    let camera = h.app.cam;
+    let job = completed_preview_with_camera(&mut h, [20, 30, 60], camera);
+    ribbon::follow_started(&mut h.app, &json!({"job":job})).unwrap();
+    cache_render_images(&mut h.app, &ctx);
+    assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    assert_eq!(shots::selected_shot_job(&h.app), Some(job));
+    assert_eq!(shots::completed_shot_job(&h.app, &shot), None, "draft must not become a saved export target");
+    h.app.cam.yaw += 0.1;
+    assert_eq!(shots::selected_shot_job(&h.app), None);
+    h.app.cam = camera;
+    h.app.render_workspace.view.name.push_str(" copy");
+    assert_eq!(shots::selected_shot_job(&h.app), None);
+    h.app.render_workspace.view.name = shot.clone();
+    assert_eq!(shots::selected_shot_job(&h.app), Some(job));
+    h.app.render_workspace.thumbnails.forget_shot(h.app.session.uid, &shot, job.serial);
+    assert_eq!(shots::selected_shot_job(&h.app), None, "deleting a shot must not revive its result as a draft");
 }
 
 #[test]
@@ -11540,6 +11587,50 @@ fn live_source_badge_follows_real_pixels_and_its_settings_gear_opens_output_with
     draw(&mut h, vec![], 1440.0);
     assert!(crate::scenario::rect_of("render:preview_note").is_none(), "the result viewer has its own captured-image information");
     assert!(crate::scenario::rect_of("render:preview:settings").is_none());
+}
+
+#[test]
+fn compact_result_header_leaves_a_useful_fit_and_opens_details_without_reframing() {
+    use solidcraft_engine::render::job::{JobId, Phase};
+    for (width, height, min_height) in [(900, 560, 100.0), (1280, 720, 240.0)] {
+        let mut h = output_viewer_fixture();
+        h.app.preferences.language = "en".into();
+        h.app.render_workspace.view.live_paused = true;
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.frames(4);
+        let reply = h.app.session.execute("render.start", &json!({"settings":{"width":1024,"height":768}})).unwrap();
+        let job: JobId = serde_json::from_value(reply["job"].clone()).unwrap();
+        let host = h.app.session.render_job_host().unwrap().clone();
+        let handle = h.app.session.render_job_handle(job).unwrap();
+        for _ in 0..1024 {
+            host.pump(16384).unwrap();
+            if handle.status().unwrap().progress.phase == Phase::Completed {
+                break;
+            }
+        }
+        assert_eq!(handle.status().unwrap().progress.phase, Phase::Completed);
+        ribbon::follow_started(&mut h.app, &reply).unwrap();
+        h.frames(6);
+        let canvas = h.app.viewport.rect.unwrap();
+        let camera = h.app.render_workspace.view.result_camera;
+        let product = h.app.cam;
+        let image = result_rect(camera, [1024, 768], canvas);
+        let controls = h.app.shell.workspace_panels["render:result-controls"];
+        assert!(image.height() >= min_height, "{width} × {height}: image {image:?}, controls {controls:?}, canvas {canvas:?}");
+        assert!(crate::shell::host_usable(&h.app).unwrap().contains_rect(crate::panel_runtime::logical_rect(image)));
+        assert!(!controls.intersects(image));
+        for key in ["details", "fit", "actual", "copy", "export", "close"] {
+            let rect = crate::scenario::rect_of(&format!("render:result-{key}")).unwrap();
+            assert!(controls.contains_rect(rect), "{width} × {height}: {key} {rect:?} outside {controls:?}");
+        }
+        assert!(crate::scenario::rect_of("render:result-details-body").is_none());
+        h.step(&json!({"click":{"handle":"render:result-details"}})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("render:result-details-body").unwrap().is_positive());
+        assert_eq!(h.app.render_workspace.view.result_camera, camera);
+        assert_eq!(h.app.cam, product);
+        assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    }
 }
 
 #[test]

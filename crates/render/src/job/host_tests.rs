@@ -795,6 +795,10 @@ impl Drop for ProbeTask {
     }
 }
 impl ImageWork for ProbeTask {
+    fn diagnostic_queue_empty(&self) -> Option<bool> {
+        Some(self.steps == 2)
+    }
+
     fn step(&mut self, _units: usize) -> Result<TaskPoll> {
         self.steps += 1;
         if self.steps < 3 {
@@ -879,6 +883,26 @@ fn a_completed_task_is_dropped_while_its_full_reservation_still_pays_for_it() {
     drop(job);
     drop(frame);
     assert_eq!(host.admitted_bytes(), 0);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn cancellation_queue_sample_requires_a_traced_cancel_and_distinguishes_busy() {
+    for steps in 1..=2 {
+        let (host, _) = probe_host(1 << 20);
+        let job = host.submit(id(1, 1), 1, empty(), request()).unwrap();
+        for _ in 0..steps {
+            host.pump(1).unwrap();
+        }
+        let sample = || host.0.running.lock().unwrap().as_ref().unwrap().cancellation_queue_sample();
+        assert!(sample().is_none());
+        job.0.ui_cancel_started.set(web_time::Instant::now()).unwrap();
+        assert!(sample().is_none());
+        job.cancel().unwrap();
+        assert_eq!(sample().unwrap().0, if steps == 1 { "busy" } else { "empty" });
+        drain(&host);
+        assert_eq!(job.status().unwrap().progress.phase, Phase::Cancelled);
+    }
 }
 
 #[test]

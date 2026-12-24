@@ -416,6 +416,23 @@ mod tests {
     }
 
     #[test]
+    fn final_request_summary_follows_automatic_host_and_not_cpu_editing_status() {
+        let mut h = fixture();
+        h.app.render_workspace.penumbra_host = PathHost::Failed("device unavailable".into());
+        let summary = || super::super::inspector::final_request_summary(&h.app, &super::super::single_image_params(&h.app));
+        assert!(summary().contains("device unavailable"));
+        assert!(!summary().contains("spp"));
+        h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap());
+        h.app.cam.fov = 0.6;
+        let params = super::super::single_image_params(&h.app).unwrap();
+        let samples = params["samples"].as_u64().unwrap();
+        let summary = super::super::inspector::final_request_summary(&h.app, &Ok(params));
+        assert!(summary.contains("Penumbra") && summary.contains(&format!("{samples} spp")), "{summary}");
+        assert!(summary.contains("34.4°"), "{summary}");
+        assert!(h.app.render_workspace.view.job.is_none());
+    }
+
+    #[test]
     fn new_shot_auto_checks_capability_and_keeps_source_unchanged() {
         let mut h = fixture();
         let method = h.app.render_workspace.view.method;

@@ -16,6 +16,9 @@ pub(super) struct Selection {
     keys: Vec<MovementKey>,
 }
 impl Selection {
+    pub(super) fn from_keys(keys: Vec<MovementKey>) -> Self {
+        Self { keys }
+    }
     pub(super) fn keys(&self) -> &[MovementKey] {
         &self.keys
     }
