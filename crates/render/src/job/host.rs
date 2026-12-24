@@ -632,6 +632,8 @@ struct Record {
     preview_unavailable_reason: Option<&'static str>,
     started: web_time::Instant,
     ui_cancel_started: std::sync::OnceLock<web_time::Instant>,
+    #[cfg(test)]
+    traced_release: std::sync::OnceLock<std::time::Duration>,
     presentation: Option<Arc<RetainedPresentation>>,
     textures: Option<super::textures::TextureSummary>,
     options: Option<RetainedOptions>,
@@ -895,8 +897,22 @@ impl Drop for WorkRelease {
         // after the physical snapshot is eligible to advance as well.
         self._activity.finish();
         if let Some(record) = self.record.upgrade() {
+            // Time the host's work barrier independently of status polling.
+            // Retained metadata, external previews and driver caches can outlive it.
+            let elapsed = record.ui_cancel_started.get().filter(|_| record.cancel.is_cancelled()).map(|start| start.elapsed());
             record.work_released.store(true, Ordering::Release);
             record.notify();
+            if let Some(duration) = elapsed {
+                #[cfg(test)]
+                record.traced_release.set(duration).unwrap();
+                use std::io::Write;
+                let JobId { session, serial, generation } = record.id;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "solidcraft_ui_release session={session} serial={serial} generation={generation} elapsed_ns={}",
+                    duration.as_nanos()
+                );
+            }
         }
     }
 }
@@ -2851,6 +2867,8 @@ impl ImageHost {
             preview_unavailable_reason: self.0.executor.as_ref().and_then(|executor| executor.preview_unavailable_reason(options)),
             started: web_time::Instant::now(),
             ui_cancel_started: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            traced_release: std::sync::OnceLock::new(),
             presentation: None,
             textures,
             options: retained_options,
@@ -2998,6 +3016,8 @@ impl ImageHost {
             preview_unavailable_reason: None,
             started: web_time::Instant::now(),
             ui_cancel_started: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            traced_release: std::sync::OnceLock::new(),
             presentation: Some(origin),
             textures: None,
             options: if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) },
