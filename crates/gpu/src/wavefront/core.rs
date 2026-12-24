@@ -1107,13 +1107,16 @@ fn stratified_studio_shader(source: &str, mode: StudioStrata) -> Option<String> 
         return None;
     }
     // When HDR and panels share a diffuse vertex, assign one slot per
-    // family in each pair. The existing inverse probability remains two.
+    // family in each pair. Randomize the order independently per pair
+    // so one source does not always get the same camera sample parity.
+    // The existing inverse probability remains two.
     let split = source.replace(
         family,
         r#"var sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
     if primary_hit && hdr_diffuse && count>0u && !directional {
         let split_shift=hash32(film_pixel(film_xy(i)) ^ hash32(camera.dims.z ^ 0x48445253u));
-        sample_map=((camera.dims.w ^ split_shift)&1u)==0u;
+        let pair_shift=hash32(split_shift ^ hash32(camera.dims.w >> 1u));
+        sample_map=((camera.dims.w ^ pair_shift)&1u)==0u;
     }"#,
     );
     if mode == StudioStrata::Split {
@@ -2041,6 +2044,14 @@ fn penumbra_final_shader_variants_validate_without_a_device() {
             assert!(stratified_studio_shader(&variant, mode).is_none());
             assert_eq!(variant.contains("let panel_shift="), mode != StudioStrata::Split);
             assert_eq!(variant.contains("let split_shift="), mode != StudioStrata::Panels);
+            assert_eq!(
+                variant.contains("let pair_shift=hash32(split_shift ^ hash32(camera.dims.w >> 1u));"),
+                mode != StudioStrata::Panels
+            );
+            assert_eq!(
+                variant.contains("sample_map=((camera.dims.w ^ pair_shift)&1u)==0u;"),
+                mode != StudioStrata::Panels
+            );
             assert_eq!(variant.contains("let panel_index=camera.dims.w;"), mode == StudioStrata::Panels);
             variants.push(variant);
         }
