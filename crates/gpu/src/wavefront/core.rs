@@ -1084,16 +1084,28 @@ fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
 // Do not stratify paths conditioned on earlier transport decisions.
 fn stratified_studio_shader(source: &str) -> Option<String> {
     let old = "let draw=random(&direct_rng);";
-    if source.matches(old).count() != 1 {
+    let family = "let sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);";
+    if source.matches(old).count() != 1 || source.matches(family).count() != 1 {
         return None;
     }
+    // When HDR and panels share a diffuse vertex, assign one slot per
+    // family in each pair. The existing inverse probability remains two.
+    let source = source.replace(
+        family,
+        r#"var sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
+    if primary_hit && hdr_diffuse && count>0u && !directional {
+        let split_shift=hash32(film_pixel(film_xy(i)) ^ hash32(camera.dims.z ^ 0x48445253u));
+        sample_map=((camera.dims.w ^ split_shift)&1u)==0u;
+    }"#,
+    );
     Some(source.replace(
         old,
         r#"var draw=random(&direct_rng);
-        if primary_hit && count>1u && !directional && !HDR_ENABLED {
+        if primary_hit && count>1u && !directional {
             let panel_pixel=film_pixel(film_xy(i));
             let panel_shift=hash32(panel_pixel ^ hash32(camera.dims.z ^ 0x50414e4cu));
-            draw=f32((reverseBits(camera.dims.w)^panel_shift)>>8u)/16777216.0;
+            let panel_index=select(camera.dims.w,camera.dims.w>>1u,hdr_diffuse);
+            draw=f32((reverseBits(panel_index)^panel_shift)>>8u)/16777216.0;
         }"#,
     ))
 }
@@ -1158,7 +1170,6 @@ impl Run {
             std::borrow::Cow::Borrowed(SHADER)
         };
         let source = if adaptive.is_none()
-            && hdr_data.is_none()
             && caustic_data.is_none()
             && !gpu.uses_finite_tree()
             && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_STUDIO_STRATA").as_deref() == Some(std::ffi::OsStr::new("1"))
