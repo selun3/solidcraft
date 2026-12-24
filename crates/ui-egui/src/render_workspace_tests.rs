@@ -11590,6 +11590,50 @@ fn live_source_badge_follows_real_pixels_and_its_settings_gear_opens_output_with
 }
 
 #[test]
+fn compact_result_header_leaves_a_useful_fit_and_opens_details_without_reframing() {
+    use solidcraft_engine::render::job::{JobId, Phase};
+    for (width, height, min_height) in [(900, 560, 100.0), (1280, 720, 240.0)] {
+        let mut h = output_viewer_fixture();
+        h.app.preferences.language = "en".into();
+        h.app.render_workspace.view.live_paused = true;
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.frames(4);
+        let reply = h.app.session.execute("render.start", &json!({"settings":{"width":1024,"height":768}})).unwrap();
+        let job: JobId = serde_json::from_value(reply["job"].clone()).unwrap();
+        let host = h.app.session.render_job_host().unwrap().clone();
+        let handle = h.app.session.render_job_handle(job).unwrap();
+        for _ in 0..1024 {
+            host.pump(16384).unwrap();
+            if handle.status().unwrap().progress.phase == Phase::Completed {
+                break;
+            }
+        }
+        assert_eq!(handle.status().unwrap().progress.phase, Phase::Completed);
+        ribbon::follow_started(&mut h.app, &reply).unwrap();
+        h.frames(6);
+        let canvas = h.app.viewport.rect.unwrap();
+        let camera = h.app.render_workspace.view.result_camera;
+        let product = h.app.cam;
+        let image = result_rect(camera, [1024, 768], canvas);
+        let controls = h.app.shell.workspace_panels["render:result-controls"];
+        assert!(image.height() >= min_height, "{width} × {height}: image {image:?}, controls {controls:?}, canvas {canvas:?}");
+        assert!(crate::shell::host_usable(&h.app).unwrap().contains_rect(crate::panel_runtime::logical_rect(image)));
+        assert!(!controls.intersects(image));
+        for key in ["details", "fit", "actual", "copy", "export", "close"] {
+            let rect = crate::scenario::rect_of(&format!("render:result-{key}")).unwrap();
+            assert!(controls.contains_rect(rect), "{width} × {height}: {key} {rect:?} outside {controls:?}");
+        }
+        assert!(crate::scenario::rect_of("render:result-details-body").is_none());
+        h.step(&json!({"click":{"handle":"render:result-details"}})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("render:result-details-body").unwrap().is_positive());
+        assert_eq!(h.app.render_workspace.view.result_camera, camera);
+        assert_eq!(h.app.cam, product);
+        assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    }
+}
+
+#[test]
 fn result_fit_and_header_actions_stay_inside_the_free_canvas_with_long_retained_shot_names() {
     use solidcraft_engine::render::job::{JobId, Phase};
     for side in ["left", "right"] {
