@@ -20,7 +20,7 @@ combinations are rejected before creating a job identity. Previously saved
 native GPU method IDs are not aliased.
 
 The crate/module work uses one sample per host quantum, maximum 1024 px per
-axis / 524288 pixels, up to 512 samples and 16 bounces, with geometry and
+axis / 524288 pixels, up to 512 samples and 64 bounces, with geometry and
 readback admission. It is not a GPU/Vulkan RT path, a replacement for the
 existing browser/CPU producer, or a full new Render workspace. Live previews,
 glass, caustics, analytic CAD surface intersections, native materials beyond

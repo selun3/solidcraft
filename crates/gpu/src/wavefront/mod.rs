@@ -871,18 +871,23 @@ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
         || u64::from(request.width) > LIMITS.max_dimension
         || u64::from(request.height) > LIMITS.max_dimension
         || u64::from(request.width) * u64::from(request.height) > LIMITS.max_pixels
-        || o.samples > 512
-        || o.max_depth > 16
     {
         return Err(JobError::new(
             ErrorCode::LimitExceeded,
-            "experimental Render v2 limits: 1024 px per side, 524288 pixels, 512 samples, 16 bounces",
+            format!("Penumbra film {}×{} exceeds the per-pass limit of 1024 per side or 524288 pixels", request.width, request.height),
         ));
+    }
+    if o.samples > 512 {
+        return Err(JobError::new(ErrorCode::LimitExceeded, format!("Penumbra requested {} samples per pixel, maximum 512", o.samples)));
+    }
+    // A stored filter preference has no effect without bound maps. Never
+    // silently downgrade a filtered atlas to the unfiltered sampler.
+    if request.textures.as_ref().is_some_and(|maps| o.texture_filtering || maps.filtering()) {
+        return Err(invalid("Penumbra does not support anisotropic texture filtering on bound maps. Disable texture filtering to use bilinear LOD 0."));
     }
     if request.integrator != Integrator::Raster
         || request.raytrace.as_ref().is_some_and(|rt| !rt.surface_emissions_only())
         || request.studio_weights.is_some()
-        || o.texture_filtering
         || o.caustics.is_some()
         || o.nested_media
         || o.volume.is_some()

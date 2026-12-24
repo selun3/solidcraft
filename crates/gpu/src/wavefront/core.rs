@@ -1489,7 +1489,9 @@ impl Run {
         if retain && miss {
             gpu.pipelines.publish(&source, binding_count, &pipelines);
         }
-        let batch_limit = if adaptive.is_some() { 1 } else { super::sample_batch::configured_limit() };
+        // Long paths remain cancellable at each complete sample, including
+        // when an experimental multi-sample submission was requested.
+        let batch_limit = if adaptive.is_some() || depth > 16 { 1 } else { super::sample_batch::configured_limit() };
         Ok(Self {
             gpu,
             params,
