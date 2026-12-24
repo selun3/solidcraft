@@ -2815,6 +2815,16 @@ mod tests {
             let split = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
             assert_eq!((split.clips.len(), split.sources.len()), (2, 1));
             assert_eq!(split.camera_at(start + 6.0), Some(side));
+            let original = split.clone();
+            let revision = h.app.session.revision;
+            h.app
+                .run("motion.study", json!({"study":id,"camera_clip":{"revision":revision,"operation":{"op":"duplicate","clip":clip.id,"at":42.0}}}))
+                .unwrap();
+            let copied = h.app.session.doc.assembly.studies[0].camera_clips.as_ref().unwrap();
+            assert_eq!((copied.clips.len(), copied.sources.len()), (3, 1));
+            assert_eq!(copied.camera_at(45.0), original.camera_at(start + 3.0));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.assembly.studies[0].camera_clips.as_ref(), Some(&original));
             h.app.run("edit.undo", json!({})).unwrap();
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(h.app.session.doc, before);
