@@ -1288,6 +1288,9 @@ impl Run {
         let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
         let cached = if retain { gpu.pipelines.lookup(&source, binding_count) } else { None };
         let miss = cached.is_none();
+        if retain && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+            eprintln!("PERF_ROUTE,pipeline_cache,{}", if miss { "miss" } else { "hit" });
+        }
         let pipelines = cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, &source, binding_count)));
         use wgpu::BufferUsages as B;
         let init = |label: &str, contents: &[u8], usage: B| {

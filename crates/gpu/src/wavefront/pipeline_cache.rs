@@ -1,4 +1,4 @@
-//! Per-device, one-entry cache of immutable wavefront pipeline objects.
+//! Per-device, bounded cache of immutable wavefront pipeline objects.
 //! No buffers, bind groups, film, sample state, or scene data are retained.
 use std::sync::{Arc, Mutex};
 
@@ -57,31 +57,30 @@ impl Pipelines {
     }
 }
 
-struct Entry {
+struct Entry<T> {
     source: String,
     bindings: u32,
-    pipelines: Arc<Pipelines>,
+    pipelines: Arc<T>,
 }
 
-#[derive(Default)]
-pub(super) struct PipelineCache {
-    entry: Mutex<Option<Entry>>,
+// Newest insertion first. Two slots suffice for alternating opaque and
+// optical variants. Never retain more source bytes than the one-slot path.
+struct Entries<T>([Option<Entry<T>>; 2]);
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Self([None, None])
+    }
 }
 
-impl PipelineCache {
-    pub(super) fn lookup(&self, source: &str, bindings: u32) -> Option<Arc<Pipelines>> {
-        let guard = self.entry.try_lock().ok()?;
-        let entry = guard.as_ref()?;
-        (entry.bindings == bindings && entry.source == source).then(|| entry.pipelines.clone())
+impl<T> Entries<T> {
+    fn lookup(&self, source: &str, bindings: u32) -> Option<Arc<T>> {
+        self.0.iter().flatten().find(|e| e.bindings == bindings && e.source == source).map(|e| e.pipelines.clone())
     }
 
-    pub(super) fn publish(&self, source: &str, bindings: u32, pipelines: &Arc<Pipelines>) {
-        if source.len() > MAX_SOURCE_BYTES {
-            return;
-        }
-        let Ok(mut guard) = self.entry.try_lock() else { return };
+    fn publish(&mut self, source: &str, bindings: u32, pipelines: &Arc<T>, pair: bool) {
         // A concurrent successful setup may already have populated this key.
-        if guard.as_ref().is_some_and(|e| e.bindings == bindings && e.source == source) {
+        if source.len() > MAX_SOURCE_BYTES || self.lookup(source, bindings).is_some() {
             return;
         }
         let mut key = String::new();
@@ -89,6 +88,67 @@ impl PipelineCache {
             return;
         }
         key.push_str(source);
-        *guard = Some(Entry { source: key, bindings, pipelines: pipelines.clone() });
+        let previous = self.0[0].replace(Entry { source: key, bindings, pipelines: pipelines.clone() });
+        self.0[1] = previous.filter(|e| pair && e.source.len() <= MAX_SOURCE_BYTES - source.len());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PipelineCache {
+    entries: Mutex<Entries<Pipelines>>,
+}
+
+impl PipelineCache {
+    pub(super) fn lookup(&self, source: &str, bindings: u32) -> Option<Arc<Pipelines>> {
+        self.entries.try_lock().ok()?.lookup(source, bindings)
+    }
+
+    pub(super) fn publish(&self, source: &str, bindings: u32, pipelines: &Arc<Pipelines>) {
+        let pair = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_PAIR").is_some_and(|v| v == "1");
+        if let Ok(mut guard) = self.entries.try_lock() {
+            guard.publish(source, bindings, pipelines, pair);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_pair_matches_both_keys_and_preserves_live_handles_on_eviction() {
+        let mut entries = Entries::default();
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        entries.publish("opaque", 8, &a, true);
+        entries.publish("optical", 8, &b, true);
+        entries.publish("opaque", 8, &b, true);
+        let live = entries.lookup("opaque", 8).unwrap();
+        assert!(Arc::ptr_eq(&live, &a));
+        assert!(entries.lookup("opaque", 9).is_none());
+        assert!(entries.lookup("opaque ", 8).is_none());
+        entries.publish("opaque", 9, &b, true);
+        assert!(entries.lookup("opaque", 8).is_none());
+        assert!(entries.lookup("optical", 8).is_some());
+        assert!(entries.lookup("opaque", 9).is_some());
+        drop(entries);
+        assert!(Arc::ptr_eq(&live, &a));
+    }
+
+    #[test]
+    fn pipeline_pair_obeys_combined_key_budget_and_single_slot_control() {
+        let mut entries = Entries::default();
+        let p = Arc::new(1);
+        let large = "x".repeat(MAX_SOURCE_BYTES - 1);
+        entries.publish("a", 8, &p, true);
+        entries.publish(&large, 8, &p, true);
+        assert!(entries.lookup("a", 8).is_some());
+        entries.publish("bb", 8, &p, true);
+        assert!(entries.lookup(&large, 8).is_none());
+        entries.publish(&"x".repeat(MAX_SOURCE_BYTES + 1), 8, &p, true);
+        assert!(entries.lookup("bb", 8).is_some());
+        entries.publish("c", 8, &p, false);
+        assert!(entries.lookup("bb", 8).is_none());
+        assert!(entries.lookup("c", 8).is_some());
     }
 }
