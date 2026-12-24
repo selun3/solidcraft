@@ -23,12 +23,12 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, doc: &Arc<Document>, study
     let mut requested = None;
     ui.horizontal_wrapped(|ui| {
         ui.strong(tr!(app, "Motion"));
-        let add = ui_kit::text_button(ui, tr!(app, "animation.tracks.add"), true);
+        let add = ui_kit::compact_icon_label_button(ui, tr!(app, "animation.tracks.add"), "plus", true);
         crate::scenario::publish_target("animation:tracks:add", add.rect);
         if add.clicked() {
             requested = Some(Action::Edit);
         }
-        let edit = ui_kit::text_button(ui, tr!(app, "animation.tracks.edit"), !study.keys.is_empty());
+        let edit = ui_kit::compact_icon_label_button(ui, tr!(app, "animation.tracks.edit"), "animation_edit_keys", !study.keys.is_empty());
         crate::scenario::publish_target("animation:tracks:edit", edit.rect);
         if edit.clicked() {
             requested = Some(Action::Edit);

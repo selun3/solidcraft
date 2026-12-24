@@ -1041,6 +1041,7 @@ pub(crate) fn edit_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rec
         body.horizontal_wrapped(|ui| {
             let can = matches!(state.selected, Some(Clip::Study(_))) && !state.playing && state.video.is_none();
             ui.add_enabled_ui(can, |ui| {
+                ui.strong(tr!(app, "ui.edit"));
                 let labels = [tr!(app, "animation.camera.edit"), tr!(app, "animation.clips.edit"), tr!(app, "animation.markers.edit"), tr!(app, "render.tree_lights"), tr!(app, "cmd.browser_visibility")];
                 let active = if state.clip_editor.open {
                     Some(1)
@@ -1082,7 +1083,8 @@ pub(crate) fn edit_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rec
                 });
                 crate::scenario::publish_target("animation:metadata:menu", menu.rect);
             });
-            if state.selection_revision == Some(app.session.revision) {
+            if show_ribbon_retime(&state, app.session.revision) {
+                ui.separator();
                 let handle = "animation:edit:retime:apply";
                 ui.add_enabled_ui(can_retime(&state), |ui| {
                     duplicate_at_playhead(app, ui, &mut state, handle);
@@ -1251,6 +1253,12 @@ fn show_video_progress(app: &SolveApp, ui: &mut egui::Ui, task: &crate::animatio
     ui_kit::progress(ui, "animation:video:progress", progress.fraction);
     ui.ctx().request_repaint_after(Duration::from_millis(100));
 }
+// Keep locked selections visible with disabled fields, but never offer
+// movement commands for unrelated metadata or a previous document revision.
+fn show_ribbon_retime(state: &State, revision: u64) -> bool {
+    matches!(state.selected, Some(Clip::Study(_))) && state.selection_revision == Some(revision) && !state.selected_keys.keys().is_empty()
+}
+
 fn can_retime(state: &State) -> bool {
     let keys = state.selected_keys.keys();
     !keys.is_empty() && !state.playing && state.video.is_none() && keys.iter().all(|key| !state.locked_tracks.contains(&key.track()))
@@ -1513,18 +1521,17 @@ fn draw_monitor(
             properties_contents(app, &mut right, id, state, steps, clip_name);
         } else {
             if browser_visible {
-                body.horizontal_wrapped(|ui| {
-                    let browser = ui_kit::text_button(ui, tr!(app, "ui.browser_title"), true);
-                    let props = ui_kit::text_button(ui, tr!(app, "ui.properties"), true);
-                    if browser.clicked() {
-                        state.properties_tab = false;
-                    }
-                    if props.clicked() {
-                        state.properties_tab = true;
-                    }
-                    crate::scenario::publish_target("animation:browser:tab", browser.rect);
-                    crate::scenario::publish_target("animation:properties:tab", props.rect);
-                });
+                let labels = [tr!(app, "ui.browser_title"), tr!(app, "ui.properties")];
+                let targets = ["animation:browser:tab", "animation:properties:tab"];
+                let mut selected = usize::from(state.properties_tab);
+                if ui_kit::segmented(
+                    &mut body,
+                    &mut selected,
+                    &labels,
+                    ui_kit::Segments { compact: true, workspace_accent: true, targets: &targets, ..Default::default() },
+                ) {
+                    state.properties_tab = selected == 1;
+                }
             }
             if browser_visible && !state.properties_tab {
                 animation_browser_contents(app, &mut body);
@@ -2720,6 +2727,44 @@ mod tests {
             assert!(!h.app.animation_workspace_state.timeline_panel.minimized);
             let marker = crate::scenario::rect_of("animation:tracks:markers").unwrap();
             assert!(crate::scenario::rect_of("animation:timeline:band").unwrap().contains(marker.center()));
+            assert!(Arc::ptr_eq(&h.app.session.doc, &doc));
+        }
+    }
+
+    #[test]
+    fn edit_ribbon_retime_tracks_current_movement_selection() {
+        let mut state = State { selected: Some(Clip::Study(1)), selection_revision: Some(3), ..Default::default() };
+        assert!(!show_ribbon_retime(&state, 3));
+        let key = MovementKey { joint: 7, dof: 1, step: 5.25 };
+        state.selected_keys.replace(key);
+        assert!(show_ribbon_retime(&state, 3) && can_retime(&state));
+        assert!(!show_ribbon_retime(&state, 4));
+        state.locked_tracks.insert(key.track());
+        assert!(show_ribbon_retime(&state, 3) && !can_retime(&state));
+        state.clear_selection();
+        assert!(!show_ribbon_retime(&state, 3));
+    }
+
+    #[test]
+    #[ignore = "requires the isolated native animation workspace"]
+    fn compact_inspector_switches_pages_without_changing_the_study() {
+        let mut h = joint_harness();
+        h.app.run("motion.study", json!({
+            "steps":24,"keys":[{"joint":"Rail","index":0,"points":[[0,0],[24,40]]}]
+        })).unwrap();
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.frames(5);
+        for handle in ["ribbon:workspace", "workspace:menu:animation", "tab:ANIMATION EDIT"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(15);
+        }
+        let doc = h.app.session.doc.clone();
+        let initial = h.app.animation_workspace_state.selected;
+        for (handle, properties) in [("animation:properties:tab", true), ("animation:browser:tab", false)] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(5);
+            assert_eq!(h.app.animation_workspace_state.properties_tab, properties);
+            assert_eq!(h.app.animation_workspace_state.selected, initial);
             assert!(Arc::ptr_eq(&h.app.session.doc, &doc));
         }
     }
