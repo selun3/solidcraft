@@ -6641,3 +6641,28 @@ fn saved_camera_track_survives_movement_edits_undo_and_reopen() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.assembly.studies[0], before);
 }
+
+#[test]
+fn captions_survive_reopen_and_undo_without_changing_plain_markers_or_motion() {
+    let mut s = rail();
+    let study = run(&mut s, "motion.study", json!({"steps":24,"keys":[{"joint":"Rail","points":[[0,0],[24,12]]}]}))["study"].as_u64().unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    let markers = json!([{"step":2.5,"name":"Pieza A","caption_duration":4.5},{"step":4,"name":"Guide"},{"step":7,"name":"B","caption_duration":5}]);
+    run(&mut s, "motion.study", json!({"study":study,"markers":markers}));
+    let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let saved = &loaded.assembly.studies[0];
+    assert_eq!(saved.keys, before.keys);
+    assert!(serde_json::to_value(&saved.markers[1]).unwrap().get("caption_duration").is_none());
+    assert_eq!(saved.caption_at(2.0 / 24.0), None);
+    assert_eq!(saved.caption_at(4.0 / 24.0), Some(&saved.markers[0]));
+    assert_eq!(saved.caption_at(7.0 / 24.0), Some(&saved.markers[2]));
+    assert_eq!(saved.caption_at(12.0 / 24.0), None);
+    for duration in [0.0, 0.5, 5.0, 25.0] {
+        let mut bad = markers.clone();
+        bad[0]["caption_duration"] = json!(duration);
+        assert!(s.execute("motion.study", &json!({"study":study,"markers":bad})).is_err());
+    }
+    assert_eq!(s.doc.assembly.studies[0], *saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
+}

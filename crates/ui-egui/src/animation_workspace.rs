@@ -1527,6 +1527,21 @@ fn draw_monitor(
                 app.cam = camera;
             }
             crate::viewport::show(app, &mut viewport);
+            if app.animation_preview.is_some()
+                && let Some((key, _)) = &state.shown
+                && let Clip::Study(study_id) = key.clip
+                && let Some(study) = app.session.doc.assembly.studies.iter().find(|study| study.id == study_id)
+                && let Some(caption) = study.caption_at(key.index as f64 / key.last.max(1) as f64)
+            {
+                let painter = viewport.painter_at(canvas);
+                let width = (canvas.width() - 4.0 * t.space_8).max(1.0);
+                let galley = painter.layout(caption.name.clone(), egui::FontId::proportional(t.font_body), t.text, width);
+                let origin = egui::pos2(canvas.center().x - galley.size().x * 0.5, canvas.bottom() - galley.size().y - t.space_12);
+                let bounds = egui::Rect::from_min_size(origin, galley.size()).expand(t.space_4);
+                painter.rect_filled(bounds, t.radius_sm, t.panel);
+                painter.galley(origin, galley, t.text);
+                crate::scenario::publish_rect("animation:monitor:caption", bounds.intersect(canvas));
+            }
             if review_camera.is_some() {
                 app.cam = stored_camera;
             }
