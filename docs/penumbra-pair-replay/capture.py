@@ -1,4 +1,4 @@
-"""Audit the last recorded same-shell contest per pixel in a Final snapshot."""
+"""Audit the priority same-shell contest per pixel in a Final snapshot."""
 import argparse
 from collections import Counter
 import json
@@ -19,7 +19,18 @@ def unpack(path, width):
 
 def audit(geometry, snapshot, output):
     triangles = unpack(geometry, 36)
-    pixels = unpack(snapshot, 24)
+    records = unpack(snapshot, 28)
+    pixels = records[:, :24]
+    counters = records[:, 24:]
+    if (not np.isfinite(counters).all() or np.any(counters < 0)
+            or np.any(counters >= 2**24) or np.any(counters != np.floor(counters))):
+        raise ValueError("invalid or saturated counters")
+    occupied, total, interior, ties = counters.T
+    if (np.any(interior > occupied) or np.any(interior > total) or np.any(ties > total)
+            or np.any((total > 0) != (pixels[:, 19] != 0))
+            or np.any((ties > 0) != (pixels[:, 18] != 0))
+            or np.any((ties == 0) & ((interior > 0) != (pixels[:, 3] != 0)))):
+        raise ValueError("inconsistent contest priority")
     ids = np.flatnonzero(pixels[:, 19])
     if not len(ids):
         raise ValueError("no same-shell contests recorded")
@@ -51,7 +62,9 @@ def audit(geometry, snapshot, output):
         for start in range(0, len(ids), 73728):
             batch = output / f"batch-{start:06}"
             batch.mkdir()
-            with (batch / "queries.bin").open("xb") as queries, (batch / "expected.bin").open("xb") as expected:
+            with ((batch / "queries.bin").open("xb") as queries,
+                  (batch / "expected.bin").open("xb") as expected,
+                  (batch / "owners.bin").open("xb") as owners):
                 for pixel in ids[start:start + 73728]:
                     row = pixels[pixel]
                     if not np.isfinite(row).all() or not np.equal(row[12:], np.floor(row[12:])).all():
@@ -86,6 +99,7 @@ def audit(geometry, snapshot, output):
                     for v in (*vertices[0], *vertices[1], *q[2:]):
                         queries.write(struct.pack("<3f4x", *v))
                     expected.write(struct.pack("<I", result))
+                    owners.write(struct.pack("<ffIII", row[7], row[11], first, second, winner))
                     outcome = ("no_hit" if result == 0 else "tie" if result == 3 else
                                "agree" if result == winner else "different")
                     stats[outcome] += 1
@@ -96,7 +110,9 @@ def audit(geometry, snapshot, output):
                                           shell=float(a[3]), indices=[i, j], planes=[float(a[16]), float(b[16])],
                                           oriented=[first, second], ambiguous=ambiguous,
                                           local=winner, geometric=result)), file=log)
-    return dict(pixels=len(pixels), triangles=len(triangles), contests=len(ids), **stats)
+    events = dict(zip(("occupied_hits", "comparisons", "interior_comparisons", "ambiguous_comparisons"),
+                      map(int, counters.sum(axis=0, dtype=np.float64))))
+    return dict(pixels=len(pixels), triangles=len(triangles), contests=len(ids), events=events, **stats)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 diff --git a/crates/gpu/src/wavefront/core.rs b/crates/gpu/src/wavefront/core.rs
-index 7e9d836e51546..34266825d9d91 100644
+index 7e9d836e51546..5de2cff1a3cd9 100644
 --- a/crates/gpu/src/wavefront/core.rs
 +++ b/crates/gpu/src/wavefront/core.rs
 @@ -1382,6 +1382,12 @@ impl Run {
@@ -20,7 +20,7 @@ index 7e9d836e51546..34266825d9d91 100644
          let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, queue_usage);
          let film_bytes = u64::from(pixels) * if selected == 0 && !gpu.recovers_scene() { 16 } else { 32 };
 -        let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
-+        let film = empty("linear film", u64::from(pixels)*128, B::STORAGE | B::COPY_SRC | B::COPY_DST);
++        let film = empty("linear film", u64::from(pixels)*144, B::STORAGE | B::COPY_SRC | B::COPY_DST);
          let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
          let lights = init("studio lights", &light_data, B::UNIFORM);
          let (auxiliary, atlas_lease) = if let Some(data) = caustic_data.as_ref() {
@@ -29,10 +29,10 @@ index 7e9d836e51546..34266825d9d91 100644
          let image_bytes = self.pixels as usize * 16;
          let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
 +        let pairs = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-+            label: Some("pair capture"), size: image_bytes as u64 * 6,
++            label: Some("pair capture"), size: image_bytes as u64 * 7,
 +            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
 +        });
-+        encoder.copy_buffer_to_buffer(&self.film, image_bytes as u64 * 2, &pairs, 0, image_bytes as u64 * 6);
++        encoder.copy_buffer_to_buffer(&self.film, image_bytes as u64 * 2, &pairs, 0, image_bytes as u64 * 7);
          encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, read_bytes);
          let index = self.gpu.queue.submit([encoder.finish()]);
          let slice = self.readback.slice(..read_bytes);
@@ -54,7 +54,7 @@ index 7e9d836e51546..34266825d9d91 100644
      }
      pub(super) fn begin_read(&mut self, region: [u32; 4], mode: u8) -> Result<TileRead> {
 diff --git a/crates/gpu/src/wavefront/wavefront.wgsl b/crates/gpu/src/wavefront/wavefront.wgsl
-index 7b1009ba3c761..cf48334f34977 100644
+index 7b1009ba3c761..ed79234b561bf 100644
 --- a/crates/gpu/src/wavefront/wavefront.wgsl
 +++ b/crates/gpu/src/wavefront/wavefront.wgsl
 @@ -453,6 +453,8 @@ fn tie_precedes(a:Triangle,b:Triangle)->bool {
@@ -66,12 +66,16 @@ index 7b1009ba3c761..cf48334f34977 100644
  fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>, only:f32) -> Hit {
      var result=Hit(end,MISS,0u);
      let volume_origin=excluded==SUBSURFACE_ORIGIN;
-@@ -526,6 +528,16 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
+@@ -526,6 +528,21 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                      orientation=select((side<0.0),(side>0.0),occupied);
                      let ambiguous=same_best && abs(dist-result.distance)<=tie && orientation!=best_orientation;
                      take=select(dist<result.distance,orientation,ambiguous);
-+                    if same_best && replay_active {
-+                        let j=2u*camera.dims.x*camera.dims.y+6u*replay_pixel;
++                    if replay_active {
++                        let j=2u*camera.dims.x*camera.dims.y+7u*replay_pixel;
++                        let counts=film[j+6u];
++                        film[j+6u]=counts+vec4(f32(occupied),f32(same_best),f32(same_best && occupied),f32(ambiguous));
++                        let keep=ambiguous || (counts.w==0.0 && (occupied || counts.z==0.0));
++                        if same_best && keep {
 +                        let xy=film_xy(replay_pixel);
 +                        film[j+5u]=vec4<f32>(vec2<f32>(xy),vec2<f32>(camera.film_window.xy));
 +                        film[j]=vec4(o,medium);
@@ -79,11 +83,12 @@ index 7b1009ba3c761..cf48334f34977 100644
 +                        film[j+2u]=vec4(origin_low,dist);
 +                        film[j+3u]=vec4(f32(result.index),f32(index),f32(camera.dims.w),select(-1.0,f32(excluded),excluded<arrayLength(&triangles)));
 +                        film[j+4u]=vec4(f32(best_orientation),f32(orientation),f32(ambiguous),1.0+f32(take));
++                        }
 +                    }
                  } else {
                      // A ray leaving a planar primitive cannot visit that
                      // same triangle again without an intervening bounce.
-@@ -939,7 +951,10 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
+@@ -939,7 +956,10 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
      if id.x>=atomicLoad(&incoming.size){return;}
      let i=incoming.ids[id.x]; var ray=rays[i];
      let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);

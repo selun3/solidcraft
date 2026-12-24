@@ -25,13 +25,19 @@ fn main() {
     assert!((1..=73728).contains(&n));
     assert_eq!(queries.len(), n * 144);
     assert_eq!(expected.len(), n * 4);
-    if !capture {
+    let owners = if capture {
+        let data = std::fs::read("owners.bin").unwrap();
+        assert_eq!(data.len(), n * 20);
+        data
+    } else {
         assert_eq!(n, 4608);
-    }
+        Vec::new()
+    };
+    let stride = if capture { 448 } else { 432 };
     // Repack each oracle row (nine padded vec3s) into two 144-byte
     // Triangle records and one 144-byte Ray. Poison unused components.
     let mut records = Vec::new();
-    for row in queries.chunks_exact(144) {
+    for (idx, row) in queries.chunks_exact(144).enumerate() {
         let mut bytes = [0x55u8; 432];
         for (i, dest) in [0, 16, 32, 144, 160, 176, 288, 384, 304].into_iter().enumerate() {
             bytes[dest..dest + 12].copy_from_slice(&row[i * 16..i * 16 + 12]);
@@ -42,6 +48,10 @@ fn main() {
             bytes[384..396].fill(0x55);
         }
         records.extend_from_slice(&bytes);
+        if capture {
+            // The fifth word is the observed winner. Never send it to the shader.
+            records.extend_from_slice(&owners[idx * 20..idx * 20 + 16]);
+        }
     }
     let wave = include_str!("../../crates/gpu/src/wavefront/wavefront.wgsl");
     let record = |name: &str| {
@@ -50,6 +60,13 @@ fn main() {
     };
     let comparator = include_str!("normalized.wgsl").split_once("@group(0)").unwrap().0;
     let source = [record("Triangle"), record("Ray"), comparator, include_str!("queue.wgsl")].join("\n");
+    let source = if capture {
+        assert_eq!(source.matches("ray: Ray }").count(), 1);
+        source.replace("ray: Ray }", "ray: Ray, contest: vec4<u32> }")
+            .replace("fn packed_order(i:u32, order:u32)->u32 {return order;}", include_str!("ownership.wgsl"))
+    } else {
+        source
+    };
     let m = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)) });
     let pipeline = |name| {
         d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -91,7 +108,7 @@ fn main() {
             }
             _ => deferred.iter().copied().take(65).collect(),
         };
-        let input: Vec<u8> = indices.iter().flat_map(|&i| records[i * 432..i * 432 + 432].iter().copied()).collect();
+        let input: Vec<u8> = indices.iter().flat_map(|&i| records[i * stride..(i + 1) * stride].iter().copied()).collect();
         use wgpu::BufferUsages as U;
         let src = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &input, usage: U::STORAGE });
         let size = (indices.len() * 8) as u64;
@@ -147,7 +164,12 @@ fn main() {
             for (&idx, r) in indices.iter().zip(rows.chunks_exact(8)) {
                 let want = word(&expected[4 * idx..]);
                 assert_ne!(word(&r[4..]) & 0x80000000, 0, "unwritten result at {idx}");
-                assert_eq!(word(&r[4..]) & 0x7fffffff, want, "{case} {mode} at {idx}");
+                let packed = word(&r[4..]) & 0x7fffffff;
+                assert_eq!(packed & 255, want, "{case} {mode} at {idx}");
+                if capture {
+                    let local = word(&owners[20 * idx + 16..]);
+                    assert_eq!(packed >> 8, local, "ownership mismatch {mode} at {idx}");
+                }
                 let replay = word(r) == 4;
                 if replay {
                     count += 1;
