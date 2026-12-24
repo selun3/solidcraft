@@ -312,3 +312,40 @@ surface offsets, optical tie orientation and renderer error propagation
 are not implemented by the benchmark. The reference precedes crossing
 recovery, scattering and emitter selection. Agreement on a queue does
 not establish full transport equivalence or justify a production switch.
+
+## Replay the production distance predicates on the selected triangle
+
+Use a fresh queue work directory for each capture. This opt-in test keeps
+the same A arm, hardware enumeration, comparator and distance tolerance.
+Only B's final triangle evaluation changes.
+
+~~~bash
+work="$SCRATCH/parity-01"
+python3 -B "$driver/queues.py" "$CAPTURE" --prepare "$work"
+RT_SCENE_DIR="$work" RT_SIDECAR_DIR="$CAPTURE" RT_WITNESS_EXCLUSIVE=1 \
+    "$bin" --ignored --exact abba::bvh_parity --nocapture
+python3 -B "$driver/queues.py" "$CAPTURE" --verify "$work"
+~~~
+
+The Rust harness checks the queue and sidecar hashes, maps submitted slots
+to before.bin, checks the query origin, direction and exclusion, and
+uploads the original Camera plus one vec4 per submitted ray. The vec4
+contains the carried origin residual only when shadow_segment.w is negative,
+and medium.w. Camera, Triangle, ordinary and shell distance predicates,
+EPS and compensation must match the captured shader sections. Only the
+static reviewed code is compiled. Neither arm reads reference.bin.
+
+After choosing a primitive, B applies the captured shell eligibility,
+previous-plane and medium conditions and computes the distance with
+shell_triangle_hit or triangle_hit. A rejected winner fails validation
+instead of reporting an invented replacement hit. The hardware query
+still uses the high origin and excludes only the source primitive. It
+does not apply Penumbra's optical rules to every candidate, handle
+analytic surfaces or resolve competing interface ownership. Its limit
+is the original segment end. This is a diagnostic of distance on the
+chosen triangle, not a production traversal replacement.
+
+Check arms["scene.bin"] for the hardware result and arms["bvh.bin"] for
+the separate software enumeration control. --strict still requires both
+arms and every captured slot. A passing hardware arm alone does not
+qualify the complete experiment.

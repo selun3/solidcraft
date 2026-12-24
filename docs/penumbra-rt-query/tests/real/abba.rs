@@ -146,7 +146,14 @@ fn bvh_refined() -> R<()> {
     compare(Arms::BvhVsRefined)
 }
 
+#[test]
+#[ignore = "exclusive RADV plus queues.py --prepare and RT_SIDECAR_DIR"]
+fn bvh_parity() -> R<()> {
+    compare(Arms::BvhVsParity)
+}
+
 enum Arms {
+    BvhVsParity,
     BvhVsRaw,
     BvhVsRefined,
     RawVsRefined,
@@ -217,6 +224,18 @@ fn compare(arms: Arms) -> R<()> {
     let rays = read("rays.bin", 48_000_000)?;
     let count = scene::check_input(&rays, triangles)?;
     let start = Instant::now();
+    let sidecar = if matches!(arms, Arms::BvhVsParity) {
+        let state = parity::load(&root, &geo, &rays, RAW)?;
+        println!(
+            "sidecar_us={} additional_bytes={}",
+            start.elapsed().as_micros(),
+            state.camera.len() + state.paths.len()
+        );
+        Some(state)
+    } else {
+        None
+    };
+    let start = Instant::now();
     let (device, queue) = pinned_device(triangles)?;
     println!(
         "triangles={triangles} rays={count} device_us={}",
@@ -242,6 +261,21 @@ fn compare(arms: Arms) -> R<()> {
     );
     let start = Instant::now();
     let (b, refined) = match arms {
+        Arms::BvhVsParity => {
+            let state = sidecar.as_ref().ok_or("missing path metadata")?;
+            (
+                hardware_with_context(
+                    &device,
+                    &queue,
+                    &rt,
+                    &rays,
+                    &state.shader,
+                    Some(&geo),
+                    Some((&state.paths, &state.camera)),
+                )?,
+                true,
+            )
+        }
         Arms::BvhVsRaw => (hardware_input(&device, &queue, &rt, &rays, RAW)?, false),
         _ => (
             hardware_with_geometry(&device, &queue, &rt, &rays, &refined_source()?, Some(&geo))?,

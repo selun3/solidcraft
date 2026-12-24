@@ -204,6 +204,18 @@ fn hardware_with_geometry(
     shader: &str,
     original: Option<&[u8]>,
 ) -> R<Hw> {
+    hardware_with_context(device, queue, rt, input, shader, original, None)
+}
+
+fn hardware_with_context(
+    device: &w::Device,
+    queue: &w::Queue,
+    rt: &RtGeometry,
+    input: &[u8],
+    shader: &str,
+    original: Option<&[u8]>,
+    context: Option<(&[u8], &[u8])>,
+) -> R<Hw> {
     if input.is_empty() || input.len() % 48 != 0 {
         return Err("invalid ray records".into());
     }
@@ -259,6 +271,29 @@ fn hardware_with_geometry(
         entries.push(w::BindGroupEntry {
             binding: 3,
             resource: buffer.as_entire_binding(),
+        });
+    }
+    let state = context.map(|(paths, camera)| {
+        let upload = |contents, usage| {
+            device.create_buffer_init(&w::util::BufferInitDescriptor {
+                label: Some("frozen path state"),
+                contents,
+                usage,
+            })
+        };
+        (
+            upload(paths, w::BufferUsages::STORAGE),
+            upload(camera, w::BufferUsages::UNIFORM),
+        )
+    });
+    if let Some((paths, camera)) = &state {
+        entries.push(w::BindGroupEntry {
+            binding: 4,
+            resource: paths.as_entire_binding(),
+        });
+        entries.push(w::BindGroupEntry {
+            binding: 5,
+            resource: camera.as_entire_binding(),
         });
     }
     let bind = device.create_bind_group(&w::BindGroupDescriptor {
@@ -605,3 +640,6 @@ mod scene;
 
 #[path = "real/abba.rs"]
 mod abba;
+
+#[path = "real/parity.rs"]
+mod parity;
