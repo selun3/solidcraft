@@ -151,7 +151,7 @@ fn build(gpu: &Device, bytes: &[u8]) -> Result<w::Tlas> {
         let mut encoder = device.create_command_encoder(&Default::default());
         let entry = w::BlasBuildEntry {
             blas: &blas,
-            geometries: w::BlasGeometries::TriangleGeometries(vec![w::BlasTriangleGeometry {
+            geometry: w::BlasGeometries::TriangleGeometries(vec![w::BlasTriangleGeometry {
                 size: &size,
                 vertex_buffer: &verts,
                 first_vertex: 0,
