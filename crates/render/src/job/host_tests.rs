@@ -543,6 +543,7 @@ fn ui_cancel_duration_is_fixed_before_the_first_terminal_status_read() {
         let mut data = job.0.data.lock().unwrap();
         assert_eq!(data.progress.phase, Phase::Cancelled);
         let elapsed = data.ui_cancel_elapsed.unwrap();
+        assert!(*job.0.traced_release.get().unwrap() >= elapsed);
         job.0.publish_cancelled(&mut data);
         assert_eq!(data.ui_cancel_elapsed, Some(elapsed));
     }
@@ -1497,13 +1498,17 @@ fn cancellation_phase_precedes_the_actual_work_release_barrier() {
     let (host, job, mut running, _) = pending_digest_fixture();
     assert!(!job.work_released());
     assert!(host.admitted_bytes() > 0);
+    job.0.ui_cancel_started.set(web_time::Instant::now()).unwrap();
     job.cancel().unwrap();
     assert!(!running.guarded_step(1));
     assert_eq!(job.status().unwrap().progress.phase, Phase::Cancelled);
+    assert!(job.0.traced_release.get().is_none());
+    let before_drop = job.0.ui_cancel_started.get().unwrap().elapsed();
     assert!(!job.work_released(), "terminal status cannot admit a competing near-pool-sized job yet");
     assert!(host.admitted_bytes() > 0, "the Running owner still holds its work reservation");
     drop(running);
     assert!(job.work_released());
+    assert!(*job.0.traced_release.get().unwrap() >= before_drop);
     assert_eq!(host.admitted_bytes(), fixed_request_metadata_bytes());
     drop(job);
     assert_eq!(host.admitted_bytes(), 0);
@@ -1518,6 +1523,7 @@ fn queued_cancellation_releases_only_when_its_capture_and_reservation_drop() {
     assert!(host.admitted_bytes() > 0);
     assert!(!host.pump(1).unwrap());
     assert!(job.work_released());
+    assert!(job.0.traced_release.get().is_none());
     assert_eq!(host.admitted_bytes(), fixed_request_metadata_bytes());
     drop(job);
     assert_eq!(host.admitted_bytes(), 0);
