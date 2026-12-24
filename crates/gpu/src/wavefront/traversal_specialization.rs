@@ -2,7 +2,9 @@
 const OPTICAL_START: usize = 8 * 16;
 const OPTICAL_END: usize = OPTICAL_START + 16 + 50 * 9 * 16;
 const UPPER: usize = OPTICAL_END + 16 + 40 * 16;
-const CAMERA_BYTES: usize = UPPER + 16;
+// camera_window_aspect appends seven direction/RGB pairs and one solar
+// disk after optical_upper. Admit only the original zero-extension case.
+const CAMERA_BYTES: usize = UPPER + 16 + 7 * 32 + 16;
 
 // Camera ABI: all optical words, including unused records and shadow masks,
 // must be zero. Reject a different ABI, not just a nonzero volume count.
@@ -19,7 +21,12 @@ pub(super) fn opaque_shader(source: &str) -> Option<String> {
     // excluded triangle, exact slab/triangle operations, distance limit,
     // strict closest-hit comparison, any-hit order and material filter.
     let start = "fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>, only:f32) -> Hit {";
-    let end = "fn cosine_direction(";
+    // Recovery changes equal-distance ordering, and the retained-crossing
+    // helper now follows this function. Never replace the helper itself.
+    if !source.contains("const RECOVER_OPTICAL_PATHS: bool = false;") || !source.contains("const RECOVERY_SHEETS: bool = false;") {
+        return None;
+    }
+    let end = "// A retained closed shell has already passed topology and separation checks.";
     let (prefix, rest) = source.split_once(start)?;
     let (old, suffix) = rest.split_once(end)?;
     // Refuse variants with a changed trace body, including a different BVH ABI.
@@ -30,11 +37,13 @@ pub(super) fn opaque_shader(source: &str) -> Option<String> {
     // also falls back until the specialization is reviewed again. FNV is
     // a source-change sentinel, not a cryptographic identity.
     let fingerprint = old.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
-    if fingerprint != 0xa3f3c5a9a3eb98b0 || old != reference || source.matches(start).count() != 1 {
+    if fingerprint != 0xc2f42857822c3dda || old != reference || source.matches(start).count() != 1 {
         return None;
     }
     let body = r#"
     var result=Hit(end,MISS,0u);
+    // With optical_meta.y == 0 the canonical volume-origin check always fails.
+    if excluded==SUBSURFACE_ORIGIN {return Hit(end,MISS,8u);}
     var cursor=0u;
     while cursor<arrayLength(&nodes) {
         let node=nodes[cursor]; cursor+=1u;
@@ -101,6 +110,9 @@ mod tests {
             camera[offset] = 0;
         }
         assert!(!opaque_camera(&camera[..CAMERA_BYTES - 1]));
+        assert!(!opaque_camera(&camera[..UPPER + 16]));
+        camera.push(0);
+        assert!(!opaque_camera(&camera));
     }
     #[test]
     fn exact_shader_markers() {
@@ -109,6 +121,13 @@ mod tests {
         assert!(opaque_shader(src).is_none());
         let candidate = opaque_shader(&threaded).unwrap();
         assert!(candidate.contains("if !box_hit(node,o,d,min(end,result.distance+0.0),false,false)"));
+        assert!(candidate.contains("if excluded==SUBSURFACE_ORIGIN {return Hit(end,MISS,8u);}"));
+        let helper = "fn recover_retained_crossing(";
+        assert_eq!(candidate.split_once(helper).unwrap().1, threaded.split_once(helper).unwrap().1);
+        for flag in ["RECOVER_OPTICAL_PATHS", "RECOVERY_SHEETS"] {
+            let enabled = threaded.replace(&format!("const {flag}: bool = false;"), &format!("const {flag}: bool = true;"));
+            assert!(opaque_shader(&enabled).is_none());
+        }
         assert!(opaque_shader(&candidate).is_none());
         assert!(opaque_shader(&threaded.replace("let tie=4.8e-7", "let tie=9.6e-7")).is_none());
         let unrolled = unrolled_slabs(&candidate).unwrap();
@@ -124,6 +143,9 @@ mod tests {
 // every glass primitive for the non-positive plane tag before packing.
 pub(super) fn analytic_camera(camera: &[u8]) -> bool {
     camera.len() == CAMERA_BYTES && matches!(u32::from_le_bytes(camera[128..132].try_into().unwrap()), 1..=50) && camera[136..140] == [0; 4]
+        // Keep new subsurface, nested and extended lighting paths generic.
+        && u32::from_le_bytes(camera[132..136].try_into().unwrap()) & !7 == 0
+        && camera[UPPER + 8..].iter().all(|&b| b == 0)
 }
 
 pub(super) fn analytic_shader(source: &str) -> Option<String> {
@@ -140,6 +162,20 @@ fn analytic_only() {
     assert!(!analytic_camera(&camera));
     camera[128] = 1;
     assert!(analytic_camera(&camera));
+    assert!(!analytic_camera(&camera[..UPPER + 16]));
+    camera[128] = 50;
+    assert!(analytic_camera(&camera));
+    camera[128] = 51;
+    assert!(!analytic_camera(&camera));
+    camera[128] = 1;
+    camera[132] = 8;
+    assert!(!analytic_camera(&camera));
+    camera[132] = 0;
+    for offset in UPPER + 8..CAMERA_BYTES {
+        camera[offset] = 1;
+        assert!(!analytic_camera(&camera));
+        camera[offset] = 0;
+    }
     camera[136] = 1;
     assert!(!analytic_camera(&camera));
     assert!(!analytic_camera(&camera[..140]));
