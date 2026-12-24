@@ -606,6 +606,8 @@ fn encode(
     camera: solidcraft_viewport::Camera,
     control: &JobControl,
 ) -> Result<()> {
+    let started = Instant::now();
+    let trace = std::env::var_os("SOLIDCRAFT_VIDEO_TIMING").is_some_and(|v| v == "1");
     let frames = span.output_frames();
     validate(path, options.size, frames)?;
     let mut request = plan(source, options, camera)?;
@@ -672,6 +674,9 @@ fn encode(
     let mut child = StopGuard(ffmpeg);
     let mut input = child.0.stdin.take().ok_or("FFmpeg input unavailable.")?;
     // The editor timeline has an inclusive endpoint; the video's exact duration uses [0, frames).
+    let prepared = started.elapsed();
+    let mut pipe_wait = Duration::ZERO;
+    let mut render_time = 0.0;
     let rendered = source.visit_animation_poses(
         motion,
         span.solver_pose_count(),
@@ -710,15 +715,28 @@ fn encode(
             } else {
                 frame.png()
             };
+            // FFmpeg runs concurrently. This is the caller's pipe latency,
+            // including backpressure, not the encoder's CPU time.
+            let writing = Instant::now();
             input.write_all(picture).map_err(|e| fail(format!("FFmpeg input: {e}")))?;
             let output_index = span.output_index(i).ok_or_else(|| solidcraft_engine::EngineError::Other("Frame outside export range.".into()))?;
-            control.complete_frame(output_index, elapsed);
+            let write_time = writing.elapsed();
+            render_time += elapsed;
+            pipe_wait += write_time;
+            control.complete_frame(output_index, elapsed + write_time.as_secs_f64());
+            if trace {
+                eprintln!(
+                    "solidcraft.video frame={} output={} render_us={:.0} pipe_us={} bytes={}",
+                    i, output_index, elapsed * 1e6, write_time.as_micros(), picture.len()
+                );
+            }
             // Park only after the current frame has reached the encoder.
             // A requested pause never discards a completed frame.
             control.wait_at_boundary().map_err(solidcraft_engine::EngineError::Other)?;
             Ok(())
         },
     );
+    let closing = Instant::now();
     drop(input);
     check(&control.cancelled)?;
     if let Err(e) = rendered {
@@ -732,6 +750,7 @@ fn encode(
             None => std::thread::sleep(POLL),
         }
     };
+    let drain = closing.elapsed();
     if !result.success() {
         use std::io::Read;
         let mut detail = String::new();
@@ -747,6 +766,14 @@ fn encode(
     // Hard link on the same filesystem: publish atomically, never overwrite a file
     // created since the picker opened. Drop then removes only the staging link.
     std::fs::hard_link(&output, path).map_err(|e| format!("Could not publish the video: {e}"))?;
+    if trace {
+        // Total includes pose evaluation, pauses and publication. Drain includes
+        // the polling interval and is independent of per-frame input writes.
+        eprintln!(
+            "solidcraft.video frames={} setup_us={} render_us={:.0} pipe_us={} drain_us={} wall_us={}",
+            frames, prepared.as_micros(), render_time * 1e6, pipe_wait.as_micros(), drain.as_micros(), started.elapsed().as_micros()
+        );
+    }
     Ok(())
 }
 
