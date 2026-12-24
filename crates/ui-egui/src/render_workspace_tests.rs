@@ -7823,6 +7823,29 @@ fn gpu_preparation_shows_shader_warning_then_reports_job_failure() {
 }
 
 #[test]
+fn render_failure_optical_gap_identifies_the_captured_pair() {
+    use solidcraft_engine::render::job::{ErrorCode, JobError};
+    let mut h = output_viewer_fixture();
+    h.call("ui.resize", json!({"width":900,"height":560}));
+    h.frames(3);
+    for reason in ["rejects touching or overlapping surfaces", "cannot certify sufficient optical clearance"] {
+        let detail = format!("Penumbra {reason} (render.scene indices: optical body 0, other body 1). Lens / Frame. Required gap > 0.001 mm.");
+        let error = JobError::new(ErrorCode::InvalidScene, detail);
+        let notice = failure::Notice::job(&error).unwrap();
+        assert_eq!(notice.help(), Some("render.failure.optical_gap"));
+        assert!(!notice.capacity);
+        failure::preparation(&mut h.app, &error.to_string(), &json!({"settings":{"width":96,"height":96}}));
+        h.frames(3);
+        assert!(crate::scenario::rect_of("dialog:report:render-failure-help").is_some());
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        assert!(h.app.render_workspace.view.failure_notice.is_none());
+        h.frames(3);
+    }
+    let unrelated = JobError::new(ErrorCode::InvalidScene, "unrelated optical clearance failure");
+    assert_eq!(failure::Notice::job(&unrelated).unwrap().help(), None);
+}
+
+#[test]
 fn render_failure_keeps_requested_output_and_separates_ram_pool_and_geometry() {
     use solidcraft_engine::render::job::{ErrorCode, JobError};
     let mut h = output_viewer_fixture();
