@@ -17,6 +17,10 @@ def generate(cli, root, reverse=False, triple=False):
         bodies.insert(0, ("Jacket", "solid.sphere", dict(radius=38), 1.15))
     if reverse:
         bodies.reverse()
+    write_scene(cli, root, shot, setup, bodies)
+
+
+def write_scene(cli, root, shot, setup, bodies, absorption=None):
     steps = [dict(command=cmd, params=dict(body_name=name, operation="new", **params))
              for name, cmd, params, _ in bodies]
     steps.append(dict(command="render.settings.set", params=dict(name=shot, set=setup)))
@@ -32,8 +36,11 @@ def generate(cli, root, reverse=False, triple=False):
     for idx, (name, _, _, ior) in enumerate(bodies):
         rev = cmd(source, "document.inspect", {})["revision"]
         dest = "nested.sc" if idx + 1 == len(bodies) else f"partial-{idx}.sc"
+        optics = dict(ior=ior, boundary="closed_mesh")
+        if absorption is not None:
+            optics["absorption_per_mm"] = absorption[idx]
         cmd(source, "render.optics.bind", dict(name=shot, body_index=idx, body_name=name,
-            expected_revision=rev, optics=dict(ior=ior, boundary="closed_mesh")), "--save", dest)
+            expected_revision=rev, optics=optics), "--save", dest)
         source = dest
 
 

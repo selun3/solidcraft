@@ -156,3 +156,24 @@ ties were retained in these four views.
 
 Run check_chain.py GEOMETRY_BIN on each capture, adding --triple for the
 three-body inputs. This test assumes only the generated optical bodies.
+
+## Three-layer absorption check
+
+With #75 and SOLIDCRAFT_EXPERIMENTAL_MESH_CONTAINMENT=1, use NumPy and
+the OpenEXR Python bindings to check a scene-linear export from the real
+desktop Render button. Use a fresh directory.
+
+    python -B beer.py generate "$CLI" beer-design
+
+Open beer-design/nested.sc, select the saved Optics | Penumbra shot and
+render with its saved camera, 64×64, 16 samples, 12 bounces, seed 2026,
+no denoising and linear EXR enabled. Export the original EXR.
+
+    python -B beer.py check "$EXR"
+
+All three cylinders have unit IOR. Ignoring the small angle off the axis,
+each contributes 4 mm of absorption along the central ray. The expected
+RGB is exp(−[0.44, 0.44, 0.38]). Compare all four center pixels at full
+coverage, with absolute tolerance 0.0002. This tests that leaving each
+child restores its parent medium. It does not test refractive angles.
+The native #75 run on RX 9070 XT had maximum absolute error 0.000001797.
