@@ -1,0 +1,171 @@
+{
+  "commands": [
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 100,
+        "width": 70,
+        "height": 2,
+        "corner": [
+          -50,
+          -35,
+          -2
+        ],
+        "body_name": "Base"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 48,
+        "width": 22,
+        "height": 18,
+        "corner": [
+          -25,
+          -10,
+          0
+        ],
+        "body_name": "Step"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 11,
+        "width": 14,
+        "height": 30,
+        "corner": [
+          25,
+          0,
+          0
+        ],
+        "body_name": "Post"
+      }
+    },
+    {
+      "command": "render.settings.capture_hdr",
+      "params": {
+        "name": "Optics | Penumbra",
+        "path": "showroom-ribbons.hdr",
+        "expected_sha256": "af6f479f9af614b15712fe7f3adf474fa081706d2f12073db6464fee4c1e4395",
+        "assume_linear_srgb": true,
+        "intensity": 0.45,
+        "rotation_rad": 0.3,
+        "set": {
+        "mode": "final",
+          "width": 640,
+          "height": 400,
+          "camera": {
+            "distance": 166.0,
+            "fov": 0.5235987755982988,
+            "pitch": 0.9948376736367679,
+            "roll": 0.0,
+            "target": [
+              0.0,
+              0.0,
+              5.4
+            ],
+            "up": "z",
+            "yaw": 0.34
+          },
+          "job": {
+            "method": "gpu_path",
+            "options": {
+              "denoise": true,
+              "lighting": {
+                "area_lights": [
+                  {
+                    "center": [
+                      -68.0,
+                      -62.0,
+                      86.0
+                    ],
+                    "radiance": [
+                      7.2,
+                      7.1,
+                      6.7
+                    ],
+                    "u": [
+                      18.0,
+                      0.0,
+                      0.0
+                    ],
+                    "v": [
+                      0.0,
+                      -12.0,
+                      0.0
+                    ]
+                  },
+                  {
+                    "center": [
+                      10.0,
+                      76.0,
+                      27.0
+                    ],
+                    "radiance": [
+                      7.3,
+                      8.1,
+                      9.2
+                    ],
+                    "u": [
+                      31.0,
+                      0.0,
+                      0.0
+                    ],
+                    "v": [
+                      0.0,
+                      -2.0,
+                      8.0
+                    ]
+                  },
+                  {
+                    "center": [
+                      82.0,
+                      -13.0,
+                      49.0
+                    ],
+                    "radiance": [
+                      3.4,
+                      3.7,
+                      4.2
+                    ],
+                    "u": [
+                      0.0,
+                      14.0,
+                      0.0
+                    ],
+                    "v": [
+                      4.0,
+                      0.0,
+                      -9.0
+                    ]
+                  }
+                ],
+                "environment": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "sun": null
+              },
+              "linear_exr": false,
+              "max_depth": 12,
+              "nested_media": false,
+              "samples": 16,
+              "seed": 6517,
+              "tone_map": "aces_fitted",
+              "transmission_samples": 1
+            },
+            "transparent_background": false
+          }
+        }
+      }
+    },
+    {
+      "command": "render.settings.get",
+      "params": {
+        "name": "Optics | Penumbra"
+      }
+    }
+  ]
+}

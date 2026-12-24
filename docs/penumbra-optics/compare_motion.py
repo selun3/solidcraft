@@ -16,7 +16,7 @@ import numpy as np
 from motion_quality import read, residuals
 
 
-def compare(directory, scene, count):
+def compare(directory, scene, count, candidate="B"):
     if count < 2:
         raise ValueError("need at least two camera positions")
     frames = {(arm, spp): [] for arm in "AB" for spp in (16, 64)}
@@ -25,7 +25,7 @@ def compare(directory, scene, count):
     first = None
     for step in range(count):
         for (arm, spp), images in frames.items():
-            stem = directory / arm / f"{scene}-{step}-{spp}"
+            stem = directory / (candidate if arm == "B" else arm) / f"{scene}-{step}-{spp}"
             settings, yaw, pixels = read(stem, spp)
             seed = settings[1].pop("seed")
             role = "reference" if arm == "R" else "candidate"
