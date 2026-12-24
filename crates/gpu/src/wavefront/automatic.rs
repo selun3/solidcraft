@@ -102,7 +102,8 @@ impl Automatic {
         }
         // The whole-film profile only admits one retained optical mesh.
         // Route potentially nested meshes to the existing bounded tiled proof.
-        let nested_meshes = self.whole.gpu.recovers_scene() && scene.meshes.iter().filter(|b| nested_mesh_material(b)).take(2).count() == 2;
+        let nested_meshes = (self.whole.gpu.recovers_scene() || strict_mesh_containment())
+            && scene.meshes.iter().filter(|b| nested_mesh_material(b)).take(2).count() == 2;
         if scene.has_transmission()
             && (nested_meshes
                 || scene.meshes.iter().any(|b| needs_tiled_shell(b.mesh.triangle_count()) && nested_mesh_material(b))

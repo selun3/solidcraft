@@ -255,7 +255,7 @@ pub(super) fn incompatible_shells(
                 Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra retained optical contact query budget exceeded"))
             } else if other.is_some_and(|g| !g.mesh) {
                 Err(scene_error("Penumbra retains the bounds guard for analytic optical volumes"))
-            } else if let Some(other) = other.filter(|g| recover && allow_nested(shell, g)) {
+            } else if let Some(other) = other.filter(|g| allow_nested(shell, g)) {
                 certify_relation(&bodies[shell.body], body, clearance, &mut budget, cancel).map(|relation| match relation {
                     ShellRelation::Separate => (),
                     ShellRelation::AContainsB => contains.push((shell.body, other.body)),
