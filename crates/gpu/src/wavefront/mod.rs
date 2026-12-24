@@ -20,7 +20,7 @@ mod core;
 mod film;
 mod geometry_admission;
 mod sample_batch;
-pub use automatic::{automatic_host, automatic_host_layout_diagnostics, final_host, final_host_on_adapter, strict_automatic_host};
+pub use automatic::{automatic_host, automatic_host_layout_diagnostics, desktop_optics_host, final_host, final_host_on_adapter, strict_automatic_host};
 mod hdr_environment;
 mod light_tree;
 mod surface_emission;

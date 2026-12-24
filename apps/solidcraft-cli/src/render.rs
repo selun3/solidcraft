@@ -82,6 +82,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut exposure = None;
     let mut runtime = RuntimeOptions::default();
     let mut memory_policy = NativeMemoryPolicy::AvailableRam;
+    let mut desktop_optics = false;
     let mut overwrite = false;
     let mut timeout = 120u64;
     let mut i = 1;
@@ -90,6 +91,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--progressive" => runtime.progressive = true,
             "--transparent" => runtime.transparent = true,
             "--overwrite" => overwrite = true,
+            "--desktop-optics" => desktop_optics = true,
             "--legacy-memory-admission" => memory_policy = NativeMemoryPolicy::SoftwarePoolOnly,
             "--out" | "--setup" | "--width" | "--height" | "--timeout" | "--samples" | "--max-depth" | "--seed" | "--exposure" | "--lighting"
             | "--tone-map" | "--environment" => {
@@ -143,7 +145,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Resolve saved intent before opening a GPU or explicitly settling geometry.
     // Width/height/exposure only change this validated inline settings clone.
     let params = runtime.request(&session, settings)?;
-    let gpu_host = solidcraft_gpu::wavefront::final_host().map_err(|e| e.to_string())?;
+    let gpu_host = if desktop_optics {
+        solidcraft_engine::note!("Penumbra desktop optics enabled. Ambiguous optical paths may retain finite contributions.");
+        solidcraft_gpu::wavefront::desktop_optics_host()
+    } else {
+        solidcraft_gpu::wavefront::final_host()
+    }
+    .map_err(|e| e.to_string())?;
     gpu_host.set_native_memory_policy(memory_policy);
     session.register_render_job_host(gpu_host.clone()).map_err(|e| e.to_string())?;
     let rendered = render(&mut session, params, setup.is_none(), &out, overwrite, timeout);

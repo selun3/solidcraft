@@ -34,15 +34,28 @@ fn open_automatic_host(light_tree: bool, recover: bool) -> Result<(ImageHost, Ar
 
 /// Headless final renders exclude software adapters, even under auto policy.
 pub fn final_host() -> Result<ImageHost> {
+    headless_host(false)
+}
+
+/// Headless desktop optics with the same hardware-only selection as strict Final.
+pub fn desktop_optics_host() -> Result<ImageHost> {
+    headless_host(true)
+}
+
+fn headless_host(recover: bool) -> Result<ImageHost> {
     let policy = crate::env::policy().map_err(device_error)?;
     let (adapter, _) = solidcraft_viewport_gpu::select::pick_path(policy, |info| info.device_type != wgpu::DeviceType::Cpu)
         .ok_or_else(|| device_error("Penumbra requires an available Vulkan or Metal GPU"))?;
-    final_host_on_adapter(&adapter)
+    host_on_adapter(&adapter, recover)
 }
 
 /// Keep the viewport adapter identity, but use an independent Penumbra device.
 /// A smaller storage envelope is still the same compute integrator.
 pub fn final_host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
+    host_on_adapter(adapter, false)
+}
+
+fn host_on_adapter(adapter: &wgpu::Adapter, recover: bool) -> Result<ImageHost> {
     let info = adapter.get_info();
     let policy = crate::env::policy().map_err(device_error)?;
     if !matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal)
@@ -52,7 +65,7 @@ pub fn final_host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
         return Err(device_error("Penumbra requires an allowed Vulkan or Metal GPU"));
     }
     let gpu = Device::open_adapter(adapter, 8, 6, true).or_else(|_| Device::open_adapter(adapter, 8, 6, false)).map_err(device_error)?;
-    Ok(automatic_device(gpu, false, false)?.0)
+    Ok(automatic_device(gpu, false, recover)?.0)
 }
 
 fn automatic_device(gpu: Device, light_tree: bool, recover: bool) -> Result<(ImageHost, Arc<LayoutCache>)> {
