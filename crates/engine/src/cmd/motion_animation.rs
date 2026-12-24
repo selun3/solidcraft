@@ -83,21 +83,27 @@ fn prepare_base_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) ->
                 if p.get("study").is_some() {
                     let index = super::study_index(s, p, cmd)?;
                     let study = s.doc.assembly.studies.get(index).ok_or_else(|| bad(cmd, "study"))?;
+                    if p.get("joint").is_some() {
+                        return Err(bad(cmd, "give `study` or `joint`, not both"));
+                    }
+                    // Filter before deriving both the prescribed DOFs and the per-frame values.
+                    // An omitted DOF may still follow constraints. Analysis keeps the full study.
+                    let mut playback = study.clone();
+                    playback.keys.retain(|key| !key.animation_muted);
                     if let Some(track) = &study.explode {
-                        if p.get("joint").is_some() {
-                            return Err(bad(cmd, "choose a study or a joint"));
-                        }
                         study.validate_editor_metadata().map_err(|why| bad(cmd, why))?;
                         s.check_combined_motion(study, cmd)?;
-                        let drive = if study.keys.is_empty() {
+                        let drive = if playback.keys.is_empty() {
                             None
                         } else {
-                            let (_, given, plan) = super::study_drive_plan(s, study.clone(), cmd)?;
+                            let (_, given, plan) = super::study_drive_plan(s, playback, cmd)?;
                             Some(Box::new(Motion::Drive(given, plan)))
                         };
                         let moves = super::study_explode_moves(s, track, cmd)?;
                         return Ok((study.steps.saturating_add(1) as usize, Motion::ExplodeKeyed(moves, track.clone(), study.steps, drive)));
                     }
+                    let (default, given, plan) = super::study_drive_plan(s, playback, cmd)?;
+                    return Ok((default, Motion::Drive(given, plan)));
                 }
                 let (default, given, plan) = motion_plan(s, p, cmd)?;
                 (default, Motion::Drive(given, plan))

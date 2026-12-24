@@ -78,6 +78,9 @@ impl StudyEasing {
 /// (radians, mm), interpolated per segment by `easings` / `curves` and held outside endpoints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StudyKey {
+    /// Omit this drive in Animation only. Physical analysis still uses the saved points.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub animation_muted: bool,
     pub joint: u64,
     #[serde(default)]
     pub index: usize,
@@ -625,6 +628,7 @@ mod tests {
     #[test]
     fn keys_interpolate_and_hold() {
         let k = StudyKey {
+            animation_muted: false,
             joint: 1,
             index: 0,
             points: vec![(0.0, 0.0), (10.0, 1.0), (20.0, -1.0)],
@@ -636,12 +640,13 @@ mod tests {
         assert_eq!(k.value_at(5.0), Some(0.5));
         assert_eq!(k.value_at(15.0), Some(0.0));
         assert_eq!(k.value_at(99.0), Some(-1.0));
-        assert_eq!(StudyKey { joint: 1, index: 0, points: vec![], exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() }.value_at(1.0), None);
+        assert_eq!(StudyKey { animation_muted: false, joint: 1, index: 0, points: vec![], exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() }.value_at(1.0), None);
     }
 
     #[test]
     fn study_key_exprs_round_trip_and_normalize() {
         let mut plain = StudyKey {
+            animation_muted: false,
             joint: 1,
             index: 0,
             points: vec![(0.0, 0.0), (10.0, 5.0)],
@@ -664,6 +669,7 @@ mod tests {
         assert_eq!(back_legacy, plain);
 
         let mut expr_key = StudyKey {
+            animation_muted: false,
             joint: 1,
             index: 0,
             points: vec![(0.0, 0.0), (10.0, 5.0), (20.0, 10.0)],
@@ -691,6 +697,7 @@ mod tests {
     #[test]
     fn easings_and_step_t_curves_evaluate_segments_and_protect_local_vars() {
         let k = StudyKey {
+            animation_muted: false,
             joint: 1,
             index: 0,
             points: vec![(0.0, 0.0), (10.0, 100.0), (20.0, 0.0)],
@@ -708,6 +715,7 @@ mod tests {
         doc.set_param("t", "999", Some("mm"), None).unwrap();
         let params = crate::joints::Params::new(&doc);
         let curve_key = StudyKey {
+            animation_muted: false,
             joint: 1,
             index: 0,
             points: vec![(0.0, 0.0), (10.0, 40.0)],
@@ -809,6 +817,7 @@ mod guarded_segment_easing_tests {
     #[test]
     fn exact_endpoints_and_formula_guard_preserve_payload() {
         let mut track = StudyKey {
+            animation_muted: false,
             joint: 7,
             index: 0,
             points: vec![(0., 0.), (2.125, 2.), (5.5, 4.), (8., 4.)],

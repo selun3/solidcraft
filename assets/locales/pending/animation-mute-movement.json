@@ -1,0 +1,42 @@
+{
+  "en": {
+    "animation.movement.mute": "Mute in Animation",
+    "animation.movement.muted": "Muted"
+  },
+  "es": {
+    "animation.movement.mute": "Silenciar en Animación",
+    "animation.movement.muted": "Silenciada"
+  },
+  "ca": {
+    "animation.movement.mute": "Silencia a Animació",
+    "animation.movement.muted": "Silenciada"
+  },
+  "ar": {
+    "animation.movement.mute": "كتم في الحركة",
+    "animation.movement.muted": "مكتوم"
+  },
+  "de": {
+    "animation.movement.mute": "In Animation stummschalten",
+    "animation.movement.muted": "Stumm"
+  },
+  "he": {
+    "animation.movement.mute": "השתקה בהנפשה",
+    "animation.movement.muted": "מושתק"
+  },
+  "ja": {
+    "animation.movement.mute": "アニメーションでミュート",
+    "animation.movement.muted": "ミュート中"
+  },
+  "ko": {
+    "animation.movement.mute": "애니메이션에서 끄기",
+    "animation.movement.muted": "꺼짐"
+  },
+  "vi": {
+    "animation.movement.mute": "Tắt trong hoạt ảnh",
+    "animation.movement.muted": "Đã tắt"
+  },
+  "zh": {
+    "animation.movement.mute": "在动画中禁用",
+    "animation.movement.muted": "已禁用"
+  }
+}

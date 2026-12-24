@@ -195,6 +195,7 @@ fn every_source() -> Document {
         name: "S".into(),
         steps: 10,
         keys: vec![StudyKey {
+            animation_muted: false,
             joint: 1,
             index: 0,
             points: vec![(0.0, 0.0), (10.0, 40.0)],

@@ -34,6 +34,7 @@ fn schemas_and_the_key_check_agree() {
             "light_keys",
             "light_muted",
             "markers",
+            "mute_movement",
             "name",
             "params",
             "remove_joint_track",
@@ -734,4 +735,77 @@ fn study_visibility_nested_copies_and_empty_frames_survive_trim() {
         assert!(s.visibility.hidden_occurrences.is_empty());
         assert!(std::sync::Arc::ptr_eq(&original, &s.doc));
     }
+}
+
+#[test]
+fn movement_mute_filters_only_animation_drives_and_keeps_physical_motion() {
+    fn frames(s: &Session, id: &Value, start: usize) -> Vec<Vec<solidcraft_doc::Mat>> {
+        let mut poses = Vec::new();
+        s.visit_animation_poses(&json!({"study":id}), 9, start..9, || false, |_, pose| {
+            poses.push(pose.doc.occurrences.iter().map(|o| o.transform).collect());
+            Ok(())
+        }).unwrap();
+        poses
+    }
+    let mut s = door();
+    s.param_check = ParamCheck::Strict;
+    let slide = json!({"joint":"Rail","points":[[0,0],[8,12]]});
+    let hinge = json!({"joint":"Hinge","points":[[0,0],[8,45]]});
+    let id = s.execute("motion.study", &json!({"steps":8,"keys":[hinge,slide]})).unwrap()["study"].clone();
+    let control = s.execute("motion.study", &json!({"steps":8,"keys":[slide]})).unwrap()["study"].clone();
+    let active = frames(&s, &id, 0);
+    let reference = frames(&s, &control, 0);
+    assert_ne!(reference[0], reference[8]);
+    assert_ne!(active[8], reference[8]);
+    for index in 0..2 {
+        let joint = s.doc.assembly.studies[0].keys[index].joint;
+        let op = json!({"revision":s.revision,"joint":joint,"index":0,"muted":true});
+        s.execute("motion.study", &json!({"study":id,"mute_movement":op})).unwrap();
+        if index == 0 {
+            assert_eq!(frames(&s, &id, 0), reference);
+            assert_eq!(frames(&s, &id, 4), reference[4..]);
+        }
+    }
+    let muted = frames(&s, &id, 0);
+    assert!(muted.iter().all(|pose| pose == &muted[0]));
+    let physical = s.execute("motion.play", &json!({"study":id,"step":8})).unwrap();
+    assert_eq!(physical["moved"], true);
+    assert_eq!(physical["values"].as_array().unwrap().len(), 2);
+    for (occurrence, expected) in s.doc.occurrences.iter().zip(&active[8]) {
+        for (a, b) in occurrence.transform.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn movement_mute_rejects_stale_edits_and_survives_round_trip() {
+    let mut s = door();
+    s.param_check = ParamCheck::Strict;
+    let key = hinge_key(json!(30));
+    let id = s.execute("motion.study", &json!({"keys":[key]})).unwrap()["study"].clone();
+    let joint = s.doc.assembly.studies[0].keys[0].joint;
+    let op = json!({"revision":s.revision,"joint":joint,"index":0,"muted":true});
+    s.execute("motion.study", &json!({"study":id,"mute_movement":op})).unwrap();
+    let saved = s.doc.clone();
+    for illegal in [
+        json!({"study":id,"mute_movement":op}),
+        json!({"study":id,"mute_movement":null}),
+        json!({"study":id,"mute_movement":{"revision":s.revision,"joint":joint,"index":1,"muted":false}}),
+        json!({"study":id,"mute_movement":{"revision":s.revision,"joint":joint,"index":0,"muted":false},"steps":60}),
+        json!({"study":id,"keys":[{"joint":joint,"points":[[0,1]],"animation_muted":null}]})
+    ] {
+        assert!(s.execute("motion.study", &illegal).is_err());
+        assert_eq!(s.doc, saved);
+    }
+    let reopened = solidcraft_doc::Document::from_json(&saved.to_json_checked().unwrap()).unwrap();
+    assert!(reopened.assembly.studies[0].keys[0].animation_muted);
+    s.execute("motion.study", &json!({"study":id,"keys":[key]})).unwrap();
+    let listed = s.execute("motion.list", &json!({})).unwrap()["studies"][0]["keys"].clone();
+    assert_eq!(listed[0]["animation_muted"], true);
+    s.execute("motion.study", &json!({"keys":listed})).unwrap();
+    assert!(s.doc.assembly.studies[1].keys[0].animation_muted);
+    s.execute("motion.study", &json!({"study":id,"remove_joint_track":{"joint":joint,"index":0}})).unwrap();
+    s.execute("motion.study", &json!({"study":id,"keys":[key]})).unwrap();
+    assert!(!s.doc.assembly.studies[0].keys[0].animation_muted);
 }

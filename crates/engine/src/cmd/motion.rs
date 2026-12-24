@@ -129,6 +129,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
+         mute_movement?: {revision,joint,index,muted} (omit this drive from Animation preview and export only); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
          explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration,orbit?:{camera,name}} (add a free joint axis and optional camera orbit); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); light_muted?: bool (suspend the study light without removing keys); visibility_keys?: [{step,path,hidden}] (placement masks sorted by step then path); light_keys?: [{step,intensity,azimuth,elevation}] (directional light, angles in degrees); markers?: [{step,name,caption_duration?}] (replace annotations); \
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
@@ -1471,7 +1472,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     if let Some((field, raw)) =
-        ["retime_movement", "duplicate_movement", "demonstrate_movement"].into_iter().find_map(|field| p.get(field).map(|raw| (field, raw)))
+        ["retime_movement", "duplicate_movement", "demonstrate_movement", "mute_movement"].into_iter().find_map(|field| p.get(field).map(|raw| (field, raw)))
     {
         if p.as_object().is_none_or(|args| args.keys().any(|key| key != "study" && key != field)) {
             return Err(bad(cmd, format!("{field} cannot be combined with other study edits")));
@@ -1479,7 +1480,20 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         let index = existing.ok_or_else(|| bad(cmd, format!("{field} requires an existing study")))?;
         let before = &s.doc.assembly.studies[index];
         let mut after = before.clone();
-        let keys = if field == "demonstrate_movement" {
+        let keys = if field == "mute_movement" {
+            let op = serde_json::from_value::<crate::schema::motion::MuteMovement>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            if op.revision != s.revision {
+                return Err(bad(cmd, "stale movement edit"));
+            }
+            let mut tracks = before.keys.clone();
+            let mut matches = tracks.iter_mut().filter(|k| (k.joint, k.index) == (op.joint, op.index));
+            let track = matches.next().ok_or_else(|| bad(cmd, "missing joint track"))?;
+            if matches.next().is_some() {
+                return Err(bad(cmd, "ambiguous joint track"));
+            }
+            track.animation_muted = op.muted;
+            Ok(tracks)
+        } else if field == "demonstrate_movement" {
             let op = serde_json::from_value::<crate::schema::motion::DemonstrateMovement>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
             if op.revision != s.revision
                 || !op.at.is_finite()
@@ -1495,6 +1509,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, "choose an unused, independent joint axis with available travel"))?;
             let mut tracks = before.keys.clone();
             tracks.push(StudyKey {
+                animation_muted: false,
                 joint: op.joint,
                 index: op.index,
                 points: vec![(op.at, start), (op.at + op.duration / 2.0, peak), (op.at + op.duration, start)],
@@ -1596,6 +1611,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
+    let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
     let mut keys = Vec::new();
     if let Some(list) = p.get("keys") {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`keys` must be a list"))?;
@@ -1643,7 +1659,12 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 points.push((st, val));
                 exprs.push(expr);
             }
-            let mut key = StudyKey { joint, index, points, exprs, easings, curves };
+            // The legacy study editor replaces the whole list without presentation metadata.
+            let animation_muted = match k.get("animation_muted") {
+                Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "animation_muted must be a boolean"))?,
+                None => cur_study.is_some_and(|m| m.keys.iter().any(|k| k.joint == joint && k.index == index && k.animation_muted)),
+            };
+            let mut key = StudyKey { joint, index, points, exprs, easings, curves, animation_muted };
             key.normalize_exprs();
             keys.push(key);
         }
@@ -1684,7 +1705,6 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
     let visibility_keys: Option<Vec<solidcraft_doc::motion::VisibilityKey>> =
         p.get("visibility_keys").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
     let light_keys: Option<Vec<solidcraft_doc::study_light::LightKey>> =
@@ -2714,6 +2734,7 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
             let easings = if k.has_non_linear_easings() { (0..segs).map(|i| k.easing(i)).collect() } else { Vec::new() };
             let curves = if k.has_curves() { (0..segs).map(|i| k.curve(i).map(str::to_string)).collect() } else { Vec::new() };
             MotionStudyKeyInfo {
+                animation_muted: k.animation_muted,
                 joint: k.joint,
                 joint_name: joint.map(|j| j.name.clone()).unwrap_or_else(|| k.joint.to_string()),
                 index: k.index,

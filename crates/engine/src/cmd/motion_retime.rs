@@ -146,6 +146,7 @@ mod tests {
 
     fn track(joint: u64, index: usize) -> StudyKey {
         StudyKey {
+            animation_muted: true,
             joint,
             index,
             points: vec![(0.0, 0.0), (3.25, 0.23), (7.5, 0.9), (12.0, 1.7)],
@@ -190,6 +191,7 @@ mod tests {
         let before = vec![a, other.clone()];
         let op = MotionStudyDuplicate { keys: vec![key(42, 0, 3.25)], offset: 1.0 };
         let after = duplicated_keys(&before, 12, &op).unwrap();
+        assert!(after[0].animation_muted);
         assert_eq!(after[0].points[2], (4.25, 0.23));
         assert_eq!(after[0].expr(2), Some("width"));
         assert_eq!(after[1], other);
