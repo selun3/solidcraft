@@ -1367,6 +1367,23 @@ impl Run {
         };
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // Compare final, post-specialization uploads across independent hosts
+        // without exposing scene data or adding any GPU readbacks.
+        if std::env::var_os("SOLIDCRAFT_PENUMBRA_INPUT_DIGESTS").is_some_and(|v| v == "1") {
+            use sha2::{Digest, Sha256};
+            let digest = |bytes: &[u8]| Sha256::digest(bytes);
+            eprintln!(
+                "penumbra.inputs pixels={pixels} shader={:x} camera={:x} geometry={:x} bvh={:x} lights={:x} caustics={:x} textures={:x} hdr={:x}",
+                digest(source.as_bytes()),
+                digest(&camera),
+                digest(&geo),
+                digest(&node),
+                digest(&light_data),
+                digest(caustic_data.as_deref().unwrap_or_default()),
+                digest(texture_data.as_deref().unwrap_or_default()),
+                digest(hdr_data.as_deref().unwrap_or_default()),
+            );
+        }
         let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
         // Retention is diagnostic-only; a cache hit requires exact generated
         // shader source and layout, on this same healthy Device.
@@ -1523,6 +1540,10 @@ impl Run {
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.film, 0, None);
+        if std::env::var_os("SOLIDCRAFT_PENUMBRA_INPUT_DIGESTS").is_some_and(|v| v == "1") {
+            use sha2::{Digest, Sha256};
+            eprintln!("penumbra.tile pixels={pixels} camera={:x}", Sha256::digest(camera));
+        }
         self.gpu.queue.write_buffer(&self.params, 0, camera);
         let clear = self.gpu.queue.submit([encoder.finish()]);
         if !queued {
