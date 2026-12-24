@@ -16,10 +16,10 @@ pub(super) struct Pipelines {
 impl Pipelines {
     // Caller owns the setup validation/allocation scopes and publishes only
     // after they have both completed successfully.
-    pub(super) fn new(device: &wgpu::Device, source: &str, bindings: u32) -> Self {
+    pub(super) fn new(device: &wgpu::Device, source: &str, bindings: u32, ray_query: bool) -> Self {
         let module = device
             .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-        let entries: Vec<_> = (0..bindings)
+        let mut entries: Vec<_> = (0..bindings)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -35,6 +35,14 @@ impl Pipelines {
                 count: None,
             })
             .collect();
+        if ray_query {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: bindings,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                count: None,
+            });
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });

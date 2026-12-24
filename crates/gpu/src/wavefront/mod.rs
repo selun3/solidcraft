@@ -17,6 +17,8 @@ pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod automatic;
 mod batch_timing;
 mod core;
+#[doc(hidden)]
+pub use core::enable_experimental_rt;
 mod film;
 mod geometry_admission;
 mod sample_batch;
@@ -2622,6 +2624,7 @@ impl ImageExecutor for Executor {
             + texture_bytes
             + hdr_bytes
             + proposal_bytes
+            + self.gpu.rt_reserve_bytes(triangles)
             + self.gpu.threaded_reserve_bytes(triangles)
             + self.gpu.timestamp_reserve_bytes()
             + self.gpu.sparse_tail_reserve_bytes();

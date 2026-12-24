@@ -1,0 +1,236 @@
+//! Optional Vulkan traversal for the isolated full-image benchmark.
+//! Keep the original buffers and shader available for a setup fallback.
+use super::{Device, Pipelines, Result, TRIANGLE_BYTES, finish_setup_scopes, rt_shader};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use wgpu::{self as w, util::DeviceExt};
+
+const MAX_TRIANGLES: u32 = 262_144;
+static TOKEN: OnceLock<w::ExperimentalFeatures> = OnceLock::new();
+
+/// Supply wgpu's explicit experimental opt-in before opening the benchmark
+/// device. This cannot enable features on an existing device. Ordinary app
+/// and CLI launches do not register a token.
+#[doc(hidden)]
+pub fn enable_experimental_rt(token: w::ExperimentalFeatures) -> bool {
+    token.is_enabled() && TOKEN.set(token).is_ok()
+}
+
+fn diagnostics() -> bool {
+    std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some()
+}
+
+pub(super) fn fallback(reason: &dyn std::fmt::Display) {
+    if diagnostics() {
+        eprintln!("PERF_ROUTE,rt_fallback,{reason}");
+    }
+}
+
+fn negotiated(mut limits: w::Limits, caps: &w::Limits) -> Option<w::Limits> {
+    // wgpu validates the unindexed vertex count against this limit.
+    limits.max_blas_primitive_count = (3 * MAX_TRIANGLES).min(caps.max_blas_primitive_count);
+    limits.max_blas_geometry_count = 1;
+    limits.max_tlas_instance_count = 1;
+    limits.max_acceleration_structures_per_shader_stage = 1;
+    limits.max_buffers_and_acceleration_structures_per_shader_stage =
+        limits.max_buffers_and_acceleration_structures_per_shader_stage.max(limits.max_storage_buffers_per_shader_stage + 3);
+    (limits.max_blas_primitive_count >= 3 && limits.check_limits(caps)).then_some(limits)
+}
+
+pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Features) -> Option<(w::Device, w::Queue)> {
+    if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT").is_none_or(|v| v != "1") {
+        return None;
+    }
+    let Some(&token) = TOKEN.get() else {
+        fallback(&"no benchmark token");
+        return None;
+    };
+    let features = required | w::Features::EXPERIMENTAL_RAY_QUERY;
+    if adapter.get_info().backend != w::Backend::Vulkan || !adapter.features().contains(features) {
+        fallback(&"unsupported adapter");
+        return None;
+    }
+    let Some(required_limits) = negotiated(limits.clone(), &adapter.limits()) else {
+        fallback(&"adapter limits");
+        return None;
+    };
+    match pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+        label: Some("Penumbra experimental Vulkan queries"),
+        required_limits,
+        required_features: features,
+        experimental_features: token,
+        ..Default::default()
+    })) {
+        Ok(pair) => Some(pair),
+        Err(error) => {
+            fallback(&error);
+            None
+        }
+    }
+}
+
+pub(super) fn enabled(gpu: &Device) -> bool {
+    gpu.tiled_final && gpu.device.features().contains(w::Features::EXPERIMENTAL_RAY_QUERY)
+}
+
+pub(super) fn reserve(gpu: &Device, triangles: u64) -> u64 {
+    // Estimate for packed vertices, upload, build scratch and both ASes.
+    // The backend owns their actual allocation sizes.
+    if enabled(gpu) { (2 << 20) + 256 * triangles.min(u64::from(MAX_TRIANGLES)) } else { 0 }
+}
+
+fn vertices(geometry: &[u8], limit: u32) -> Result<Vec<u8>> {
+    let count = geometry.len() / TRIANGLE_BYTES as usize;
+    if !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) || count == 0 || count > MAX_TRIANGLES as usize || count > (limit / 3) as usize {
+        return Err("unsupported RT triangle count".into());
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(count * 36)?;
+    // Use the *packed* order, after the software BVH permutation. The
+    // primitive index must still address the matching shading record.
+    for tri in geometry.chunks_exact(TRIANGLE_BYTES as usize) {
+        for v in tri[..48].chunks_exact(16) {
+            for word in v[..12].chunks_exact(4) {
+                if !f32::from_le_bytes(word.try_into()?).is_finite() {
+                    return Err("nonfinite RT vertex".into());
+                }
+            }
+            bytes.extend_from_slice(&v[..12]);
+        }
+    }
+    Ok(bytes)
+}
+
+fn checked<T>(device: &w::Device, create: impl FnOnce() -> T) -> Result<T> {
+    let internal = device.push_error_scope(w::ErrorFilter::Internal);
+    let allocation = device.push_error_scope(w::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(w::ErrorFilter::Validation);
+    let value = create();
+    let result = finish_setup_scopes(validation, allocation);
+    let driver_error = pollster::block_on(internal.pop());
+    result?;
+    if let Some(error) = driver_error {
+        return Err(error.into());
+    }
+    Ok(value)
+}
+
+fn build(gpu: &Device, bytes: &[u8]) -> Result<w::Tlas> {
+    let device = &gpu.device;
+    let size = w::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: w::VertexFormat::Float32x3,
+        vertex_count: u32::try_from(bytes.len() / 12)?,
+        index_format: None,
+        index_count: None,
+        flags: w::AccelerationStructureGeometryFlags::empty(),
+    };
+    let (verts, blas, mut tlas) = checked(device, || {
+        let verts = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("Penumbra packed triangle positions"),
+            contents: bytes,
+            usage: w::BufferUsages::BLAS_INPUT,
+        });
+        let blas = device.create_blas(
+            &w::CreateBlasDescriptor {
+                label: Some("Penumbra triangle geometry"),
+                flags: w::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: w::AccelerationStructureUpdateMode::Build,
+            },
+            w::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
+        );
+        let tlas = device.create_tlas(&w::CreateTlasDescriptor {
+            label: Some("Penumbra scene"),
+            max_instances: 1,
+            flags: w::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: w::AccelerationStructureUpdateMode::Build,
+        });
+        (verts, blas, tlas)
+    })?;
+    tlas[0] = Some(w::TlasInstance::new(&blas, [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.], 0, 255));
+    let commands = checked(device, || {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let entry = w::BlasBuildEntry {
+            blas: &blas,
+            geometries: w::BlasGeometries::TriangleGeometries(vec![w::BlasTriangleGeometry {
+                size: &size,
+                vertex_buffer: &verts,
+                first_vertex: 0,
+                vertex_stride: 12,
+                index_buffer: None,
+                first_index: None,
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }]),
+        };
+        encoder.build_acceleration_structures([&entry], [&tlas]);
+        encoder.finish()
+    })?;
+    let submitted = checked(device, || gpu.queue.submit([commands]))?;
+    device.poll(w::PollType::Wait { submission_index: Some(submitted), timeout: Some(Duration::from_secs(8)) })?;
+    gpu.ensure_available()?;
+    Ok(tlas)
+}
+
+pub(super) struct Prepared {
+    pub(super) scene: w::Tlas,
+    pub(super) source: String,
+    pub(super) pipelines: Arc<Pipelines>,
+    pub(super) miss: bool,
+}
+
+pub(super) fn prepare(gpu: &Device, geometry: &[u8], source: &str, bindings: u32, retain: bool) -> Result<Prepared> {
+    let start = Instant::now();
+    let source = rt_shader::compose(source, bindings).ok_or("unsupported shader variant")?;
+    let bytes = vertices(geometry, gpu.device.limits().max_blas_primitive_count)?;
+    let scene = build(gpu, &bytes)?;
+    let build_us = start.elapsed().as_micros();
+    let cached = if retain { gpu.pipelines.lookup(&source, bindings) } else { None };
+    let miss = cached.is_none();
+    let pipelines = match cached {
+        Some(pipeline) => pipeline,
+        None => checked(&gpu.device, || Arc::new(Pipelines::new(&gpu.device, &source, bindings, true)))?,
+    };
+    if diagnostics() {
+        eprintln!("PERF_ROUTE,rt_query,triangles={},pack_build_fence_us={build_us},setup_us={}", bytes.len() / 36, start.elapsed().as_micros());
+    }
+    Ok(Prepared { scene, source, pipelines, miss })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt_vertex_stream_uses_packed_order_and_skips_metadata() {
+        let mut geo = vec![0u8; 288];
+        for i in 0..6 {
+            let at = (i / 3) * 144 + (i % 3) * 16;
+            geo[at..at + 4].copy_from_slice(&(i as f32).to_le_bytes());
+            geo[at + 12..at + 16].copy_from_slice(&f32::NAN.to_le_bytes());
+        }
+        let bytes = vertices(&geo, 6).unwrap();
+        assert_eq!(bytes.len(), 72);
+        for i in 0..6 {
+            assert_eq!(bytes[i * 12..i * 12 + 4], (i as f32).to_le_bytes());
+        }
+        assert!(vertices(&geo, 5).is_err());
+        assert!(vertices(&geo[1..], 6).is_err());
+        geo[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(vertices(&geo, 6).is_err());
+    }
+
+    #[test]
+    fn rt_negotiation_requires_both_acceleration_levels_and_keeps_buffers() {
+        let base = w::Limits::downlevel_defaults();
+        let mut caps = base.clone();
+        assert!(negotiated(base.clone(), &caps).is_none());
+        caps.max_blas_primitive_count = 1234;
+        caps.max_blas_geometry_count = 1;
+        caps.max_acceleration_structures_per_shader_stage = 1;
+        assert!(negotiated(base.clone(), &caps).is_none());
+        caps.max_tlas_instance_count = 1;
+        let got = negotiated(base.clone(), &caps).unwrap();
+        assert_eq!(got.max_blas_primitive_count, 1234);
+        assert_eq!(got.max_storage_buffers_per_shader_stage, base.max_storage_buffers_per_shader_stage);
+    }
+}
