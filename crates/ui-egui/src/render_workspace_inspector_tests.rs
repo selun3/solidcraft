@@ -4609,6 +4609,25 @@ fn final_request_summary_reads_embedded_and_runtime_sampling_and_studio() {
     assert!(text.contains(h.app.tr_by_id("render.tree_sky")));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_check_keeps_penumbra_failure_visible_during_viewport_setup() {
+    let mut h = fixture();
+    h.app.render_workspace.view.explicit_penumbra = true;
+    h.app.render_workspace.view.method = ImageMethod::GpuRaytrace;
+    h.app.render_workspace.path_host = super::super::PathHost::NotStarted;
+    h.app.render_workspace.penumbra_host = super::super::PathHost::Failed("final-only".into());
+    let lines = check_lines(&h.app);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].status, ui_kit::CheckStatus::Error);
+    assert!(lines[0].label.contains("final-only"));
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    h.app.render_workspace.penumbra_host = super::super::PathHost::Preparing(receiver, std::time::Instant::now());
+    let lines = check_lines(&h.app);
+    assert_eq!(lines[0].status, ui_kit::CheckStatus::Warning);
+    assert_eq!(lines[0].label, h.app.tr_by_id("render.gpu_path_preparing"));
+}
+
 #[test]
 fn gpu_check_keeps_pending_setup_distinct_from_a_failed_device_without_starting_work() {
     fn has_text(shape: &egui::Shape, text: &str) -> bool {

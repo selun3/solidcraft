@@ -122,7 +122,7 @@ fn request_for_automatic_shot(app: &SolveApp) -> Result<Value, String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DefaultRoute {
+pub(super) enum DefaultRoute {
     Preparing,
     Penumbra,
     Unavailable,
@@ -172,19 +172,32 @@ pub(super) fn selected(app: &SolveApp) -> bool {
     app.render_workspace.view.explicit_penumbra || matches!(default_route(app), Some(DefaultRoute::Penumbra))
 }
 
+// Use the same capability test for the inspector and an explicit launch.
+// The viewport adapter is independent of the final render device.
+pub(super) fn inspector_route(app: &SolveApp) -> Option<DefaultRoute> {
+    if !app.render_workspace.view.explicit_penumbra {
+        return default_route(app);
+    }
+    Some(match &app.render_workspace.penumbra_host {
+        PathHost::NotStarted if setup_crashed(&app.render_workspace) || app.render_workspace.setup_crashed() => DefaultRoute::Unavailable,
+        PathHost::NotStarted | PathHost::Preparing(..) => DefaultRoute::Preparing,
+        PathHost::Ready(host)
+            if host.is_available() && host.descriptor().is_ok_and(|d| d.availability == solidcraft_engine::render::Availability::Available) =>
+        {
+            DefaultRoute::Penumbra
+        }
+        _ => DefaultRoute::Unavailable,
+    })
+}
+
 pub(super) fn selected_request(app: &SolveApp) -> Option<Result<Value, String>> {
     let v = &app.render_workspace.view;
     if !v.explicit_penumbra {
         return None;
     }
-    Some(match &app.render_workspace.penumbra_host {
-        PathHost::NotStarted if setup_crashed(&app.render_workspace) || app.render_workspace.setup_crashed() => {
-            Err(tr!(app, "render.gpu_path_crashed").to_string())
-        }
-        PathHost::NotStarted | PathHost::Preparing(..) => Err(tr!(app, "render.gpu_path_preparing").to_string()),
-        PathHost::Ready(host)
-            if host.is_available() && host.descriptor().is_ok_and(|d| d.availability == solidcraft_engine::render::Availability::Available) =>
-        {
+    Some(match inspector_route(app)? {
+        DefaultRoute::Preparing => Err(tr!(app, "render.gpu_path_preparing").to_string()),
+        DefaultRoute::Penumbra => {
             if app.session.model.is_stale() {
                 Err(tr!(app, "render.image_scene_stale").to_string())
             } else if eligible_new_shot(app) {
@@ -196,7 +209,7 @@ pub(super) fn selected_request(app: &SolveApp) -> Option<Result<Value, String>> 
                 request(app, true)
             }
         }
-        _ => Err(tr!(app, "render.gpu_unavailable").to_string()),
+        DefaultRoute::Unavailable => Err(unavailable_reason(app)),
     })
 }
 
@@ -218,7 +231,7 @@ pub(super) fn automatic_request(app: &SolveApp) -> Option<Result<Value, String>>
     }
 }
 
-fn unavailable_reason(app: &SolveApp) -> String {
+pub(super) fn unavailable_reason(app: &SolveApp) -> String {
     if setup_crashed(&app.render_workspace) || app.render_workspace.setup_crashed() {
         return tr!(app, "render.gpu_path_crashed").to_string();
     }
@@ -429,6 +442,32 @@ mod tests {
         assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::Failed(_)));
         assert!(!guard.exists());
         assert_eq!(super::super::marker_adapter(&legacy).as_deref(), Some("Other GPU"));
+    }
+
+    #[test]
+    fn scene_status_uses_the_render_device_and_keeps_real_failures() {
+        fn contains(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(s) => s.galley.text().contains(text),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains(s, text)),
+                _ => false,
+            }
+        }
+        let mut h = fixture();
+        h.call("ui.resize", json!({"width":1400,"height":920}));
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        h.app.render_workspace.path_host = PathHost::Failed("viewport-only".into());
+        for explicit in [false, true] {
+            h.app.render_workspace.view.explicit_penumbra = explicit;
+            h.app.render_workspace.penumbra_host = PathHost::Failed("final-only".into());
+            h.frames(3);
+            assert!(h.shapes.iter().any(|s| contains(&s.shape, "final-only")));
+            assert!(!h.shapes.iter().any(|s| contains(&s.shape, "viewport-only")));
+            h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap());
+            h.frames(3);
+            assert!(!h.shapes.iter().any(|s| contains(&s.shape, "viewport-only") || contains(&s.shape, "final-only")));
+        }
+        assert!(h.app.render_workspace.view.job.is_none());
     }
 
     #[test]

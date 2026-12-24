@@ -420,7 +420,7 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let label = tr!(app, "render.children.method").to_string();
     ui_kit::row(ui, &label, |ui| super::method_dropdown(app, ui));
-    gpu_status(app, ui);
+    scene_gpu_status(app, ui);
     quick_setup(app, ui);
     let title = tr!(app, "render.scene_stages").to_string();
     ui_kit::section(ui, "render_scene_stages", &title, true, |ui| {
@@ -1501,11 +1501,17 @@ struct CheckLine {
     label: String,
     status: ui_kit::CheckStatus,
 }
+fn pending_backend(app: &SolveApp) -> Option<&'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(route) = super::penumbra::inspector_route(app) {
+        return (route == super::penumbra::DefaultRoute::Preparing).then_some("render.gpu_path_preparing");
+    }
+    if app.render_workspace.view.method == ImageMethod::GpuRaytrace { app.render_workspace.path_host.pending_message_key() } else { None }
+}
+
 fn check_lines(app: &SolveApp) -> Vec<CheckLine> {
     use ui_kit::CheckStatus::{Error, Ok, Warning};
-    if app.render_workspace.view.method == ImageMethod::GpuRaytrace
-        && let Some(key) = app.render_workspace.path_host.pending_message_key()
-    {
+    if let Some(key) = pending_backend(app) {
         return vec![CheckLine { key: "backend_pending", label: app.tr_by_id(key).into(), status: Warning }];
     }
     if let Err(error) = super::single_image_params(app) {
@@ -1820,6 +1826,25 @@ fn reveal_section(app: &mut SolveApp, ui: &mut egui::Ui, section: &'static str) 
         ui.scroll_to_cursor(Some(egui::Align::Min));
         app.render_workspace.view.inspector.reveal = None;
     }
+}
+
+fn scene_gpu_status(app: &mut SolveApp, ui: &mut egui::Ui) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(route) = super::penumbra::inspector_route(app) {
+        use super::penumbra::DefaultRoute;
+        match route {
+            DefaultRoute::Penumbra => {}
+            DefaultRoute::Preparing => {
+                ui_kit::text(ui, tr!(app, "render.gpu_path_preparing"), ui_kit::Text::Note("render.gpu_path_preparing"));
+            }
+            DefaultRoute::Unavailable => {
+                ui_kit::text(ui, &super::penumbra::unavailable_reason(app), ui_kit::Text::Error("render.gpu_path_failed"));
+                super::retry_crashed_setup(app, ui);
+            }
+        }
+        return;
+    }
+    gpu_status(app, ui);
 }
 
 fn gpu_status(app: &mut SolveApp, ui: &mut egui::Ui) {
