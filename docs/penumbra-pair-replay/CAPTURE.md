@@ -177,3 +177,27 @@ RGB is exp(−[0.44, 0.44, 0.38]). Compare all four center pixels at full
 coverage, with absolute tolerance 0.0002. This tests that leaving each
 child restores its parent medium. It does not test refractive angles.
 The native #75 run on RX 9070 XT had maximum absolute error 0.000001797.
+
+### Oblique absorption (#18)
+
+With NumPy, OpenEXR and the opt-in from #75, run in a fresh directory per angle:
+
+```sh
+export SOLIDCRAFT_EXPERIMENTAL_MESH_CONTAINMENT=1
+python oblique.py generate 0.65 "$CLI" view
+"$CLI" render view/nested.sc --setup 'Optics | Penumbra' --out "$PWD/view/result.png" --timeout 150
+python oblique.py check 0.65 view/result.exr
+```
+
+The angle is measured from the normal in radians (0 < angle <= 0.65).
+The central 16×16 pixels see parallel faces far from the cylinder rims.
+The reference integrates pixel midpoints and follows up to 15 smooth
+interfaces in a white environment, including polarized Fresnel terms
+averaged for unpolarized light, Snell refraction and attenuation along
+the refracted distance. The 0.005 gate applies to the largest absolute
+linear RGB **mean** difference. It cannot certify individual pixels,
+internal total reflection in the renderer, curved edges or temporal noise.
+
+On 14163717 (RX 9070 XT, Final, seed 2026, 256 spp), native errors at
+0.001, 0.35 and 0.65 radians were 0.001402, 0.001371 and 0.001465.
+Each native PNG matched the corresponding CLI file byte for byte.
