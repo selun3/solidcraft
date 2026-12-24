@@ -437,8 +437,9 @@ impl TiledExecutor {
             }
             // Reserve a second band only if it cannot displace the selected tile plan.
             let extra = plan.scanline_band_bytes();
-            let pipeline =
-                !denoise && overlap(plan, options.samples) && a.estimated_total_bytes.saturating_add(extra) <= self.memory_limit_bytes().saturating_mul(3) / 4;
+            let pipeline = !denoise
+                && overlap(plan, options.samples)
+                && a.estimated_total_bytes.saturating_add(extra) <= self.memory_limit_bytes().saturating_mul(3) / 4;
             if pipeline {
                 a.pixel_scratch_bytes += extra;
                 a.estimated_total_bytes += extra;
@@ -627,6 +628,11 @@ impl TiledExecutor {
             reserve(&mut rgba, rgba_bytes(rows))?;
         }
         rgba.resize(rgba_bytes(rows), 0u8);
+        let empty_rgba =
+            if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_EMPTY_MARGINS").is_some_and(|v| v == "1") { empty_pixel(display, &cancel)? } else { None };
+        if diagnostic && empty_rgba.is_some() {
+            eprintln!("PERF_ROUTE,empty_margins");
+        }
         Ok(Box::new(TiledWork {
             filter,
             run: Some(run),
@@ -652,7 +658,7 @@ impl TiledExecutor {
                 0
             },
             band,
-            output: BandOutput { rgba, exr, png },
+            output: BandOutput { rgba, exr, png, empty_rgba },
             exr_bytes: None,
             png: None,
             x: 0,
@@ -771,6 +777,7 @@ type CompletedBand = (BandOutput, Vec<[f32; 4]>, std::time::Duration);
 
 #[derive(Default)]
 struct BandOutput {
+    empty_rgba: Option<[u8; 4]>,
     png: Option<PngTask>,
     rgba: Vec<u8>,
     exr: Option<solidcraft_render::job::linear_exr::ExrScanlineWriter<Vec<u8>>>,
@@ -788,6 +795,39 @@ pub(super) fn display_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
+// A zero-coverage pixel has no scene contribution. Ask the same presentation
+// encoder for its exact bytes once, only when position cannot affect them.
+fn empty_pixel(display: solidcraft_render::job::presentation::Display, cancel: &CancelToken) -> Result<Option<[u8; 4]>> {
+    if display.backdrop.is_some() || !display.finishing.is_identity() {
+        return Ok(None);
+    }
+    let mut pixel = [0; 4];
+    display.encode_at(&[[0.0; 4]], &mut pixel, cancel, 0)?;
+    Ok(Some(pixel))
+}
+
+fn encode_display_row(
+    display: solidcraft_render::job::presentation::Display,
+    empty: Option<[u8; 4]>,
+    source: &[[f32; 4]],
+    rgba: &mut [u8],
+    cancel: &CancelToken,
+    offset: usize,
+) -> Result<()> {
+    let Some(pixel) = empty else {
+        return display.encode_at(source, rgba, cancel, offset);
+    };
+    cancel.check()?;
+    let Some(start) = source.iter().position(|p| p[3] != 0.0) else {
+        rgba.as_chunks_mut::<4>().0.fill(pixel);
+        return Ok(());
+    };
+    let end = source.iter().rposition(|p| p[3] != 0.0).map_or(source.len(), |i| i + 1);
+    rgba[..start * 4].as_chunks_mut::<4>().0.fill(pixel);
+    rgba[end * 4..].as_chunks_mut::<4>().0.fill(pixel);
+    display.encode_at(&source[start..end], &mut rgba[start * 4..end * 4], cancel, offset + start)
+}
+
 impl BandOutput {
     #[allow(clippy::too_many_arguments)]
     fn row(
@@ -802,6 +842,7 @@ impl BandOutput {
         diagnostic: bool,
     ) -> Result<()> {
         let row = (y + i) as usize;
+        let empty = self.empty_rgba;
         // The parallel display pass produces at most 32 rows per group.
         let slot = if self.png.is_some() { i as usize % 32 } else { row };
         let w = width as usize;
@@ -820,14 +861,14 @@ impl BandOutput {
                 pool.install(|| {
                     out.par_chunks_mut(w * 4)
                         .enumerate()
-                        .try_for_each(|(j, dst)| display.encode_at(&band[j * w..(j + 1) * w], dst, cancel, (row + j) * w))
+                        .try_for_each(|(j, dst)| encode_display_row(display, empty, &band[j * w..(j + 1) * w], dst, cancel, (row + j) * w))
                 })?;
                 if row == 0 && diagnostic {
                     eprintln!("PERF_ROUTE,display_rows");
                 }
             }
         } else {
-            display.encode_at(source, &mut self.rgba[slot * w * 4..(slot + 1) * w * 4], cancel_token, row * w)?;
+            encode_display_row(display, empty, source, &mut self.rgba[slot * w * 4..(slot + 1) * w * 4], cancel_token, row * w)?;
         }
         if let Some(exr) = &mut self.exr {
             exr.write_row(y + i, source)?;
@@ -1144,6 +1185,44 @@ impl ImageWork for TiledWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_margins_match_full_presentation_with_partial_coverage_and_nonzero_offset() {
+        let cancel = CancelToken::default();
+        for transparent_background in [false, true] {
+            let display =
+                Presentation { background: [23, 127, 219], transparent_background, exposure_ev: 1.5, ..Default::default() }.display(9, 2).unwrap();
+            let empty = empty_pixel(display, &cancel).unwrap();
+            assert!(empty.is_some());
+            for span in [0..0, 0..1, 0..9, 2..6, 8..9] {
+                let mut row = [[0.0; 4]; 9];
+                row[span].fill([0.2, 0.4, 3.0, 0.5]);
+                if row[0][3] == 0.0 {
+                    row[4] = [1.0, 2.0, 0.1, 0.0];
+                }
+                let mut reference = [0; 36];
+                let mut actual = [13; 36];
+                display.encode_at(&row, &mut reference, &cancel, 9).unwrap();
+                encode_display_row(display, empty, &row, &mut actual, &cancel, 9).unwrap();
+                assert_eq!(actual, reference);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_margins_respect_backdrops_finishing_and_cancellation() {
+        let cancel = CancelToken::default();
+        let mut display = Presentation::default().display(2, 1).unwrap();
+        display.backdrop = Some(Default::default());
+        assert_eq!(empty_pixel(display, &cancel).unwrap(), None);
+        display.backdrop = None;
+        display.finishing.vignette = 0.2;
+        assert_eq!(empty_pixel(display, &cancel).unwrap(), None);
+        display.finishing.vignette = 0.;
+        let empty = empty_pixel(display, &cancel).unwrap();
+        cancel.cancel();
+        assert!(encode_display_row(display, empty, &[[0.; 4]; 2], &mut [0; 8], &cancel, 0).is_err());
+    }
+
     #[test]
     fn png_overlap_requires_a_spare_and_stays_inside_the_measured_range() {
         for height in [540, 720, 1080] {
