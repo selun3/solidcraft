@@ -186,6 +186,8 @@ With NumPy, OpenEXR and the opt-in from #75, run in a fresh directory per angle:
 export SOLIDCRAFT_EXPERIMENTAL_MESH_CONTAINMENT=1
 python oblique.py generate 0.65 "$CLI" view
 "$CLI" render view/nested.sc --setup 'Optics | Penumbra' --out "$PWD/view/result.png" --timeout 150
+# Separately open view/nested.sc in the desktop app with the same opt-in.
+# Select Optics | Penumbra, render Final and export the linear EXR as view/result.exr.
 python oblique.py check 0.65 view/result.exr
 ```
 
