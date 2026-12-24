@@ -58,12 +58,25 @@ fn span(start: f64, end: f64, first: f64, last: f64) -> Option<(f64, f64, bool)>
     (a < b).then_some((a, b, end <= last))
 }
 
+// A compact timeline can show only the middle 22 points of a 32-point
+// marker row. Keep both the painted grip and its centre inside that viewport.
+fn grip_area(row: egui::Rect, clip: egui::Rect, t: &Tokens) -> Option<egui::Rect> {
+    let mut area = row.intersect(clip);
+    area.min.y = area.top().max(row.center().y + t.space_6);
+    area.max.y = area.bottom().min(row.bottom() - t.space_2 * 0.5);
+    area.min.y = area.top().max(area.bottom() - t.space_8);
+    (area.width() > 0.0 && area.height() >= t.space_4).then_some(area)
+}
+
 impl Track<'_> {
     pub(super) fn show(self, ui: &egui::Ui, hit: &egui::Response, axis: TimeAxis, left: f32, right: f32) -> Action {
         let t = Tokens::get();
         let r = hit.rect;
-        let y = r.bottom() - t.space_6;
-        let lower = |p: egui::Pos2| r.contains(p) && p.y > r.center().y + t.space_6;
+        let Some(grip) = grip_area(r, ui.clip_rect(), &t) else {
+            return Action::Pass;
+        };
+        let y = grip.center().y;
+        let lower = |p: egui::Pos2| grip.contains(p) && p.y > r.center().y + t.space_6;
         let x_at = |step| axis.x(left, right, step);
         let painter = ui.painter_at(r);
         let enabled = self.editable && ui.is_enabled();
@@ -135,7 +148,7 @@ impl Track<'_> {
             painter.rect_filled(band, t.radius_sm, color);
             if has_end {
                 let at = egui::pos2(x1, y);
-                painter.rect_filled(egui::Rect::from_center_size(at, egui::vec2(t.space_4, t.space_8)), t.radius_sm, color);
+                painter.rect_filled(egui::Rect::from_center_size(at, egui::vec2(t.space_4, grip.height())), t.radius_sm, color);
                 if ui.clip_rect().contains(at) {
                     crate::scenario::publish_handle(&format!("animation:marker:end:{i}"), at);
                 }
@@ -172,6 +185,18 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+    #[test]
+    fn caption_lane_grip_stays_inside_compact_scroll_clip_below_diamonds() {
+        let t = Tokens::get();
+        let rect = |height| egui::Rect::from_center_size(egui::pos2(450., 505.), egui::vec2(850., height));
+        for (row, clip) in [(rect(32.), rect(22.)), (rect(22.), rect(22.)), (rect(32.), rect(32.))] {
+            let grip = grip_area(row, clip, &t).unwrap();
+            assert!(clip.contains_rect(grip) && row.contains_rect(grip));
+            assert!(grip.center().y.round() > row.center().y + t.space_6);
+            assert!(grip.contains(egui::pos2(300., grip.center().y.round())));
+        }
+        assert!(grip_area(rect(32.), rect(16.), &t).is_none());
     }
     #[test]
     fn caption_lane_limits_end_to_next_caption_not_bookmarks() {
