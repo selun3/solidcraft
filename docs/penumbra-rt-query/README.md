@@ -227,3 +227,36 @@ mismatch or a distance outside tolerance fails the comparison. Keep
 the failure report even if the timings look favorable. Running the two
 arms is a diagnostic comparison. It does not measure a combined fallback,
 the production optical predicates or end-to-end rendering speed.
+
+## Recompute distance on the RT winner
+
+The `abba::refined` experiment shares one BLAS and TLAS between the
+unchanged RT query (A) and the query with compensated distance (B).
+Use a new work path with the same preparation and verification as above.
+
+~~~bash
+work="$SCRATCH/refined-01"
+python3 -B "$driver/scene.py" "$CAPTURE" 24 --prepare "$work"
+RT_SCENE_DIR="$work" RT_WITNESS_EXCLUSIVE=1 "$bin" --ignored --exact abba::refined --nocapture
+python3 -B "$driver/scene.py" "$CAPTURE" 24 --verify-abba "$work"
+~~~
+
+The traversal and minimum selection are identical. Only B binds another
+storage buffer containing the original 144-byte records. After traversal,
+a non-miss indexes that buffer once and runs Penumbra's compensated
+shell_precise_triangle_distance on the selected triangle. Its arithmetic
+is copied from crates/gpu/src/wavefront/wavefront.wgsl, starting at
+shell_precise_sum_integer_word and ending before ShellPoint. The low
+origin is zero for this measurement because the query and independent
+reference both start at the stored high origin. An invalid distance on
+a reported hit fails the readback check. There is no silent substitution
+of the original distance or a different face.
+
+The verifier puts raw_rt.bin under raw_rt and evaluates scene.bin (B)
+at the top level. refinement_pass requires B to match independent IDs,
+counts and distance tolerance, and to preserve every A ID and count.
+The stricter both_arms_pass and --strict still include all A errors.
+Use abba::bvh_refined in another fresh work directory to compare the
+software BVH against B. The original abba::enumeration remains the
+unrefined BVH versus RT comparison. Refining a winner cannot recover
+a missing candidate or correct selection of a different face.

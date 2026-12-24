@@ -193,6 +193,17 @@ fn hardware_input(
     input: &[u8],
     shader: &str,
 ) -> R<Hw> {
+    hardware_with_geometry(device, queue, rt, input, shader, None)
+}
+
+fn hardware_with_geometry(
+    device: &w::Device,
+    queue: &w::Queue,
+    rt: &RtGeometry,
+    input: &[u8],
+    shader: &str,
+    original: Option<&[u8]>,
+) -> R<Hw> {
     if input.is_empty() || input.len() % 48 != 0 {
         return Err("invalid ray records".into());
     }
@@ -223,23 +234,37 @@ fn hardware_input(
         usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let geometry = original.map(|bytes| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("winner triangle lookup"),
+            contents: bytes,
+            usage: w::BufferUsages::STORAGE,
+        })
+    });
+    let mut entries = vec![
+        w::BindGroupEntry {
+            binding: 0,
+            resource: rt.tlas.as_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 1,
+            resource: ib.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 2,
+            resource: out.as_entire_binding(),
+        },
+    ];
+    if let Some(buffer) = &geometry {
+        entries.push(w::BindGroupEntry {
+            binding: 3,
+            resource: buffer.as_entire_binding(),
+        });
+    }
     let bind = device.create_bind_group(&w::BindGroupDescriptor {
         label: None,
         layout: &pipe.get_bind_group_layout(0),
-        entries: &[
-            w::BindGroupEntry {
-                binding: 0,
-                resource: rt.tlas.as_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 1,
-                resource: ib.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 2,
-                resource: out.as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     });
     checkpoint("HW pipeline", device, Some(queue.submit([])), a, v)?;
     println!(

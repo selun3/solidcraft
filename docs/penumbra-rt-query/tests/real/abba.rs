@@ -131,9 +131,75 @@ fn software(device: &w::Device, queue: &w::Queue, m: &Mesh, geo: &[u8], rays: &[
 #[test]
 #[ignore = "exclusive RADV plus scene.py --prepare inputs"]
 fn enumeration() -> R<()> {
+    compare(Arms::BvhVsRaw)
+}
+
+#[test]
+#[ignore = "exclusive RADV plus scene.py --prepare inputs"]
+fn refined() -> R<()> {
+    compare(Arms::RawVsRefined)
+}
+
+#[test]
+#[ignore = "exclusive RADV plus scene.py --prepare inputs"]
+fn bvh_refined() -> R<()> {
+    compare(Arms::BvhVsRefined)
+}
+
+enum Arms {
+    BvhVsRaw,
+    BvhVsRefined,
+    RawVsRefined,
+}
+
+const RAW: &str = include_str!("scene.wgsl");
+
+fn refined_source() -> R<String> {
+    let output = "    results[id.x] = vec4(best, bitcast<u32>(distance), count, id.x + 1u);";
+    let header = "enable wgpu_ray_query;";
+    if RAW.matches(output).count() != 1 || RAW.matches(header).count() != 1 {
+        return Err("unrecognized raw query source".into());
+    }
+    // Only the reported distance changes, after complete candidate traversal.
+    // The verifier rejects a non-miss with a failed predicate or invalid t.
+    let replacement = format!(
+        r#"    if best != 0xffffffffu {{
+        distance = shell_precise_triangle_distance(original[best], ray.origin_end.xyz, ray.direction_start.xyz, vec3(0.0), end);
+    }}
+{output}"#
+    );
+    Ok(RAW
+        .replace(
+            header,
+            &format!("{header}\n{}", include_str!("refine.wgsl")),
+        )
+        .replace(output, &replacement))
+}
+
+#[test]
+fn refinement_occurs_only_after_enumeration() -> R<()> {
+    let source = refined_source()?;
+    let traversal = RAW
+        .split_once("    var q: ray_query;")
+        .ok_or("missing query")?
+        .1
+        .split_once("    results[id.x]")
+        .ok_or("missing output")?
+        .0;
+    assert!(source.contains(traversal));
+    assert_eq!(
+        source
+            .matches("shell_precise_triangle_distance(original[best]")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+fn compare(arms: Arms) -> R<()> {
     let root =
         std::path::PathBuf::from(std::env::var_os("RT_SCENE_DIR").ok_or("set RT_SCENE_DIR")?);
-    for path in ["scene.bin", "bvh.bin", "fallback.txt"] {
+    for path in ["scene.bin", "bvh.bin", "raw_rt.bin", "fallback.txt"] {
         if root.join(path).exists() {
             return Err("use a fresh scene directory".into());
         }
@@ -156,17 +222,40 @@ fn enumeration() -> R<()> {
         "triangles={triangles} rays={count} device_us={}",
         start.elapsed().as_micros()
     );
-    let a = software(&device, &queue, &m, &geo, &rays)?;
     let start = Instant::now();
     let rt = prepare_as(&device, &queue, &m, None)?;
-    let b = hardware_input(&device, &queue, &rt, &rays, include_str!("scene.wgsl"))?;
     println!(
-        "arm=B setup_us={} blas_builds=1 tlas_builds=1",
+        "rt_build_us={} blas_builds=1 tlas_builds=1",
         start.elapsed().as_micros()
     );
+    let start = Instant::now();
+    let (a, name) = match arms {
+        Arms::RawVsRefined => (
+            hardware_input(&device, &queue, &rt, &rays, RAW)?,
+            "raw_rt.bin",
+        ),
+        _ => (software(&device, &queue, &m, &geo, &rays)?, "bvh.bin"),
+    };
+    println!(
+        "arm=0 output={name} setup_excluding_rt_build_us={}",
+        start.elapsed().as_micros()
+    );
+    let start = Instant::now();
+    let (b, refined) = match arms {
+        Arms::BvhVsRaw => (hardware_input(&device, &queue, &rt, &rays, RAW)?, false),
+        _ => (
+            hardware_with_geometry(&device, &queue, &rt, &rays, &refined_source()?, Some(&geo))?,
+            true,
+        ),
+    };
+    println!(
+        "arm=1 refined={refined} setup_excluding_rt_build_us={} lookup_bytes={}",
+        start.elapsed().as_micros(),
+        if refined { geo.len() } else { 0 }
+    );
     let results = scene::measure(&device, &queue, &[&a, &b], &rays, triangles)?;
-    for (name, bytes) in ["bvh.bin", "scene.bin"].into_iter().zip(results) {
-        std::fs::File::create_new(root.join(name))?.write_all(&bytes)?;
+    for (path, bytes) in [name, "scene.bin"].into_iter().zip(results) {
+        std::fs::File::create_new(root.join(path))?.write_all(&bytes)?;
     }
     Ok(())
 }
