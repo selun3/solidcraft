@@ -546,6 +546,10 @@ pub enum CameraClipOperation {
         clip: u64,
         at: f64,
     },
+    Duplicate {
+        clip: u64,
+        at: f64,
+    },
     Delete {
         clip: u64,
     },
