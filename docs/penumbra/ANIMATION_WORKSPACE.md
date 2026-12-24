@@ -125,7 +125,7 @@ group. Changing study or view, undoing, or performing a different document
 edit invalidates the copy. These controls leave CAD and system clipboards
 untouched.
 
-Light and visibility authoring, muting and arbitrary curve editing remain
+Visibility authoring, general track muting and arbitrary curve editing remain
 separate integration work. Source tests and compiler checks must be reported
 separately from desktop screenshots, runtime interaction, GPU export and CI.
 
@@ -185,3 +185,16 @@ choose a different shot. No key changes the saved still setup. The study
 command accepts light_keys as an ordered array of step, intensity, azimuth
 and elevation objects. Omitting it preserves the track. An empty array
 removes the light. Legacy studies omit the field until a key is added.
+
+### Mute the animated light
+
+In Animation → Edit → Lights, select **Mute this light** after creating
+a key. The monitor hides the sampled light values and the Penumbra MP4
+uses the original lighting rig. The keys remain on the timeline and
+can still be edited. Uncheck the box to restore their effect. This setting
+belongs to the motion study and participates in undo and redo.
+
+Pass `light_muted` as a boolean to `motion.study`. Omitting the flag
+preserves the current state. Removing the last light key resets mute.
+Muting an empty track is rejected. Unmuted studies omit the field in
+saved documents and in `motion.list`.

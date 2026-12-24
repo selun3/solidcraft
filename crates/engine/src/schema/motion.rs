@@ -574,6 +574,10 @@ pub struct LightKeySchema {
     pub elevation: f64,
 }
 
+fn present_mute<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
 fn present_lights<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::study_light::LightKey>>, D::Error> {
     Vec::deserialize(d).map(Some)
 }
@@ -715,6 +719,9 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "present_lights", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<LightKeySchema>")]
     pub light_keys: Option<Vec<solidcraft_doc::study_light::LightKey>>,
+    #[serde(default, deserialize_with = "present_mute", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub light_muted: Option<bool>,
     #[serde(default, deserialize_with = "present_markers", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<StudyMarkerSchema>")]
     pub markers: Option<Vec<solidcraft_doc::motion::StudyMarker>>,
@@ -1180,6 +1187,8 @@ pub struct MotionStudyInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<LightKeySchema>")]
     pub light_keys: Vec<solidcraft_doc::study_light::LightKey>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub light_muted: bool,
 }
 
 /// One step-keyed configuration switch of a motion study.

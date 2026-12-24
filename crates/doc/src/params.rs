@@ -3053,6 +3053,7 @@ pub(crate) mod param_rows_tests {
         doc.assembly.studies.push(crate::motion::MotionStudy {
             camera_keys: Vec::new(),
             explode: None,
+            light_muted: false,
             light_keys: Vec::new(),
             camera_clips: None,
             markers: Vec::new(),

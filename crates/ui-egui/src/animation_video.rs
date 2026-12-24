@@ -614,7 +614,7 @@ fn encode(
     if options.environment.is_some() {
         fit_studio_ground(source, motion, span, &mut request, control)?;
     }
-    let animated = if let Some(study) = camera_study.as_ref().filter(|s| !s.light_keys.is_empty()) {
+    let animated = if let Some(study) = camera_study.as_ref().filter(|s| !s.light_muted && !s.light_keys.is_empty()) {
         let base: GpuJob = serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| e.to_string())?;
         // Reject a full rig before starting the encoder.
         frame_lighting(&base, study.light_keys[0])?;

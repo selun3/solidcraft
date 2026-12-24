@@ -32,6 +32,7 @@ fn schemas_and_the_key_check_agree() {
             "explode",
             "keys",
             "light_keys",
+            "light_muted",
             "markers",
             "name",
             "params",
@@ -642,4 +643,30 @@ fn exploded_views_reply_with_their_schemas() {
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("explode.create", &json!({"nme": "Typo"})).is_err());
     assert_eq!(s.doc.assembly.exploded.len(), before, "strict ran nothing");
+}
+
+#[test]
+fn study_light_mute_preserves_keys_and_clears_with_last_key() {
+    let mut session = door();
+    session.param_check = ParamCheck::Strict;
+    let keys = json!([{"step":0.0,"intensity":2.0,"azimuth":45.0,"elevation":30.0}]);
+    session.execute("motion.study", &json!({"steps":24,"light_keys":keys})).unwrap();
+    let first = session.execute("motion.list", &json!({})).unwrap();
+    let id = first["studies"][0]["id"].clone();
+    assert!(first["studies"][0].get("light_muted").is_none());
+    session.execute("motion.study", &json!({"study":id,"light_muted":true})).unwrap();
+    let muted = session.execute("motion.list", &json!({})).unwrap();
+    assert_eq!(muted["studies"][0]["light_muted"], true);
+    assert_eq!(muted["studies"][0]["light_keys"], keys);
+    for value in [json!(null), json!("true"), json!(1)] {
+        assert!(session.execute("motion.study", &json!({"study":id,"light_muted":value})).is_err());
+    }
+    assert_eq!(session.execute("motion.list", &json!({})).unwrap(), muted);
+    session.execute("motion.study", &json!({"study":id,"light_muted":false})).unwrap();
+    assert_eq!(session.execute("motion.list", &json!({})).unwrap(), first);
+    session.execute("motion.study", &json!({"study":id,"light_muted":true})).unwrap();
+    session.execute("motion.study", &json!({"study":id,"light_keys":[]})).unwrap();
+    let empty = session.execute("motion.list", &json!({})).unwrap();
+    assert!(empty["studies"][0].get("light_muted").is_none());
+    assert!(session.execute("motion.study", &json!({"study":id,"light_muted":true})).is_err());
 }

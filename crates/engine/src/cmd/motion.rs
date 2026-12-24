@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
-         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration,orbit?:{camera,name}} (add a free joint axis and optional camera orbit); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); light_keys?: [{step,intensity,azimuth,elevation}] (directional light, angles in degrees); markers?: [{step,name,caption_duration?}] (replace annotations); \
+         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration,orbit?:{camera,name}} (add a free joint axis and optional camera orbit); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); light_muted?: bool (suspend the study light without removing keys); light_keys?: [{step,intensity,azimuth,elevation}] (directional light, angles in degrees); markers?: [{step,name,caption_duration?}] (replace annotations); \
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
@@ -1684,6 +1684,12 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
     let light_keys: Option<Vec<solidcraft_doc::study_light::LightKey>> =
         p.get("light_keys").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
+    let muted = p.get("light_muted").map(|v| v.as_bool().ok_or_else(|| bad(cmd, "light_muted must be boolean"))).transpose()?;
+    let has_light = light_keys.as_ref().map_or_else(|| cur_study.is_some_and(|m| !m.light_keys.is_empty()), |keys| !keys.is_empty());
+    if muted == Some(true) && !has_light {
+        return Err(bad(cmd, "add a light key before muting the study light"));
+    }
+    let light_muted = has_light && muted.unwrap_or_else(|| cur_study.is_some_and(|m| m.light_muted));
     let markers: Option<Vec<solidcraft_doc::motion::StudyMarker>> =
         p.get("markers").map(|raw| serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?;
     if cur_study.is_some_and(|study| study.camera_clips.as_ref().is_some_and(|film| !film.clips.is_empty())) && p.get("camera_keys").is_some() {
@@ -1726,6 +1732,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         camera_keys: camera_keys.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.camera_keys.clone())),
         explode: cur_study.and_then(|m| m.explode.clone()),
         camera_clips: cur_study.and_then(|m| m.camera_clips.clone()),
+        light_muted,
         light_keys: light_keys.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.light_keys.clone())),
         markers: markers.clone().unwrap_or_else(|| cur_study.map_or_else(Vec::new, |m| m.markers.clone())),
     };
@@ -1765,6 +1772,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(cs) = configs {
                 m.configs = cs;
             }
+            m.light_muted = light_muted;
             if let Some(keys) = light_keys { m.light_keys = keys; }
             if let Some(markers) = markers {
                 m.markers = markers;
@@ -1793,6 +1801,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 params: param_keys.unwrap_or_default(),
                 camera_keys: camera_keys.unwrap_or_default(),
                 explode: None,
+                light_muted,
                 light_keys: light_keys.unwrap_or_default(),
                 camera_clips: None,
                 markers: markers.unwrap_or_default(),
@@ -2743,6 +2752,7 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
         camera_keys: m.camera_keys.clone(),
         explode: m.explode.clone(),
         camera_clips: m.camera_clips.clone(),
+        light_muted: m.light_muted,
         light_keys: m.light_keys.clone(),
         markers: m.markers.clone(),
     }
