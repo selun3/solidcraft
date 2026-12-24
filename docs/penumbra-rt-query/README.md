@@ -37,7 +37,9 @@ RT_WITNESS_EXCLUSIVE=1 cargo test --test contacts -- --ignored --nocapture
 ## Expected observations
 
 Each cell has two triangles. Even primitive IDs label optical surfaces and
-odd IDs opaque ones. Half the pairs coincide. The others have a 0.0001 gap.
+odd IDs opaque ones. The four fixture groups have coincident faces, an opaque face 0.0001
+behind or ahead of the optical one, or an opaque face one f32 ULP behind
+at unit ray distance.
 The shader forces non-opaque candidates, bypasses the excluded primitive and
 collects both classes without committing or shortening the segment. Every
 static or translated batch contains 1,024 rays in each expected class
@@ -50,11 +52,21 @@ vertex validation envelope is three times the primitive count. One instance
 moves by 0.5 while retaining the BLAS. Moving the optical vertices rebuilds
 the BLAS. Setup measures wall time through the GPU fence including host work.
 Each trial timestamps 32 dispatches of the same 4,096 rays. Validation reads
-the final output of each trial. The SHA-256 covers one classification byte
-per ray. It is not a frame hash.
+the final output of each trial. The SHA-256 covers two bytes per ray, the
+candidate mask and a separate route. A zero route means miss, 1 means
+opaque, 2 means optical and 3 requests fallback. The probe tracks the
+nearest candidate of each class independently. If both are present within
+4.8e-7 times the larger of one and the nearer distance, the probe defers
+instead of relying on enumeration order. The window is specific to these
+unit-distance tests. The probe reports the fallback request without running
+a second traversal.
+
+The RX 9070 XT on RADV matched the CPU fixture across 18 readbacks of
+4,096 rays. 7,311 of those 73,728 results requested fallback. All three
+rebuilt scenes had zero mixed candidates after moving the optical layer.
 
 These are interior rays and synthetic tags. This cannot establish watertight
-edges, ordering, refraction, absorption, transmission, image quality or
+edges, general ordering, refraction, absorption, transmission, image quality or
 video speed. A renderer still needs precise handling of uncertain interfaces.
 A failed capability assertion disqualifies this test device. A product path
 would also need memory admission and a classic fallback.
