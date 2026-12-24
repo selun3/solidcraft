@@ -7149,6 +7149,29 @@ fn render_workspace_capture(h: &mut Harness, width: i32, height: i32, name: &str
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn final_request_summary_wraps_native_refusal_at_compact_sizes() {
+    for (width, height) in [(900, 560), (1280, 720)] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        enter(&mut h.app, true).unwrap();
+        h.app.run("view.render_stage", json!({"stage":"output"})).unwrap();
+        h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
+        h.app.render_workspace.view.explicit_penumbra = true;
+        h.app.render_workspace.penumbra_host = PathHost::Failed("unavailable".into());
+        h.frames(5);
+        let request = single_image_params(&h.app);
+        let summary = inspector::final_request_summary(&h.app, &request);
+        assert!(summary.contains("Penumbra") && summary.contains(request.as_ref().unwrap_err().as_str()));
+        let note = crate::scenario::rect_of("dialog:note:render:final-request").unwrap();
+        let panel = crate::panel_runtime::egui_rect(test_panel(&h.app, "render-inspector").unwrap().body.unwrap());
+        assert!(note.is_positive() && panel.expand(1.0).contains_rect(note), "{width} × {height}: {note:?} in {panel:?}");
+        assert!(h.app.render_workspace.view.job.is_none());
+        render_workspace_capture(&mut h, width, height, "final-request");
+    }
+}
+
 #[test]
 fn render_failure_shows_and_dismisses_host_refusal_at_compact_sizes() {
     for (width, height) in [(900, 560), (1280, 720)] {

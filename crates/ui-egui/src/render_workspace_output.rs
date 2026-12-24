@@ -565,15 +565,67 @@ pub(super) fn output_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn renderer_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let label = tr!(app, "render.children.method").to_string();
     ui_kit::row(ui, &label, |ui| super::method_dropdown(app, ui));
-    gpu_status(app, ui);
-    let status = super::image_host(app, app.render_workspace.view.method).map_or_else(|e| e, |_| tr!(app, "render.output_backend_ready").into());
-    ui_kit::text(ui, &status, ui_kit::Text::Inline);
-    let key = match app.render_workspace.view.method {
-        ImageMethod::Raster => "render.opaque_image_summary",
-        ImageMethod::CpuRaytrace => "render.cpu_summary",
-        ImageMethod::GpuRaytrace => "render.progressive_image_summary",
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        final_request_note(app, ui, &super::single_image_params(app));
+        if !app.render_workspace.view.explicit_penumbra && super::penumbra::automatic_label(app).is_none() {
+            gpu_status(app, ui);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        gpu_status(app, ui);
+        let status = super::image_host(app, app.render_workspace.view.method).map_or_else(|e| e, |_| tr!(app, "render.output_backend_ready").into());
+        ui_kit::text(ui, &status, ui_kit::Text::Inline);
+        let key = match app.render_workspace.view.method {
+            ImageMethod::Raster => "render.opaque_image_summary",
+            ImageMethod::CpuRaytrace => "render.cpu_summary",
+            ImageMethod::GpuRaytrace => "render.progressive_image_summary",
+        };
+        ui_kit::text(ui, app.tr_by_id(key), ui_kit::Text::Note(key));
+    }
+}
+
+// Read the actual Check/Start request. A CPU or raster editing preset may be
+// translated, rejected or routed to the automatic Penumbra profile. Building
+// the request is not a successful preflight, so never claim admission here.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn final_request_summary(app: &SolveApp, request: &Result<Value, String>) -> String {
+    let title = format!("{} · Penumbra", tr!(app, "render.preview_mode.final"));
+    let params = match request {
+        Err(reason) => return format!("{title}\n{reason}"),
+        Ok(params) => params,
     };
-    ui_kit::text(ui, app.tr_by_id(key), ui_kit::Text::Note(key));
+    let settings = &params["settings"];
+    let opts = if params.get("samples").is_some() { params } else { &settings["job"]["options"] };
+    let mut lines = vec![title];
+    if let (Some(w), Some(h)) = (settings["width"].as_u64(), settings["height"].as_u64()) {
+        let mut output = format!("{w} × {h} · {}", studio::export_format_label(app));
+        if !opts["adaptive"].is_null() {
+            output.push_str(&format!(" · {}", tr!(app, "render.children.adaptive")));
+        } else if let Some(samples) = opts["samples"].as_u64() {
+            output.push_str(&format!(" · {samples} spp"));
+        }
+        lines.push(output);
+    }
+    if let Some(fov) = settings["camera"]["fov"].as_f64() {
+        let camera = if fov == 0.0 { tr!(app, "render.stage_orthographic").to_string() } else { format!("{:.1}°", fov.to_degrees()) };
+        let environment = if !opts["hdr"].is_null() || matches!(opts["environment"]["kind"].as_str(), Some("hdr" | "embedded_hdr")) {
+            tr!(app, "render.children.hdr")
+        } else if !opts["environment"].is_null() {
+            tr!(app, "render.tree_sky")
+        } else {
+            tr!(app, "render.studio_environment_none")
+        };
+        lines.push(format!("{} · {camera} · {environment}", tr!(app, "render.page_camera")));
+    }
+    lines.join("\n")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn final_request_note(app: &SolveApp, ui: &mut egui::Ui, request: &Result<Value, String>) {
+    let summary = final_request_summary(app, request);
+    ui_kit::text(ui, &summary, ui_kit::Text::Note("render:final-request"));
 }
 fn output_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let side = match app.render_workspace.view.method {
@@ -921,7 +973,10 @@ fn check_note_link(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, line: &C
 }
 fn request_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let view = &app.render_workspace.view;
-    let check = view.inspector.checked.as_ref().filter(|c| c.current(app) && super::single_image_params(app).as_ref().ok() == Some(&c.request));
+    let request = super::single_image_params(app);
+    let check = view.inspector.checked.as_ref().filter(|c| c.current(app) && request.as_ref().ok() == Some(&c.request));
+    #[cfg(not(target_arch = "wasm32"))]
+    final_request_note(app, ui, &request);
     let memory = check
         .and_then(|c| c.reply["admission"]["estimated_total_bytes"].as_u64())
         .map_or_else(|| tr!(app, "render.children.not_checked").into(), |b| format!("{:.2} MiB", b as f64 / 1048576.0));
@@ -931,6 +986,7 @@ fn request_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             if c.reply["environment"].is_null() { tr!(app, "render.studio_environment_none").to_string() } else { c.reply["environment"].to_string() }
         },
     );
+    #[cfg(target_arch = "wasm32")]
     let sampling = if view.method == ImageMethod::GpuRaytrace {
         format!("{} spp · {}", view.samples, view.max_depth)
     } else {
@@ -950,8 +1006,11 @@ fn request_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         |b| format!("{:.2} / {:.2} MiB", b as f64 / 1048576.0, preview_budget as f64 / 1048576.0),
     );
     for (key, value) in [
+        #[cfg(target_arch = "wasm32")]
         ("render.children.method", app.tr_by_id(view.method.label()).to_string()),
+        #[cfg(target_arch = "wasm32")]
         ("render.output_image", format!("{} × {} · {}", view.draft.width, view.draft.height, studio::export_format_label(app))),
+        #[cfg(target_arch = "wasm32")]
         ("render.children.sampling", sampling),
         ("render.children.memory", memory),
         ("render.children.hdr", hdr),
