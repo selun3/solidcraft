@@ -542,6 +542,11 @@ pub(super) struct BondDiagnosticHit {
 
 #[path = "pipeline_cache.rs"]
 mod pipeline_cache;
+#[path = "rt_host.rs"]
+mod rt_host;
+#[path = "rt_shader.rs"]
+mod rt_shader;
+pub use rt_host::enable_experimental_rt;
 use pipeline_cache::{PipelineCache, Pipelines};
 #[path = "atlas_delta.rs"]
 mod atlas_delta;
@@ -692,12 +697,16 @@ impl Device {
             }
             wgpu::Features::empty()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("SolidCraft experimental wavefront"),
-            required_limits: limits,
-            required_features,
-            ..Default::default()
-        }))?;
+        let rt = if tiled_final { rt_host::request(adapter, &limits, required_features) } else { None };
+        let (device, queue) = match rt {
+            Some(pair) => pair,
+            None => pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("SolidCraft experimental wavefront"),
+                required_limits: limits,
+                required_features,
+                ..Default::default()
+            }))?,
+        };
         let healthy = Arc::new(AtomicBool::new(true));
         let uncaptured = healthy.clone();
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
@@ -746,6 +755,9 @@ impl Device {
     }
     pub(super) fn sparse_tail_reserve_bytes(&self) -> u64 {
         if self.sparse_tail { sparse_tail::RESERVE_BYTES } else { 0 }
+    }
+    pub(super) fn rt_reserve_bytes(&self, triangles: u64) -> u64 {
+        rt_host::reserve(self, triangles)
     }
     pub(super) fn timestamp_reserve_bytes(&self) -> u64 {
         if self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) { gpu_timestamps::RESERVE_BYTES } else { 0 }
@@ -1004,6 +1016,7 @@ pub(super) struct TileRead {
 }
 
 pub(super) struct Run {
+    _rt_scene: Option<wgpu::Tlas>,
     primitive_buffer: wgpu::Buffer,
     bvh: wgpu::Buffer,
     gpu: Arc<Device>,
@@ -1388,6 +1401,26 @@ impl Run {
         } else {
             source
         };
+        let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
+        // Retention is diagnostic-only; a cache hit requires exact generated
+        // shader source and layout, on this same healthy Device.
+        let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let rt = if !rt_host::enabled(&gpu) {
+            None
+        } else if threaded_active || caustic_data.is_some() || adaptive.is_some() {
+            rt_host::fallback(&"incompatible traversal or fixture");
+            None
+        } else {
+            match rt_host::prepare(&gpu, &geo, &source, binding_count, retain) {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    gpu.ensure_available()?;
+                    rt_host::fallback(&error);
+                    None
+                }
+            }
+        };
+        let source = rt.as_ref().map_or(source.as_ref(), |p| p.source.as_str());
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         // Compare final, post-specialization uploads across independent hosts
@@ -1407,16 +1440,16 @@ impl Run {
                 digest(hdr_data.as_deref().unwrap_or_default()),
             );
         }
-        let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
-        // Retention is diagnostic-only; a cache hit requires exact generated
-        // shader source and layout, on this same healthy Device.
-        let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
-        let cached = if retain { gpu.pipelines.lookup(&source, binding_count) } else { None };
-        let miss = cached.is_none();
+        let (pipelines, miss) = if let Some(prepared) = &rt {
+            (prepared.pipelines.clone(), prepared.miss)
+        } else {
+            let cached = if retain { gpu.pipelines.lookup(source, binding_count) } else { None };
+            let miss = cached.is_none();
+            (cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, source, binding_count, false))), miss)
+        };
         if retain && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
             eprintln!("PERF_ROUTE,pipeline_cache,{}", if miss { "miss" } else { "hit" });
         }
-        let pipelines = cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, &source, binding_count)));
         use wgpu::BufferUsages as B;
         let init = |label: &str, contents: &[u8], usage: B| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
@@ -1470,8 +1503,11 @@ impl Run {
             let mut all = vec![&params, &triangles, &bvh, &paths, a, b, &film, &lights];
             all.extend(auxiliary.iter());
             all.extend(hdr.iter());
-            let entries: Vec<_> =
+            let mut entries: Vec<_> =
                 all.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
+            if let Some(prepared) = &rt {
+                entries.push(wgpu::BindGroupEntry { binding: binding_count, resource: prepared.scene.as_binding() });
+            }
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipelines.layout, entries: &entries })
         };
         let even = group(&q0, &q1);
@@ -1487,7 +1523,7 @@ impl Run {
         finish_setup_scopes(validation, allocation)?;
         gpu.ensure_available()?;
         if retain && miss {
-            gpu.pipelines.publish(&source, binding_count, &pipelines);
+            gpu.pipelines.publish(source, binding_count, &pipelines);
         }
         // Long paths remain cancellable at each complete sample, including
         // when an experimental multi-sample submission was requested.
@@ -1496,6 +1532,7 @@ impl Run {
             gpu,
             params,
             ordinals,
+            _rt_scene: rt.map(|p| p.scene),
             primitive_buffer: triangles,
             bvh,
             q0,
