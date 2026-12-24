@@ -5,6 +5,8 @@ Requires the studio split and panel diagnostics, NumPy and Pillow. The full
 17-pose run creates 51 documents and runs 153 serial Penumbra Final renders.
 Use --frames 3 for a smoke test or --hdr PATH for another trusted linear
 sRGB Radiance map. Outputs stay in NEW_DIRECTORY. B denotes both proposals.
+Use --video to disable still denoising before encoding. Set --seed and
+--reference-seed to distinct unsigned 32-bit values for independent trials.
 """
 import argparse
 import hashlib
@@ -22,7 +24,7 @@ DEFAULT = HERE.parents[1] / "assets/render/starter/environments/exports/showroom
 MODES = {"A": "0", "B": "1", "split": "split", "panels": "panels", "R": "0"}
 
 
-def render(cli, root, tag, arm, digest):
+def render(cli, root, tag, arm, digest, denoise, seed):
     stem = root / arm / tag
     env = dict(os.environ, PENUMBRA_BENCH_DIAGNOSTICS="1",
                SOLIDCRAFT_EXPERIMENTAL_STUDIO_STRATA=MODES[arm])
@@ -33,7 +35,11 @@ def render(cli, root, tag, arm, digest):
     stem.with_suffix(".log").write_bytes(proc.stderr)
     stem.with_suffix(".out").write_bytes(proc.stdout)
     proc.check_returncode()
-    read(stem, int(tag.rsplit("-", 1)[1]))
+    config, _, _ = read(stem, int(tag.rsplit("-", 1)[1]))
+    if config[1]["seed"] != seed:
+        raise ValueError(f"{stem}: unexpected seed")
+    if config[1]["denoise"] is not denoise:
+        raise ValueError(f"{stem}: unexpected denoise setting")
     routes = {line for line in proc.stderr.splitlines() if line.startswith(b"PERF_ROUTE,studio_")}
     expected = set() if arm in ("A", "R") else {
         b"PERF_ROUTE,studio_" + ("strata" if arm == "B" else arm).encode()}
@@ -44,7 +50,9 @@ def render(cli, root, tag, arm, digest):
         raise ValueError(f"{stem}: unexpected renderer route or HDR receipt")
 
 
-def run(cli, root, hdr, count):
+def run(cli, root, hdr, count, *, denoise=True, seed=6517, reference_seed=28411):
+    if not (0 <= seed < 2**32 and 0 <= reference_seed < 2**32 and seed != reference_seed):
+        raise ValueError("use distinct unsigned 32-bit seeds")
     if not 2 <= count <= 17:
         raise ValueError("use 2 to 17 camera poses")
     root.mkdir()
@@ -62,7 +70,8 @@ def run(cli, root, hdr, count):
     for step in range(count):
         setup["camera"]["yaw"] = .34 + (step - count // 2) * .006
         for spp in (16, 64, 256):
-            setup["job"]["options"].update(samples=spp, seed=28411 if spp == 256 else 6517)
+            setup["job"]["options"].update(samples=spp, denoise=denoise,
+                                           seed=reference_seed if spp == 256 else seed)
             tag = f"matte-{step}-{spp}"
             (root / "cmd.json").write_text(json.dumps(commands))
             subprocess.run([cli, "run", "cmd.json", "--param-check", "strict", "--quiet",
@@ -71,7 +80,7 @@ def run(cli, root, hdr, count):
             if step % 2:
                 arms.reverse()
             for arm in (["R"] if spp == 256 else arms):
-                render(cli, root, tag, arm, digest)
+                render(cli, root, tag, arm, digest, denoise, reference_seed if spp == 256 else seed)
     report = {}
     for mode in ("B", "panels", "split"):
         scores = compare(root, "matte", count, candidate=mode)
@@ -88,5 +97,9 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--hdr", type=Path, default=DEFAULT)
     parser.add_argument("--frames", type=int, default=17)
+    parser.add_argument("--video", action="store_true", help="disable still denoising as in the MP4 renderer")
+    parser.add_argument("--seed", type=int, default=6517)
+    parser.add_argument("--reference-seed", type=int, default=28411)
     args = parser.parse_args()
-    run(args.cli.resolve(), args.directory.resolve(), args.hdr.resolve(), args.frames)
+    run(args.cli.resolve(), args.directory.resolve(), args.hdr.resolve(), args.frames, denoise=not args.video,
+        seed=args.seed, reference_seed=args.reference_seed)
