@@ -1195,6 +1195,10 @@ fn nested_mesh_material(body: &solidcraft_render::ProductMesh) -> bool {
         })
 }
 
+fn strict_mesh_containment() -> bool {
+    std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_MESH_CONTAINMENT").is_some_and(|v| v == "1")
+}
+
 fn nested_mesh_pair(a: &OpticalVolume, b: &OpticalVolume) -> bool {
     let eligible = |g: &OpticalVolume| {
         g.mesh
@@ -1634,6 +1638,12 @@ fn prepare_scene_geometry(
                         }
                         glass.retain(|g| rejected.binary_search(&g.body).is_err());
                     }
+                } else if workload == Workload::TiledFinal && strict_mesh_containment() {
+                    // Failure is fatal in strict mode. Only a proven relation
+                    // may supply a parent, never the bounds test alone.
+                    let (_, contains) =
+                        retained_separation::incompatible_shells(&geometry, &glass, scene.meshes.len(), cancel, false, nested_mesh_pair)?;
+                    mesh_contains = contains;
                 } else {
                     retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
                 }
@@ -3022,6 +3032,15 @@ mod tests {
             *p = Vec3::new(p.x + 0.25 * p.z, p.y, p.z);
         }
         let nested = ProductScene { meshes: vec![inner, outer, shell(18.0)], bounds: Aabb3::EMPTY };
+        let strict = prepare_scene_geometry(&nested, &request, options, Workload::TiledFinal, 144, &cancel, false, |_| Ok(()));
+        if strict_mesh_containment() {
+            let (triangles, volumes) = strict?;
+            assert_eq!(volumes.len(), 3);
+            assert_eq!(volumes.iter().find(|g| g.body == 0).unwrap().certified_mesh_parent, Some(1));
+            assert!(triangles.iter().all(|t| t.optics_or_coat[3] > 0.0 && t.brush[1] == if t.occurrence == 1 { 2.0 } else { 0.0 }));
+        } else {
+            assert!(strict.is_err());
+        }
         let (geometry, glass) = prepare_scene_geometry(&nested, &request, options, Workload::TiledFinal, 144, &cancel, true, |_| Ok(()))?;
         assert_eq!(glass.len(), 3);
         assert_eq!(glass.iter().find(|g| g.body == 0).unwrap().certified_mesh_parent, Some(1));
