@@ -1410,6 +1410,9 @@ impl Run {
         } else if threaded_active || caustic_data.is_some() || adaptive.is_some() {
             rt_host::fallback(&"incompatible traversal or fixture");
             None
+        } else if !traversal_specialization::rt_camera_eligible(&camera) {
+            rt_host::fallback(&"analytic volume or unknown camera layout");
+            None
         } else {
             match rt_host::prepare(&gpu, &geo, &source, binding_count, retain) {
                 Ok(prepared) => Some(prepared),

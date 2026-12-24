@@ -6,6 +6,18 @@ const UPPER: usize = OPTICAL_END + 16 + 40 * 16;
 // disk after optical_upper. Admit only the original zero-extension case.
 const CAMERA_BYTES: usize = UPPER + 16 + 7 * 32 + 16;
 
+// rt_candidate defers *every* ray when any volume lacks mesh geometry.
+// Check the packed camera after recovery, before packing and building the
+// acceleration structures. The shader guard still covers later tile resets.
+pub(super) fn rt_camera_eligible(camera: &[u8]) -> bool {
+    if camera.len() != CAMERA_BYTES {
+        return false;
+    }
+    let meta = &camera[OPTICAL_START..OPTICAL_START + 12];
+    let count = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
+    count <= super::super::OPTICAL_VOLUME_CAP as u32 && meta[..4] == meta[8..]
+}
+
 // Camera ABI: all optical words, including unused records and shadow masks,
 // must be zero. Reject a different ABI, not just a nonzero volume count.
 pub(super) fn opaque_camera(camera: &[u8]) -> bool {
@@ -92,6 +104,25 @@ pub(super) fn unrolled_slabs(source: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rt_camera_eligible_only_for_opaque_or_all_mesh_volumes() {
+        let mut camera = vec![0; CAMERA_BYTES];
+        assert!(rt_camera_eligible(&camera));
+        assert!(!rt_camera_eligible(&camera[..CAMERA_BYTES - 1]));
+        let word = |n: usize| OPTICAL_START + n * 4..OPTICAL_START + n * 4 + 4;
+        camera[word(0)].copy_from_slice(&2_u32.to_le_bytes());
+        camera[word(1)].copy_from_slice(&8_u32.to_le_bytes());
+        assert!(!rt_camera_eligible(&camera)); // analytic slabs
+        camera[word(2)].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(!rt_camera_eligible(&camera)); // mixed scene
+        camera[word(2)].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(rt_camera_eligible(&camera)); // mesh SSS
+        for n in [0, 2] {
+            camera[word(n)].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        assert!(!rt_camera_eligible(&camera));
+    }
+
     #[test]
     fn exact_camera_guard() {
         let mut camera = vec![0; CAMERA_BYTES];
