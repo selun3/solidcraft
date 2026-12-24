@@ -179,6 +179,13 @@ impl CameraClips {
         {
             return Err("duplicate exceeds the study or overlaps a camera clip");
         }
+        // Holds use the first or last sampled integer frame. A fractional
+        // shift can move that frame to a different point on the source curve.
+        if original.playback_tick(original.visible.start) != copy.playback_tick(copy.visible.start)
+            || original.terminal_tick() != copy.terminal_tick()
+        {
+            return Err("duplicate would change a held camera frame");
+        }
         copy.id = self.next;
         Ok(copy)
     }
@@ -279,13 +286,14 @@ mod tests {
             assert!(film.duplicate(24, id, at).is_err());
         }
         assert!(film.duplicate(24, id + 1, 13.0).is_err());
-        let copied = film.duplicate(24, id, 13.0).unwrap();
+        assert!(film.duplicate(24, id, 13.0).is_err());
+        let copied = film.duplicate(24, id, 13.25).unwrap();
         assert_eq!(copied.sources, film.sources);
         assert_eq!(copied.clips[0], film.clips[0]);
         assert_eq!(copied.clips[1].id, film.next);
         let remaining = copied.remove(24, id).unwrap();
         for offset in [0.0, 3.5, 7.5, 7.75] {
-            assert_eq!(remaining.camera_at(13.0 + offset), film.camera_at(5.25 + offset));
+            assert_eq!(remaining.camera_at(13.25 + offset), film.camera_at(5.25 + offset));
         }
     }
 
