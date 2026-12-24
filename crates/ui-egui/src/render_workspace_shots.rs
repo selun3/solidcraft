@@ -22,7 +22,10 @@ pub(super) enum ImageSource {
 }
 
 pub(super) fn completed_shot_job(app: &SolveApp, shot: &str) -> Option<JobId> {
-    let camera = app.session.doc.render.setups.get(shot)?.camera;
+    completed_at_camera(app, shot, app.session.doc.render.setups.get(shot)?.camera)
+}
+
+fn completed_at_camera(app: &SolveApp, shot: &str, camera: super::Camera) -> Option<JobId> {
     // Retention is oldest first. Never substitute either the global selection or
     // an unrelated job after eviction; only consider explicit shot associations.
     app.render_workspace
@@ -39,7 +42,12 @@ pub(super) fn completed_shot_job(app: &SolveApp, shot: &str) -> Option<JobId> {
 }
 
 pub(super) fn selected_shot_job(app: &SolveApp) -> Option<JobId> {
-    completed_shot_job(app, &app.render_workspace.view.name)
+    // A new document can render before its first shot is saved. Only the strip
+    // status may match that draft against the product camera. Thumbnail and
+    // export actions still require a saved shot and its exact saved camera.
+    let shot = &app.render_workspace.view.name;
+    let camera = app.session.doc.render.setups.get(shot).map_or(app.cam, |setup| setup.camera);
+    completed_at_camera(app, shot, camera)
 }
 
 fn image_source(app: &SolveApp, shot: &str) -> Option<ImageSource> {
