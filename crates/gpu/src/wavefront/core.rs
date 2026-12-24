@@ -985,6 +985,7 @@ pub(super) struct Run {
     bvh: wgpu::Buffer,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
+    ordinals: Option<wgpu::Buffer>,
     q0: wgpu::Buffer,
     q1: wgpu::Buffer,
     film: wgpu::Buffer,
@@ -1382,6 +1383,16 @@ impl Run {
         };
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
+        // A queue write may allocate a fresh staging buffer per sample.
+        // Keep a small immutable COPY_SRC for common ordinals, with the
+        // original write path for arbitrarily long jobs.
+        let ordinals = (std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_ORDINAL_TABLE").as_deref() == Some(std::ffi::OsStr::new("1"))).then(|| {
+            let bytes: Vec<u8> = (0..512u32).flat_map(u32::to_le_bytes).collect();
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,ordinal_table,{}", bytes.len());
+            }
+            init("sample ordinals", &bytes, B::COPY_SRC)
+        });
         let ((triangles, triangle_lease), (bvh, bvh_lease)) = if let Some(cache) = &gpu.scanline_geometry {
             (cache.triangles.prepare(device, &gpu.queue, geo), cache.bvh.prepare(device, &gpu.queue, node))
         } else {
@@ -1442,6 +1453,7 @@ impl Run {
         Ok(Self {
             gpu,
             params,
+            ordinals,
             primitive_buffer: triangles,
             bvh,
             q0,
@@ -1620,8 +1632,13 @@ impl Run {
                 }
             };
         let queue = &self.gpu.queue;
-        queue.write_buffer(&self.params, 124, &ordinal.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let offset = u64::from(ordinal) * 4;
+        if let Some(table) = self.ordinals.as_ref().filter(|table| offset + 4 <= table.size()) {
+            encoder.copy_buffer_to_buffer(table, offset, &self.params, 124, 4);
+        } else {
+            queue.write_buffer(&self.params, 124, &ordinal.to_le_bytes());
+        }
         if self.adaptive.is_some() && ordinal >= 24 {
             encoder.clear_buffer(&self.q0, 0, Some(4));
         }
