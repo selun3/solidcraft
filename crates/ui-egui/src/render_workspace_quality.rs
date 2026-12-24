@@ -216,6 +216,19 @@ pub(super) fn mask_view_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let available = mask_available(app);
     let mut selected = usize::from(mask_active(app));
     let labels = [tr!(app, "render.denoise_view_image").to_string(), tr!(app, "render.denoise_view_mask").to_string()];
+    // The segmented control clamps to the width left in its scope. Wrap the
+    // pair before opening that scope so neither label inherits a row tail.
+    if ui.layout().main_wrap() && ui.layout().main_dir().is_horizontal() {
+        let t = solidcraft_theme::Tokens::get();
+        let font = ui_kit::type_face::semibold(t.font_label);
+        let width = labels
+            .iter()
+            .map(|label| ui.painter().layout_no_wrap(label.clone(), font.clone(), t.form_ink).size().x.ceil() + t.space_16)
+            .sum::<f32>();
+        if ui.available_size_before_wrap().x < width.min(ui.max_rect().width()) {
+            ui.end_row();
+        }
+    }
     let reason = tr!(app, "render.denoise_mask_unavailable").to_string();
     // The comparison strip also has unlabelled segments in this result panel.
     // egui's sibling layout UIs share their stable scope, so isolate this group

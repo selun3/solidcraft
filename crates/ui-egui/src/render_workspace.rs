@@ -2767,6 +2767,7 @@ fn result_action_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::
 }
 
 fn result_action_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui.spacing_mut().item_spacing.x = Tokens::get().space_2;
     crate::scenario::publish_rect("render:result-actions-clip", ui.clip_rect());
     let results = app.render_workspace.view.retained.clone();
     if !results.is_empty() {
@@ -2811,16 +2812,18 @@ fn result_action_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             let _ = app.run("render.result.view", json!({"view":view}));
         }
     }
+    // Put the wider export action beside the zoom buttons, leaving the
+    // shorter copy and close actions room beside the image/mask selector.
+    let export = result_action_button(ui, studio::export_label(app), ribbon::action_ready(app, "render.export").is_ok());
+    crate::scenario::publish_target("render:result-export", export.rect);
+    if export.clicked() {
+        app.start("render.export");
+    }
     quality::mask_view_controls(app, ui);
     let copy = result_action_button(ui, tr!(app, "render.output_copy"), ribbon::action_ready(app, "render.result.copy").is_ok());
     crate::scenario::publish_target("render:result-copy", copy.rect);
     if copy.clicked() {
         app.start("render.result.copy");
-    }
-    let export = result_action_button(ui, studio::export_label(app), ribbon::action_ready(app, "render.export").is_ok());
-    crate::scenario::publish_target("render:result-export", export.rect);
-    if export.clicked() {
-        app.start("render.export");
     }
     let close = crate::ui_kit::StageBar::icon_action(ui, "close", tr!(app, "cmd.render_result_close"));
     crate::scenario::publish_target("render:result-close", close.rect);
