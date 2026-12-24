@@ -561,7 +561,11 @@ impl Workload {
     }
 
     fn atlas_for(self, maps: &solidcraft_render::job::textures::RuntimeTextures) -> textured::AtlasPolicy {
-        if self == Self::TiledFinal { textured::tiled_atlas_policy(maps) } else { self.atlas() }
+        if self == Self::TiledFinal || (self == Self::Standard && maps.filtering()) {
+            textured::tiled_atlas_policy(maps)
+        } else {
+            self.atlas()
+        }
     }
 
     fn enlarged_meshes(self) -> bool {

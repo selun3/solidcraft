@@ -12,6 +12,7 @@ const MAX_BINDINGS: usize = 16;
 const BENCHMARK_MAX_PACKED_BYTES: u64 = 32 << 20;
 const BENCHMARK_MAX_BINDINGS: usize = 32;
 const EXTENDED_AUTHORED_MAX_PACKED_BYTES: u64 = 80 << 20;
+const EXTENDED_FILTERED_MAX_PACKED_BYTES: u64 = 128 << 20;
 const EXTENDED_AUTHORED_MAX_BINDINGS: usize = 104;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -58,8 +59,8 @@ pub(super) fn validate(
     if options.texture_filtering != maps.filtering() {
         return Err(invalid("Penumbra texture filtering must match the captured atlas"));
     }
-    if maps.filtering() && policy != AtlasPolicy::Standard {
-        return Err(invalid("Penumbra anisotropic filtering requires a standard atlas (16 bindings, 16 MiB)"));
+    if maps.filtering() && policy == AtlasPolicy::Benchmark {
+        return Err(invalid("Penumbra benchmark atlas does not support anisotropic filtering"));
     }
     if options.lens.is_some_and(|lens| lens.aperture_radius_mm != 0.0) {
         return Err(invalid("Penumbra planar maps do not yet support lens blur"));
@@ -205,11 +206,26 @@ pub(super) fn certify_dielectric_metallic(maps: &RuntimeTextures, scene: &Produc
 }
 
 fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize, policy: AtlasPolicy) -> Result<(bool, crate::path::textures::AtlasPlan)> {
-    let cap = policy.packed_bytes();
+    // Shared 512-square maps can fit the authored base data at 80 MiB
+    // but need space for linear mip tails. Device and job limits still apply.
+    let cap = if policy == AtlasPolicy::ExtendedAuthored && maps.filtering() {
+        EXTENDED_FILTERED_MAX_PACKED_BYTES
+    } else {
+        policy.packed_bytes()
+    };
     let limit = cap.min(gpu.geometry_binding_limit());
     let float = crate::path::textures::atlas_plan(maps, count, false);
     if float.packed_bytes() <= limit {
         return Ok((false, float));
+    }
+    // Quality maps already use RGBA8 sources and RGBA16 mip tails.
+    // The compact legacy layout adds a lookup table and saves no bytes.
+    if maps.filtering() {
+        return Err(invalid(format!(
+            "Penumbra filtered atlas exceeds its {} MiB/device binding limit ({} > {limit} bytes including mip levels)",
+            cap >> 20,
+            float.packed_bytes()
+        )));
     }
     let compact = crate::path::textures::atlas_plan(maps, count, true);
     let bytes = compact.packed_bytes();
