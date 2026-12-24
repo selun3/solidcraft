@@ -1,0 +1,158 @@
+{
+  "en": {
+    "animation.movement.mute": "Mute in Animation",
+    "animation.movement.muted": "Muted"
+  },
+  "es": {
+    "animation.movement.mute": "Silenciar en Animación",
+    "animation.movement.muted": "Silenciada"
+  },
+  "ca": {
+    "animation.movement.mute": "Silencia a Animació",
+    "animation.movement.muted": "Silenciada"
+  },
+  "ar": {
+    "animation.movement.mute": "كتم في الحركة",
+    "animation.movement.muted": "مكتوم"
+  },
+  "de": {
+    "animation.movement.mute": "In Animation stummschalten",
+    "animation.movement.muted": "Stumm"
+  },
+  "he": {
+    "animation.movement.mute": "השתקה בהנפשה",
+    "animation.movement.muted": "מושתק"
+  },
+  "ja": {
+    "animation.movement.mute": "アニメーションでミュート",
+    "animation.movement.muted": "ミュート中"
+  },
+  "ko": {
+    "animation.movement.mute": "애니메이션에서 끄기",
+    "animation.movement.muted": "꺼짐"
+  },
+  "vi": {
+    "animation.movement.mute": "Tắt trong hoạt họa",
+    "animation.movement.muted": "Đã tắt"
+  },
+  "zh": {
+    "animation.movement.mute": "在动画中禁用",
+    "animation.movement.muted": "已禁用"
+  },
+  "bg": {
+    "animation.movement.mute": "Изключване в анимацията",
+    "animation.movement.muted": "Изключена"
+  },
+  "bs": {
+    "animation.movement.mute": "Isključi u animaciji",
+    "animation.movement.muted": "Isključeno"
+  },
+  "cs": {
+    "animation.movement.mute": "Vypnout v animaci",
+    "animation.movement.muted": "Vypnuto"
+  },
+  "da": {
+    "animation.movement.mute": "Slå fra i animationen",
+    "animation.movement.muted": "Slået fra"
+  },
+  "eu": {
+    "animation.movement.mute": "Desaktibatu animazioan",
+    "animation.movement.muted": "Desaktibatuta"
+  },
+  "fi": {
+    "animation.movement.mute": "Poista käytöstä animaatiossa",
+    "animation.movement.muted": "Pois käytöstä"
+  },
+  "fr": {
+    "animation.movement.mute": "Désactiver dans l’animation",
+    "animation.movement.muted": "Désactivée"
+  },
+  "gl": {
+    "animation.movement.mute": "Silenciar na animación",
+    "animation.movement.muted": "Silenciada"
+  },
+  "hi": {
+    "animation.movement.mute": "ऐनिमेशन में बंद करें",
+    "animation.movement.muted": "बंद"
+  },
+  "hr": {
+    "animation.movement.mute": "Isključi u animaciji",
+    "animation.movement.muted": "Isključeno"
+  },
+  "hu": {
+    "animation.movement.mute": "Némítás az animációban",
+    "animation.movement.muted": "Némítva"
+  },
+  "id": {
+    "animation.movement.mute": "Nonaktifkan dalam animasi",
+    "animation.movement.muted": "Nonaktif"
+  },
+  "it": {
+    "animation.movement.mute": "Disattiva in Animazione",
+    "animation.movement.muted": "Disattivata"
+  },
+  "ka": {
+    "animation.movement.mute": "ანიმაციაში გამორთვა",
+    "animation.movement.muted": "გამორთულია"
+  },
+  "lo": {
+    "animation.movement.mute": "ປິດໃນພາບເຄື່ອນໄຫວ",
+    "animation.movement.muted": "ປິດແລ້ວ"
+  },
+  "lv": {
+    "animation.movement.mute": "Izslēgt animācijā",
+    "animation.movement.muted": "Izslēgts"
+  },
+  "ms": {
+    "animation.movement.mute": "Nyahaktifkan dalam animasi",
+    "animation.movement.muted": "Tidak aktif"
+  },
+  "nb": {
+    "animation.movement.mute": "Slå av i animasjonen",
+    "animation.movement.muted": "Slått av"
+  },
+  "nl": {
+    "animation.movement.mute": "Uitschakelen in animatie",
+    "animation.movement.muted": "Uitgeschakeld"
+  },
+  "pl": {
+    "animation.movement.mute": "Wycisz w animacji",
+    "animation.movement.muted": "Wyciszona"
+  },
+  "pt-BR": {
+    "animation.movement.mute": "Silenciar na animação",
+    "animation.movement.muted": "Silenciada"
+  },
+  "pt-PT": {
+    "animation.movement.mute": "Silenciar na animação",
+    "animation.movement.muted": "Silenciada"
+  },
+  "ro": {
+    "animation.movement.mute": "Dezactivează în animație",
+    "animation.movement.muted": "Dezactivată"
+  },
+  "ru": {
+    "animation.movement.mute": "Отключить в анимации",
+    "animation.movement.muted": "Отключена"
+  },
+  "sr": {
+    "animation.movement.mute": "Искључи у анимацији",
+    "animation.movement.muted": "Искључено"
+  },
+  "sv": {
+    "animation.movement.mute": "Stäng av i animeringen",
+    "animation.movement.muted": "Avstängd"
+  },
+  "tr": {
+    "animation.movement.mute": "Animasyonda devre dışı bırak",
+    "animation.movement.muted": "Devre dışı"
+  },
+  "uk": {
+    "animation.movement.mute": "Вимкнути в анімації",
+    "animation.movement.muted": "Вимкнено"
+  },
+  "zh-TW": {
+    "animation.movement.mute": "在動畫中停用",
+    "animation.movement.muted": "已停用"
+  }
+}

@@ -696,6 +696,10 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_keys_schema")]
     pub keys: Option<Vec<Value>>,
+    /// Change one drive in Animation only. Requires the current revision and no other edits.
+    #[serde(default, deserialize_with = "present_mute_movement", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MuteMovement")]
+    pub mute_movement: Option<MuteMovement>,
     /// Remove exactly one saved (joint, degree of freedom) track; cannot be combined with `keys`.
     #[serde(default, deserialize_with = "present_study_joint_track", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MotionStudyJointTrack")]
@@ -748,6 +752,19 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_params", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_params_schema")]
     pub params: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MuteMovement {
+    pub revision: u64,
+    pub joint: u64,
+    pub index: usize,
+    pub muted: bool,
+}
+
+fn present_mute_movement<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MuteMovement>, D::Error> {
+    MuteMovement::deserialize(d).map(Some)
 }
 
 /// Stable identity of a joint track, not its order or display label.
@@ -916,6 +933,9 @@ pub(crate) fn parse_study_segments(key: &Value, seg_count: usize) -> Result<(Vec
 /// Why the handler refuses `key`'s shape before looking at the design: its joint, value index,
 /// points and values, and optional segment easings/curves, with the handler's messages.
 fn study_key_problem(key: &Value) -> Option<String> {
+    if key.get("animation_muted").is_some_and(|v| !v.is_boolean()) {
+        return Some("animation_muted must be a boolean".into());
+    }
     if !matches!(key.get("joint"), Some(Value::Number(_) | Value::String(_))) {
         return Some("`joint` must be an id or a name".into());
     }
@@ -985,6 +1005,7 @@ fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
             "type": "object",
             "required": ["joint", "points"],
             "properties": {
+                "animation_muted": {"type": "boolean", "description": "Skip this drive in Animation only. Omit to keep the existing setting."},
                 "joint": {"type": ["number", "string"]},
                 "index": {"type": "integer", "minimum": 0},
                 "points": {
@@ -1226,6 +1247,8 @@ pub struct StudyParamKeyInfo {
 /// One key of a study.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MotionStudyKeyInfo {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub animation_muted: bool,
     /// The joint's id.
     pub joint: u64,
     /// Its name; its id, as text, when the joint is gone.

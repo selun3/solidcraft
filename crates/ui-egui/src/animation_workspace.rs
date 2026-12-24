@@ -1379,7 +1379,10 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                 });
                 for track in &study.keys {
                     let name = app.session.doc.joint(track.joint).map_or_else(|| format!("#{}", track.joint), |j| j.name.clone());
-                    let label = format!("{name} · {}", track.index + 1);
+                    let mut label = format!("{name} · {}", track.index + 1);
+                    if track.animation_muted {
+                        label.push_str(&format!(" · {}", tr!(app, "animation.movement.muted")));
+                    }
                     let address = (track.joint, track.index);
                     if ui_kit::list_picker(
                         ui,
@@ -1394,6 +1397,18 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                     }
                 }
                 if let Some(address) = state.active_track {
+                    if let Some(track) = study.keys.iter().find(|k| (k.joint, k.index) == address) {
+                        let mut muted = track.animation_muted;
+                        let toggle = ui.add_enabled_ui(editable, |ui| ui_kit::checkbox(ui, tr!(app, "animation.movement.mute"), &mut muted)).inner;
+                        crate::scenario::publish_target("animation:movement:mute", toggle.rect);
+                        if muted != track.animation_muted {
+                            let revision = app.session.revision;
+                            let packet = json!({"study":study.id,"mute_movement":{
+                                "revision":revision,"joint":track.joint,"index":track.index,"muted":muted
+                            }});
+                            state.metadata_request = Some((revision, study.id, packet));
+                        }
+                    }
                     let mut locked = state.locked_tracks.contains(&address);
                     ui_kit::checkbox(ui, tr!(app, "ui.lock"), &mut locked);
                     if locked {
@@ -2105,7 +2120,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     for key in &study.keys {
                                         let mut bounds = egui::Rect::NOTHING;
                                         let joint = source_doc.joint(key.joint).map_or_else(|| format!("#{}", key.joint), |joint| joint.name.clone());
-                                        let label = format!("{joint} · {}", key.index + 1);
+                                        let label = if key.animation_muted {
+                                            format!("{} · {joint} · {}", tr!(app, "animation.movement.muted"), key.index + 1)
+                                        } else {
+                                            format!("{joint} · {}", key.index + 1)
+                                        };
                                         let seek = ui
                                             .add_enabled_ui(idle, |ui| {
                                                 ui.push_id((key.joint, key.index), |ui| {
@@ -2147,6 +2166,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     state.light_editor = None;
                                                     state.visibility_editor = None;
                                                     state.marker_editor.reset();
+                                                    state.properties_tab = true;
                                                     state.active_track = Some(track);
                                                     state.selected_keys.clear();
                                                 }
@@ -2159,6 +2179,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     state.light_editor = None;
                                                     state.visibility_editor = None;
                                                     state.marker_editor.reset();
+                                                    state.properties_tab = true;
                                                     state.active_track = Some(track);
                                                     if dragging {
                                                         if !state.selected_keys.keys().contains(&address) {
@@ -2732,6 +2753,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the isolated native animation workspace"]
+    fn movement_mute_toggle_preserves_keys_and_is_undoable() {
+        let mut h = joint_harness();
+        h.app.run("motion.study", json!({
+            "steps":24,"keys":[{"joint":"Rail","index":1,"points":[[0,0],[24,5]]}]
+        })).unwrap();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.frames(5);
+        let before = h.app.session.doc.clone();
+        let joint = before.assembly.studies[0].keys[0].joint;
+        let picker = format!("dialog:list:animation:properties:track:{joint}:1");
+        for handle in ["ribbon:workspace", "workspace:menu:animation", picker.as_str(), "animation:movement:mute"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(10);
+        }
+        let mut expected = before.assembly.studies[0].keys.clone();
+        expected[0].animation_muted = true;
+        assert_eq!(h.app.session.doc.assembly.studies[0].keys, expected);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, before);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.studies[0].keys, expected);
+    }
+
+    #[test]
     fn edit_ribbon_retime_tracks_current_movement_selection() {
         let mut state = State { selected: Some(Clip::Study(1)), selection_revision: Some(3), ..Default::default() };
         assert!(!show_ribbon_retime(&state, 3));
@@ -3065,6 +3111,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(moved, [0, 2, 0]);
+        // Muting one half of the composite must not stop the independent explosion.
+        let joint = mixed.keys[0].joint;
+        let revision = h.app.session.revision;
+        h.app.run("motion.study", json!({"study":id,"mute_movement":{"joint":joint,"index":1,"muted":true,"revision":revision}})).unwrap();
+        h.app.session.visit_animation_poses(&selector, 97, 37..38, || false, |_, pose| {
+            assert_eq!(pose.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>(), baseline[13]);
+            assert_eq!(pose.pending_moves.len(), 2);
+            Ok(())
+        }).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(!h.app.session.doc.assembly.studies[0].keys[0].animation_muted);
         assert!(h.app.session.pending_moves.is_empty());
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc, before);
