@@ -2,7 +2,7 @@
 use super::*;
 use std::io::Write;
 
-fn mesh(bytes: &[u8]) -> R<Mesh> {
+pub(super) fn mesh(bytes: &[u8]) -> R<Mesh> {
     if bytes.is_empty() || bytes.len() % 144 != 0 || bytes.len() > 144 * 262144 {
         return Err("invalid 36-float triangle stream".into());
     }

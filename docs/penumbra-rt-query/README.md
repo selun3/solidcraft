@@ -130,3 +130,100 @@ The five output streams must be byte-identical. This measures a biased
 sample of known contests, with no global nearest-hit search, no full
 material or medium handling and no product speed claim. The fallback
 resolves just the two faces, without a second whole-scene traversal.
+
+## Whole-mesh segment query
+
+The isolated `scene::full_scene` test uses the same package and pinned
+adapter. It builds one BLAS with all captured triangles and one identity
+TLAS. Each captured contest supplies one ray. Neither pair ID is sent to
+this shader. The input is still biased toward pixels with optical contests.
+The segment uses the high origin, direction, open distance interval and
+excluded source primitive. The kernel enumerates every non-opaque candidate
+without shortening the segment, ignores the source primitive, and selects
+minimum positive distance with lower primitive ID on exact f32 equality.
+
+Use the capture and package instructions above, with NumPy for scene.py.
+Keep the test binary outside the source tree. Use an empty, new work path
+and reserve the adapter for the middle command only.
+
+~~~bash
+work="$SCRATCH/scene-01"
+python3 -B "$driver/scene.py" "$CAPTURE" 24 --prepare "$work"
+RT_SCENE_DIR="$work" RT_WITNESS_EXCLUSIVE=1 "$bin" --ignored --exact scene::full_scene --nocapture
+python3 -B "$driver/scene.py" "$CAPTURE" 24 --verify "$work" --strict
+~~~
+
+For a CPU fallback exercise, use another fresh work path and set
+`RT_FORCE_FALLBACK=1` on the middle command. This returns before GPU
+initialization. An unavailable adapter, features, capacity or device
+request also produces fallback.txt, which tells the verifier to produce
+software.bin. Shader, submission and readback failures fail the test.
+Only scene.bin is hardware evidence. Check the reported route separately
+from the strict comparison result.
+
+The work directory contains little-endian arrays without headers.
+
+* geometry.bin contains the 36-float records described above.
+* rays.bin uses `<8f4I`: origin xyz, end, direction xyz, start, excluded
+  primitive (0xffffffff for none) and three zero words.
+* scene.bin uses `<IfII`: primitive, distance, count of accepted candidates
+  and one-based input ordinal. A miss returns 0xffffffff, end and zero count.
+
+Times separate file reading and validation, device creation, packing and
+upload, fenced acceleration structure construction, shader and ray buffer
+setup, and timing buffers. The first nine dispatches submit and wait
+individually without readback. A separate submission resolves timestamps
+and reads the last result. The next nine include a copy in each submission
+and report mapping separately. Each copied output must equal the first
+series' final output. Both series report eight steady passes after omitting
+their first timing. Device timestamps cover the compute pass, while host
+times include encoding, submission, synchronization and driver overhead.
+
+This benchmark does not implement Penumbra's medium, compensated origin,
+analytic shapes, ownership or shading policies. It cannot establish image
+parity or application speed. Its purpose is to detect geometric disagreements
+and measure the cost of enumeration on reusable acceleration structures.
+
+## Paired BVH and hardware enumeration
+
+For the same captures, use the whole-mesh driver in split mode with an
+unused work path. Both kernels run on the same pinned device. This
+comparison requires working RT and timestamps. It fails instead of
+substituting a CPU arm when either capability is missing.
+
+~~~bash
+work="$SCRATCH/abba-01"
+python3 -B "$driver/test_abba.py"
+python3 -B "$driver/scene.py" "$CAPTURE" 24 --prepare "$work"
+# Reserve the idle adapter for this command.
+RT_SCENE_DIR="$work" RT_WITNESS_EXCLUSIVE=1 "$bin" --ignored --exact abba::enumeration --nocapture
+python3 -B "$driver/scene.py" "$CAPTURE" 24 --verify-abba "$work" --strict
+~~~
+
+A (0) rebuilds the binary hierarchy over the packed triangle order, with
+two consecutive children per split and at most four primitives per
+leaf. Splitting contiguous ranges avoids changing primitive IDs. Its
+WGSL adapts the unthreaded stack, conservative slabs and ordinary
+triangle test from crates/gpu/src/wavefront/wavefront.wgsl. B (1)
+uses the whole-mesh ray query. Both traverse the full open segment
+without clipping to an intermediate hit and report the minimum ID on
+ties. They share the original ray bits, workgroup size, result layout,
+timer and fence code. Both hierarchies and both pipelines remain resident.
+
+In each copy mode, one warmup per arm precedes six four-dispatch
+blocks alternating ABBA and BAAB. Output ordinals are cleared before
+each measured submission. Every dispatch must reproduce its arm's
+warmup bytes. With copy=false the verification transfer runs in a
+separate submission after the timed fence. With copy=true it runs
+inside the timed submission, after the timestamped pass. Mapping and
+CPU validation stay outside both fences. Reports include per-ray
+device time, block totals, per-arm medians and median absolute deviations
+and the median paired difference per dispatch. Setup is shown separately
+in fixed A then B order. Neither a refit nor peak allocation is measured.
+
+The verifier requires both bvh.bin and scene.bin and computes the
+independent reference once for both. With --strict, an ID or count
+mismatch or a distance outside tolerance fails the comparison. Keep
+the failure report even if the timings look favorable. Running the two
+arms is a diagnostic comparison. It does not measure a combined fallback,
+the production optical predicates or end-to-end rendering speed.

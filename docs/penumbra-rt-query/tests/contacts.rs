@@ -113,7 +113,15 @@ fn prepare_as(
     for (i, tr) in m.instances.iter().enumerate() {
         rt.tlas[i] = Some(w::TlasInstance::new(&rt.blas, *tr, i as u32, 255));
     }
-    checkpoint("AS allocations", device, None, alloc, validation)?;
+    checkpoint(
+        "AS allocations",
+        device,
+        Some(queue.submit([])),
+        alloc,
+        validation,
+    )?;
+    let upload_us = start.elapsed().as_micros();
+    let build = Instant::now();
     let v = device.push_error_scope(w::ErrorFilter::Validation);
     let a = device.push_error_scope(w::ErrorFilter::OutOfMemory);
     let mut enc = device.create_command_encoder(&Default::default());
@@ -143,8 +151,9 @@ fn prepare_as(
         v,
     )?;
     println!(
-        "hardware_setup_fenced_host_us={} blas_reused={reuse} tlas_rebuilt=true",
-        start.elapsed().as_micros()
+        "hardware_setup_fenced_host_us={} geometry_pack_alloc_upload_us={upload_us} as_build_fence_us={} blas_reused={reuse} tlas_rebuilt=true",
+        start.elapsed().as_micros(),
+        build.elapsed().as_micros()
     );
     Ok(rt)
 }
@@ -202,6 +211,7 @@ fn hardware_input(
         compilation_options: Default::default(),
         cache: None,
     });
+    let pipeline_us = start.elapsed().as_micros();
     let ib = device.create_buffer_init(&w::util::BufferInitDescriptor {
         label: None,
         contents: input,
@@ -210,7 +220,7 @@ fn hardware_input(
     let out = device.create_buffer(&w::BufferDescriptor {
         label: None,
         size: input.len() as u64 / 48 * 16,
-        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let bind = device.create_bind_group(&w::BindGroupDescriptor {
@@ -233,8 +243,9 @@ fn hardware_input(
     });
     checkpoint("HW pipeline", device, Some(queue.submit([])), a, v)?;
     println!(
-        "hardware_pipeline_buffer_fenced_host_us={}",
-        start.elapsed().as_micros()
+        "hardware_pipeline_buffer_fenced_host_us={} pipeline_create_host_us={pipeline_us} ray_upload_bind_fence_us={}",
+        start.elapsed().as_micros(),
+        start.elapsed().as_micros() - pipeline_us
     );
     Ok(Hw { pipe, bind, out })
 }
@@ -515,7 +526,9 @@ fn pinned_device(highest: u32) -> R<(w::Device, w::Queue)> {
                 && i.driver.to_ascii_lowercase().contains("radv")
         });
     let adapter = set.next().ok_or("pinned Radeon missing")?;
-    assert!(set.next().is_none());
+    if set.next().is_some() {
+        return Err("multiple matching adapters".into());
+    }
     let info = adapter.get_info();
     let caps = adapter.limits();
     println!(
@@ -530,12 +543,15 @@ fn pinned_device(highest: u32) -> R<(w::Device, w::Queue)> {
     let vertex_envelope = highest
         .checked_mul(3)
         .ok_or("unindexed RT limit overflow")?;
-    assert!(
-        caps.max_blas_primitive_count >= vertex_envelope
-            && caps.max_buffer_size >= 36 * u64::from(highest)
-    );
+    if caps.max_blas_primitive_count < vertex_envelope
+        || caps.max_buffer_size < 36 * u64::from(highest)
+    {
+        return Err("scene exceeds adapter limits".into());
+    }
     let feat = w::Features::EXPERIMENTAL_RAY_QUERY | w::Features::TIMESTAMP_QUERY;
-    assert!(adapter.features().contains(feat));
+    if !adapter.features().contains(feat) {
+        return Err("ray queries or timestamps unavailable".into());
+    }
     let limits = w::Limits {
         max_blas_geometry_count: 1,
         max_tlas_instance_count: 1,
@@ -558,3 +574,9 @@ fn pinned_device(highest: u32) -> R<(w::Device, w::Queue)> {
 
 #[path = "real/coverage.rs"]
 mod coverage;
+
+#[path = "real/scene.rs"]
+mod scene;
+
+#[path = "real/abba.rs"]
+mod abba;
