@@ -621,6 +621,8 @@ fn key_lane(
     }
     if let Lane::Camera(Some(step)) | Lane::Light(Some(step)) | Lane::Visibility(Some(step)) | Lane::Marker(Some(step)) = lane
         && (first..=end).contains(&step)
+        // The visibility editor follows the cursor even between keys.
+        && (!matches!(lane, Lane::Visibility(_)) || tracks.iter().any(|keys| keys.iter().any(|k| k.0 == step)))
     {
         representatives[bin_for(step, first, end, count)] = Some(step);
     }
@@ -633,6 +635,16 @@ fn key_lane(
     let selected_track = matches!(lane, Lane::Joint { active: true, .. } | Lane::Camera(Some(_)) | Lane::Light(Some(_)) | Lane::Visibility(Some(_)) | Lane::Marker(Some(_)));
     painter.rect_filled(r, t.radius_sm, if selected_track { t.selected_bg } else { t.panel });
     painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], egui::Stroke::new(1.0, t.text_dim));
+    let mut hidden_tip = None;
+    if let Lane::Visibility(Some(_)) = lane && let Some(keys) = tracks.first() {
+        for (start, stop) in visibility_editor::hidden_spans(keys, first, end) {
+            let (a, b) = (x_at(start), x_at(stop));
+            painter.line_segment([egui::pos2(a, y), egui::pos2(b, y)], egui::Stroke::new(t.space_4, accent.gamma_multiply(0.65)));
+            if hit.hover_pos().is_some_and(|p| (p.y - y).abs() <= t.space_8 && p.x >= a && p.x < b) {
+                hidden_tip = Some(format!("{label} · {}", tr!("prefs.origin_display_hidden")));
+            }
+        }
+    }
     if track {
         let title = ui_kit::ellipsize_middle(ui, label, egui::FontId::proportional(t.font_caption), (inset - 2.0 * t.space_12).max(0.0));
         ui_kit::paint_anchored(
@@ -722,7 +734,7 @@ fn key_lane(
             format!("{:.3} s", step / FPS)
         }
     } else {
-        label.to_owned()
+        hidden_tip.unwrap_or_else(|| label.to_owned())
     };
     let tip =
         if matches!(lane, Lane::Joint { .. }) && hovered_key.is_none() { format!("{tip}\n{}", tr!("animation.selection.marquee_hint")) } else { tip };
@@ -2408,11 +2420,18 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     if reveal && state.visibility_editor.is_some() {
                                         reveal_row(ui);
                                     }
-                                    let selected = state.visibility_editor.as_ref().map(|_| state.cursor);
+                                    let focused = state.visibility_editor.as_ref().and_then(|editor| {
+                                        editor.focused_keys(study).map(|keys| (format!("{} · {}", editor.label(app), tr!(app,"cmd.browser_visibility")), keys))
+                                    });
+                                    let selected = focused.as_ref().map(|_| state.cursor);
+                                    let (label, keys) = match &focused {
+                                        Some((label, keys)) => (label.as_str(), keys),
+                                        None => (tr!(app,"cmd.browser_visibility"), &visibility_keys),
+                                    };
                                     let event = ui.add_enabled_ui(idle, |ui| {
                                         ui.push_id("visibility_lane", |ui| {
-                                            key_lane(ui, lane_width, axis, state.cursor, &[&visibility_keys],
-                                                tr!(app,"cmd.browser_visibility"), Lane::Visibility(selected), None)
+                                            key_lane(ui, lane_width, axis, state.cursor, &[keys],
+                                                label, Lane::Visibility(selected), None)
                                         }).inner
                                     }).inner;
                                     if let Some(action @ (LaneEvent::Track | LaneEvent::Key(_) | LaneEvent::Seek(_))) = event {
@@ -2420,8 +2439,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             state.cursor = step;
                                         }
                                         state.playing = false;
+                                        let mut editor = state.visibility_editor.take().unwrap_or_default();
                                         state.clear_selection();
-                                        state.visibility_editor.get_or_insert_with(Default::default).select(study, state.cursor);
+                                        editor.select(study, state.cursor);
+                                        state.visibility_editor = Some(editor);
                                         state.properties_tab = true;
                                     }
                                 }
