@@ -814,7 +814,10 @@ pub(crate) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     if response.clicked() {
         let _ = app.run("view.render_live", json!({"paused":!paused && !retry}));
     }
-    let max_width = ui.available_width().min(solidcraft_theme::Tokens::get().control_height * 10.0);
+    // Reserve room for the resolution and collapsed format/quality controls
+    // even when a live refusal or sample count has a very long translation.
+    let reserve = if app.render_workspace.view.stage == super::Stage::Output { super::inspector::stage_output_reserve(app, ui) } else { 0.0 };
+    let max_width = (ui.available_width() - reserve).clamp(t.control_height, t.control_height * 10.0);
     let mut help = format!("{status}\n\n{}", tr!(app, "render.live.quality_help"));
     if app.render_workspace.live.picture.as_ref().is_some_and(|picture| picture.adaptive.is_some()) {
         help.push_str("\n\n");
