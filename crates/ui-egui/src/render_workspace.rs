@@ -2747,14 +2747,17 @@ fn result_rect(camera: Camera, size: [u32; 2], canvas: egui::Rect) -> egui::Rect
 }
 
 fn result_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
-    // Give the comparison picker its own row before wrapping the remaining actions.
+    ui.horizontal(|ui| compare::controls(app, ui));
+    result_action_rows(app, ui);
+}
+
+fn result_action_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     let width = ui.available_width();
     let layout = if ui.layout().prefer_right_to_left() {
         egui::Layout::right_to_left(egui::Align::Center)
     } else {
         egui::Layout::left_to_right(egui::Align::Center)
     };
-    ui.horizontal(|ui| compare::controls(app, ui));
     ui.allocate_ui_with_layout(egui::vec2(width, Tokens::get().control_height), layout.with_main_wrap(true), |ui| result_action_controls(app, ui));
 }
 
@@ -2832,8 +2835,7 @@ fn result_label(result: &solidcraft_engine::render_jobs::RetainedResult) -> Stri
     if result.stale { tr!("render.results_stale_label", result = &label) } else { label }
 }
 
-fn result_header(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let t = Tokens::get();
+fn result_header(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool, zoom: &str) {
     let display = displayed_image(app).map(|display| (display.info.clone(), display.preview.cloned()));
     let state = match &display {
         Some(_) if quality::mask_active(app) => "render.denoise_view_mask",
@@ -2842,12 +2844,42 @@ fn result_header(app: &mut SolveApp, ui: &mut egui::Ui) {
         None if ribbon::busy(app) => "render.state_in_progress",
         None => "render.result_title",
     };
+    // A short canvas needs a stable footprint even when a progressive pass
+    // becomes a completed image. The popup never changes the Fit rectangle.
+    if compact
+        && let Some((info, preview)) = &display
+        && displayed_image(app).is_some_and(|display| display.image.is_ok())
+    {
+        let status = if preview.is_some() { tr!(app, "render.result_provisional") } else { app.tr_by_id(state) };
+        let status =
+            if info.scene_generation != app.session.revision { tr!(app, "render.results_stale_label", result = status) } else { status.to_owned() };
+        let label = format!("{status} · {zoom}");
+        ui.horizontal(|ui| {
+            let width = if app.render_workspace.view.retained.is_empty() { ui.available_width() } else { ui.available_width() * 0.58 };
+            let details = crate::ui_kit::bounded_dropdown_menu(ui, "render_result_details", &label, width, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.set_width(Tokens::get().form_card_width);
+                let body = ui.vertical(|ui| result_details(app, ui, info, preview.as_ref()));
+                crate::scenario::publish_rect("render:result-details-body", body.response.rect);
+            });
+            crate::scenario::publish_target("render:result-details", details.rect);
+            details.backing_on_hover_text(&label);
+            compare::controls(app, ui);
+        });
+        result_action_rows(app, ui);
+        return;
+    }
     crate::ui_kit::text(ui, app.tr_by_id(state), crate::ui_kit::Text::Inline);
     result_actions(app, ui);
-    let Some((info, preview)) = display else {
-        return;
-    };
-    if let Some(preview) = &preview {
+    if let Some((info, preview)) = display {
+        result_details(app, ui, &info, preview.as_ref());
+    }
+    ui.small(zoom);
+}
+
+fn result_details(app: &SolveApp, ui: &mut egui::Ui, info: &solidcraft_engine::render::job::FrameInfo, preview: Option<&PreviewInfo>) {
+    let t = Tokens::get();
+    if let Some(preview) = preview {
         let target = app
             .session
             .render_job_handle(preview.frame.job)
@@ -2987,15 +3019,19 @@ fn host_result_card(app: &mut SolveApp, ui: &mut egui::Ui, bounds: egui::Rect, c
             .max_width(ui.available_width())
             .max_height((bounds.height().min(t.form_card_width) - t.space_8).max(0.0))
             .show(ui, |ui| {
+                let camera = app.render_workspace.view.result_camera;
+                let percent = f64::from(canvas.height() * ui.ctx().pixels_per_point()) / (2.0 * camera.half_height()) * 100.0;
+                let zoom = format!("{percent:.1}%");
                 if app.render_workspace.view.compare.is_some() {
                     result_actions(app, ui);
                     compare::summary(app, ui);
+                    ui.small(zoom);
                 } else {
-                    result_header(app, ui);
+                    // Collapse details when a full card plus a row of controls
+                    // would leave less than a card's height for the picture.
+                    let compact = bounds.height() < 2.0 * t.form_card_width + t.control_height && bounds.width() >= t.form_card_width;
+                    result_header(app, ui, compact, &zoom);
                 }
-                let camera = app.render_workspace.view.result_camera;
-                let percent = f64::from(canvas.height() * ui.ctx().pixels_per_point()) / (2.0 * camera.half_height()) * 100.0;
-                ui.small(format!("{percent:.1}%"));
             });
     });
     card.response.rect.intersect(controls.clip_rect())
