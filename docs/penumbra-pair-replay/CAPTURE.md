@@ -203,3 +203,37 @@ internal total reflection in the renderer, curved edges or temporal noise.
 On 14163717 (RX 9070 XT, Final, seed 2026, 256 spp), native errors at
 0.001, 0.35 and 0.65 radians were 0.001402, 0.001371 and 0.001465.
 Each native PNG matched the corresponding CLI file byte for byte.
+
+### Cylindrical total internal reflection (#18)
+
+With NumPy and OpenEXR, repeat for radii 7, 14 and 96 mm in fresh directories.
+No experimental mesh containment is needed.
+
+```sh
+python -B guide.py generate 14 "$CLI" guide14
+"$CLI" render guide14/nested.sc --setup 'Optics | Penumbra' --out "$PWD/guide14/cli.png" --timeout 150
+# In the desktop app select the same shot, render Final, export PNG and linear EXR.
+cmp guide14/cli.png guide14/desktop.png
+python -B guide.py check guide14/desktop.exr
+python -B -m unittest discover
+```
+
+All three guides have the same 64 mm length and polished 1.5 IOR glass.
+The 16×16 central crop enters through the top. Even the shortest
+transverse displacement exceeds the 14 mm radius plus the maximum
+entry offset. The first pass therefore encounters the cylindrical wall
+for both smaller radii and misses it at 96 mm. The side normal has no
+axial component. Incidence exceeds the critical angle across the crop
+(see test_guide.py), and specular side reflections leave the axial
+velocity unchanged. Thus Beer attenuation per cap crossing is independent
+of radius. With white illumination, summing all cap reflections gives
+F + (1−F)² A / (1−FA), for unpolarized power reflectance F and crossing
+transmittance A. Entry and exit radiance factors cancel.
+
+The gate is 0.005 maximum absolute error among three linear channel
+means. It allows finite depth, Monte Carlo noise and pixel midpoint
+quadrature. On 592fe960, RX 9070 XT, 512 spp, depth 16, seed 2026,
+errors at 7/14/96 mm were 0.0008495 / 0.0009020 / 0.0007798.
+Native and CLI PNGs matched exactly at each radius. This tests integrated
+radiance in a regime requiring TIR, not arbitrary critical-angle
+transitions or the correctness of each individual transport event.
