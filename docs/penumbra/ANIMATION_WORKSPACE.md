@@ -114,11 +114,19 @@ Escape cancels an uncommitted drag. The export tab retains its existing
 backends, shows disabled-action reasons and identifies the range and duration;
 the monitor exposes an active MP4 job link.
 
-This is the first editor implementation, not a finished authoring system.
-Camera/light/visibility authoring, camera cuts, markers, muting, marquee and
-clipboard operations, and a guarded native interpolation/curve editor remain
-separate integration work. The native study format and solver are not silently
-extended by UI-only controls. Source tests and compiler checks must be reported
+Use Copy in the timeline header or Movement properties to hold a selection
+of keys, including ranges across unlocked tracks. The count shows how many
+keys are on this local clipboard. Move the playhead and use Paste to place
+the earliest copied key at the cursor. The other keys retain their relative
+timing and original tracks. You can change selection or paste repeatedly.
+Each successful paste selects the new keys and creates one undo step.
+Collisions and edits that would split an authored curve are rejected as a
+group. Changing study or view, undoing, or performing a different document
+edit invalidates the copy. These controls leave CAD and system clipboards
+untouched.
+
+Light and visibility authoring, muting and arbitrary curve editing remain
+separate integration work. Source tests and compiler checks must be reported
 separately from desktop screenshots, runtime interaction, GPU export and CI.
 
 ### Compact editing and interpolation
