@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
-         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration} (add a free joint axis); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name,caption_duration?}] (replace annotations); \
+         explode?: {revision,operation:{op,...}} (editable exploded presentation); demonstrate_movement?: {revision,joint,index,at,duration,orbit?:{camera,name}} (add a free joint axis and optional camera orbit); camera_clip?: {revision,operation:{op,...}} (isolated edit of placed camera sources); markers?: [{step,name,caption_duration?}] (replace annotations); \
          camera_keys?: [{at,camera,easing?,name?}] (replace saved camera track, omit to preserve); \
          segment_easing?: {joint,index,start,end,easing} (change one exact non-formula Movement segment; cannot accompany other edits); \
          retime_movement?: {keys: [{joint,index,step}], offset, scale} (atomic affine retime of selected Movement keys only, cannot accompany any other edit); \
@@ -1464,6 +1464,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let index = existing.ok_or_else(|| bad(cmd, format!("{field} requires an existing study")))?;
         let before = &s.doc.assembly.studies[index];
+        let mut after = before.clone();
         let keys = if field == "demonstrate_movement" {
             let op = serde_json::from_value::<crate::schema::motion::DemonstrateMovement>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
             if op.revision != s.revision
@@ -1487,6 +1488,26 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 curves: Vec::new(),
                 easings: vec![solidcraft_doc::motion::StudyEasing::EaseInOut; 2],
             });
+            if let Some(orbit) = op.orbit {
+                use solidcraft_doc::{
+                    motion::StudyEasing,
+                    motion_camera_clip::{CameraClips, Source},
+                    study_camera::StudyCameraKey,
+                };
+                if !after.camera_keys.is_empty() {
+                    return Err(bad(cmd, "convert the camera keys to clips before adding an orbit"));
+                }
+                let keys = [0.0, 1.0]
+                    .map(|at| {
+                        let mut camera = orbit.camera;
+                        camera.yaw += at * std::f64::consts::TAU;
+                        StudyCameraKey { at, camera, easing: StudyEasing::Linear, name: String::new() }
+                    })
+                    .to_vec();
+                let film = after.camera_clips.get_or_insert_with(|| CameraClips::empty(before.id));
+                *film = film.insert(before.steps, op.at, Source { id: 0, name: orbit.name, duration: op.duration, keys }).map_err(|e| bad(cmd, e))?;
+                after.validate_editor_metadata().map_err(|e| bad(cmd, e))?;
+            }
             Ok(tracks)
         } else if field == "retime_movement" {
             let op = serde_json::from_value::<crate::schema::motion::MotionStudyRetime>(raw.clone()).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1496,7 +1517,6 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             super::motion_retime::duplicated_keys(&before.keys, before.steps, &op)
         }
         .map_err(|why| bad(cmd, why))?;
-        let mut after = before.clone();
         after.keys = keys;
         s.check_combined_motion(&after, cmd)?;
         if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &after).into_iter().next() {

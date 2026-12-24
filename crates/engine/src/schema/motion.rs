@@ -611,6 +611,18 @@ fn present_explode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ExplodeEdit
     ExplodeEdit::deserialize(d).map(Some)
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DemonstrationOrbit {
+    #[schemars(with = "super::types::CameraParam")]
+    pub camera: solidcraft_viewport::Camera,
+    pub name: String,
+}
+
+fn present_orbit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DemonstrationOrbit>, D::Error> {
+    DemonstrationOrbit::deserialize(d).map(Some)
+}
+
 /// Add one editable out-and-back movement to a previously unused joint axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -620,6 +632,10 @@ pub struct DemonstrateMovement {
     pub index: usize,
     pub at: f64,
     pub duration: f64,
+    /// Place one full camera revolution in the same interval and undo step.
+    #[serde(default, deserialize_with = "present_orbit")]
+    #[schemars(with = "DemonstrationOrbit")]
+    pub orbit: Option<DemonstrationOrbit>,
 }
 
 fn present_demonstration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DemonstrateMovement>, D::Error> {

@@ -96,8 +96,10 @@ impl State {
         let duration = self.duration.get_or_insert((until - cursor).clamp(1.0, 24.0));
         *duration = duration.clamp(1.0, f64::from(study.steps.max(1)));
         ui.add_enabled_ui(enabled, |ui| {
-            ui.label(tr!(app, "animation.clips.duration"));
-            ui_kit::number_field(ui, duration, 1.0..=f64::from(study.steps.max(1)), 1.0, " f");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr!(app, "animation.clips.duration"));
+                ui_kit::number_field(ui, duration, 1.0..=f64::from(study.steps.max(1)), 1.0, " f");
+            });
         });
         let length = *duration;
         let fits = enabled && cursor >= 0.0 && length >= 2.0 && cursor + length <= f64::from(study.steps);
@@ -141,11 +143,25 @@ impl State {
                         for (joint,index) in axes {
                             let handle = format!("animation:quick:joint:{}:{index}",joint.id);
                             let label = format!("{} · {}",joint.name,index+1);
-                            let b = ui_kit::list_picker(ui,&handle,&label,false);
-                            crate::scenario::publish_target(&handle,b.rect);
-                            if b.clicked() {
-                                demonstration = Some(json!({"study":study.id,"demonstrate_movement":{"revision":app.session.revision,"joint":joint.id,"index":index,"at":cursor,"duration":length}}));
-                                ui.close();
+                            for orbit in [false, true] {
+                                if orbit && !free_camera {
+                                    continue;
+                                }
+                                let (id, title) = if orbit {
+                                    (format!("{handle}:orbit"), format!("{label} + {}", tr!(app, "animation.quick.orbit")))
+                                } else {
+                                    (handle.clone(), label.clone())
+                                };
+                                let b = ui_kit::list_picker(ui, &id, &title, false);
+                                crate::scenario::publish_target(&id, b.rect);
+                                if b.clicked() {
+                                    let mut op = json!({"revision":app.session.revision,"joint":joint.id,"index":index,"at":cursor,"duration":length});
+                                    if orbit {
+                                        op["orbit"] = json!({"camera":crate::viewport::inspection_camera(app),"name":title});
+                                    }
+                                    demonstration = Some(json!({"study":study.id,"demonstrate_movement":op}));
+                                    ui.close();
+                                }
                             }
                         }
                     });
