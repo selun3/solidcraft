@@ -35,6 +35,20 @@ class Queue(unittest.TestCase):
         for name in ("bvh.bin", "scene.bin"):
             (self.work / name).write_bytes(data)
 
+    def test_production_trace_byte_identity_is_separate_from_tolerance(self):
+        self.save()
+        prepare(self.root, self.work)
+        (self.work/"scene.bin").write_bytes(HIT.pack(MISS, FAR, 0, 1)+HIT.pack(1, 2., 1, 2)+HIT.pack(0, 3., 1, 3))
+        trace = self.work/"trace.bin"
+        trace.write_bytes(self.reference)
+        self.assertTrue(verify(self.root, self.work, True)["production_byte_identity"])
+        trace.write_bytes(self.reference[:16]+TRACE.pack(2.00000024, 1, 0, 2)+self.reference[32:])
+        result = verify(self.root, self.work, True)
+        self.assertTrue(result["full_queue_matches"])
+        self.assertFalse(result["production_byte_identity"])
+        trace.write_bytes(self.reference[:16]+TRACE.pack(2., 1, 8, 2)+self.reference[32:])
+        self.assertFalse(verify(self.root, self.work, True)["full_queue_matches"])
+
     def test_primary_misses_classes_and_distance(self):
         self.save()
         prepare(self.root, self.work)

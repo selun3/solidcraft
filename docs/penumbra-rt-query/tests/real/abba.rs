@@ -152,7 +152,14 @@ fn bvh_parity() -> R<()> {
     compare(Arms::BvhVsParity)
 }
 
+#[test]
+#[ignore = "exclusive RADV plus a complete frozen queue"]
+fn production() -> R<()> {
+    compare(Arms::TraceVsParity)
+}
+
 enum Arms {
+    TraceVsParity,
     BvhVsParity,
     BvhVsRaw,
     BvhVsRefined,
@@ -206,7 +213,13 @@ fn refinement_occurs_only_after_enumeration() -> R<()> {
 fn compare(arms: Arms) -> R<()> {
     let root =
         std::path::PathBuf::from(std::env::var_os("RT_SCENE_DIR").ok_or("set RT_SCENE_DIR")?);
-    for path in ["scene.bin", "bvh.bin", "raw_rt.bin", "fallback.txt"] {
+    for path in [
+        "scene.bin",
+        "bvh.bin",
+        "raw_rt.bin",
+        "trace.bin",
+        "fallback.txt",
+    ] {
         if root.join(path).exists() {
             return Err("use a fresh scene directory".into());
         }
@@ -224,7 +237,7 @@ fn compare(arms: Arms) -> R<()> {
     let rays = read("rays.bin", 48_000_000)?;
     let count = scene::check_input(&rays, triangles)?;
     let start = Instant::now();
-    let sidecar = if matches!(arms, Arms::BvhVsParity) {
+    let sidecar = if matches!(arms, Arms::BvhVsParity | Arms::TraceVsParity) {
         let state = parity::load(&root, &geo, &rays, RAW)?;
         println!(
             "sidecar_us={} additional_bytes={}",
@@ -249,6 +262,17 @@ fn compare(arms: Arms) -> R<()> {
     );
     let start = Instant::now();
     let (a, name) = match arms {
+        Arms::TraceVsParity => (
+            super::production::pipeline(
+                &device,
+                &queue,
+                &root,
+                &sidecar.as_ref().ok_or("missing camera")?.camera,
+                &geo,
+                count as usize,
+            )?,
+            "trace.bin",
+        ),
         Arms::RawVsRefined => (
             hardware_input(&device, &queue, &rt, &rays, RAW)?,
             "raw_rt.bin",
@@ -261,7 +285,7 @@ fn compare(arms: Arms) -> R<()> {
     );
     let start = Instant::now();
     let (b, refined) = match arms {
-        Arms::BvhVsParity => {
+        Arms::BvhVsParity | Arms::TraceVsParity => {
             let state = sidecar.as_ref().ok_or("missing path metadata")?;
             (
                 hardware_with_context(
@@ -287,7 +311,14 @@ fn compare(arms: Arms) -> R<()> {
         start.elapsed().as_micros(),
         if refined { geo.len() } else { 0 }
     );
-    let results = scene::measure(&device, &queue, &[&a, &b], &rays, triangles)?;
+    let results = scene::measure(
+        &device,
+        &queue,
+        &[&a, &b],
+        &rays,
+        triangles,
+        matches!(arms, Arms::TraceVsParity),
+    )?;
     for (path, bytes) in [name, "scene.bin"].into_iter().zip(results) {
         std::fs::File::create_new(root.join(path))?.write_all(&bytes)?;
     }
