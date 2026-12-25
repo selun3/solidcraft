@@ -406,6 +406,7 @@ fn wait_for_build(device: &w::Device, submitted: w::SubmissionIndex) -> Result<w
 
 pub(super) struct Prepared {
     pub(super) scene: w::Tlas,
+    pub(super) fixed_leaf_meta: bool,
     pub(super) source: String,
     pub(super) pipelines: Arc<Pipelines>,
     pub(super) miss: bool,
@@ -432,6 +433,14 @@ pub(super) fn prepare(
         None => (rt_shader::compose(source, bindings), vertices(geometry, limit)?),
     };
     let source = source.ok_or("unsupported shader variant")?;
+    let (source, fixed_leaf_meta) = if nodes.is_some()
+        && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META").is_some_and(|v| v == "1")
+        && let Some(specialized) = rt_shader::fixed_leaf_meta(&source)
+    {
+        (specialized, true)
+    } else {
+        (source, false)
+    };
     let scene = build(gpu, &bytes, nodes.is_some(), check)?;
     let build_us = start.elapsed().as_micros();
     let cached = if retain { gpu.pipelines.lookup(&source, bindings) } else { None };
@@ -448,13 +457,16 @@ pub(super) fn prepare(
     gpu.ensure_available()?;
     check("rt_ready")?;
     if diagnostics() {
+        if fixed_leaf_meta {
+            eprintln!("PERF_ROUTE,leaf_fixed_meta");
+        }
         let traversal = if nodes.is_some() { "leaves" } else { "triangles" };
         eprintln!(
             "PERF_ROUTE,rt_query,triangles={triangles},pack_build_fence_us={build_us},setup_us={},traversal={traversal}",
             start.elapsed().as_micros()
         );
     }
-    Ok(Prepared { scene, source, pipelines, miss })
+    Ok(Prepared { scene, fixed_leaf_meta, source, pipelines, miss })
 }
 
 #[cfg(test)]

@@ -35,9 +35,53 @@ pub(super) fn compose_leaves(source: &str, binding: u32) -> Option<String> {
     Some(format!("enable wgpu_ray_query;\n{body}\n@group(0) @binding({binding}) var rt_scene: acceleration_structure;\n{query}"))
 }
 
+// Only after a successful leaf route. The initial camera and every
+// subsequent tile must satisfy rt_leaf_camera_eligible. The counts are
+// zero even when recovery preserved a thin sheet. Leave flags, masks,
+// the sheet path, filtered rays and the ordering of equal hits intact.
+pub(super) fn fixed_leaf_meta(source: &str) -> Option<String> {
+    const START: &str = "fn trace_filtered(";
+    const END: &str = "// A retained closed shell has already passed topology and separation checks.";
+    if source.matches(START).count() != 1 || !source.contains("fn rt_opaque(") {
+        return None;
+    }
+    let (prefix, rest) = source.split_once(START)?;
+    let (trace, suffix) = rest.split_once(END)?;
+    // Source-change sentinel for the three reviewed scalar reads. An
+    // unfamiliar rewrite keeps the original query and dynamic replay.
+    let fingerprint = trace.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    if fingerprint != 0xe2e73bbe23e94308 {
+        return None;
+    }
+    let fixed = trace.replace("camera.optical_meta.x", "0u").replace("camera.optical_meta.z", "0u");
+    Some(format!("{prefix}{START}{fixed}{END}{suffix}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_leaf_replay_fixes_only_the_admitted_counts() {
+        let base = super::super::SHADER;
+        assert!(fixed_leaf_meta(base).is_none());
+        assert!(fixed_leaf_meta(&compose(base, 8).unwrap()).is_none());
+        for binding in 8..=10 {
+            let code = compose_leaves(base, binding).unwrap();
+            let fixed = fixed_leaf_meta(&code).unwrap();
+            let expected = code
+                .replacen("slot<camera.optical_meta.x;", "slot<0u;", 1)
+                .replacen("let mesh_scene=camera.optical_meta.z>0u;", "let mesh_scene=0u>0u;", 1)
+                .replacen("let shell=camera.optical_meta.x>0u &&", "let shell=0u>0u &&", 1);
+            assert_eq!(fixed, expected);
+            assert!(fixed_leaf_meta(&fixed).is_none());
+            assert!(fixed_leaf_meta(&code.replace("previous_plane", "old_plane")).is_none());
+            assert!(fixed_leaf_meta(&[&code[..], &code].concat()).is_none());
+            let source = [fixed.as_str(), "\n", super::super::aging_program().unwrap(), include_str!("aging_wavefront.wgsl")].concat();
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+        }
+    }
 
     #[test]
     fn rt_streaming_leaves_keep_ambiguous_and_filtered_segments_on_the_original_walk() {
