@@ -563,6 +563,18 @@ fn shadow_catcher_defaults_off_and_rejects_malformed_or_filtered_shots() {
     assert_eq!(serde_json::to_value(&shot).unwrap()["shadow_catcher"], json["shadow_catcher"]);
     assert!(GpuJob { denoise: true, ..shot.clone() }.validate(0.).is_err());
     assert!(GpuJob { lighting: Some(Default::default()), ..shot.clone() }.validate(0.).is_err());
+    assert_eq!(shot.shadow_catcher.unwrap().opacity, 1.0);
+    for opacity in [0.0, 0.375, 1.0] {
+        let mut weighted = shot.clone();
+        weighted.shadow_catcher.as_mut().unwrap().opacity = opacity;
+        let reopened: GpuJob = serde_json::from_value(serde_json::to_value(&weighted).unwrap()).unwrap();
+        assert_eq!(reopened.to_runtime(0.).unwrap().shadow_catcher.unwrap().opacity, opacity);
+    }
+    for opacity in [-0.01, 1.01, f64::INFINITY, f64::NAN] {
+        let mut invalid = shot.clone();
+        invalid.shadow_catcher.as_mut().unwrap().opacity = opacity;
+        assert!(invalid.validate(0.).is_err());
+    }
     let mut invalid = shot;
     invalid.shadow_catcher.as_mut().unwrap().half_extent_mm[1] = 0.;
     assert!(invalid.validate(0.).is_err());

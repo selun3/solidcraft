@@ -229,7 +229,7 @@ impl JsonSchema for RenderRequest {
         put(
             "shadow_catcher",
             section(
-                "Transparent Penumbra Final only. A horizontal rectangle below opaque geometry: center_mm [x,y,z] and half_extent_mm [x,y]. Receives the implicit sun shadow in alpha. No other stage panels.",
+                "Transparent Penumbra Final only. A horizontal rectangle below opaque geometry: center_mm [x,y,z] and half_extent_mm [x,y]. Receives the implicit sun shadow in alpha. Optional opacity 0..1 defaults to 1. No other stage panels.",
             ),
         );
         put("samples", count("GPU: samples per pixel, from 1 to 65536. Without `progressive: true`, only `null`."));

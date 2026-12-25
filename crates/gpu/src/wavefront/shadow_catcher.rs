@@ -40,7 +40,7 @@ pub(super) fn pack(camera: &mut Vec<u8>, panel: ShadowCatcher, target: Vec3) -> 
     bounded(center + Vec3::new(u, v, 0.0))?;
     bounded(center - Vec3::new(u, v, 0.0))?;
     vec4(camera, bounded(center)?, 0.0);
-    vec4(camera, [u as f32, v as f32, 0.0], 1.0);
+    vec4(camera, [u as f32, v as f32, panel.opacity as f32], 1.0);
     Ok(())
 }
 
@@ -60,7 +60,7 @@ pub(super) fn shader(source: &str) -> Option<String> {
     Some(source.replace(
         visible,
         "        if ray.state.z==2u {
-            if h.index!=MISS && h.error==0u {ray.value.w=1.0;}
+            if h.index!=MISS && h.error==0u {ray.value.w=camera.extra_suns[13].z;}
         } else if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}",
     ))
 }

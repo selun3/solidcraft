@@ -2929,7 +2929,7 @@ mod tests {
         let mut scene = single([255; 3], Vec3::ZERO);
         scene.bounds = Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 0.0) };
         let mut r = recovery_request();
-        let panel = solidcraft_render::job::ShadowCatcher { center_mm: [2., 3., -1.], half_extent_mm: [5., 6.] };
+        let panel = solidcraft_render::job::ShadowCatcher { center_mm: [2., 3., -1.], half_extent_mm: [5., 6.], opacity: 0.375 };
         assert!(shadow_catcher::validate(&scene, &r, panel).is_err());
         r.transparent_background = true;
         shadow_catcher::validate(&scene, &r, panel)?;
@@ -2949,7 +2949,7 @@ mod tests {
         assert_eq!(a[start + 32..], b[start + 32..]);
         assert!(a[start..start + 32].iter().all(|v| *v == 0));
         let words: Vec<_> = b[start..start + 32].chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect();
-        assert_eq!(words, [2., 3., -1., 0., 5., 6., 0., 1.]);
+        assert_eq!(words, [2., 3., -1., 0., 5., 6., 0.375, 1.]);
         let cancel = CancelToken::default();
         prepare_scene_geometry(&scene, &r, o, Workload::TiledFinal, 1, &cancel, false, |_| Ok(()))?;
         let mut stale = single([255; 3], Vec3::new(0., 0., -2.));

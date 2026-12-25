@@ -161,6 +161,17 @@ pub const MAX_CAUSTIC_PHOTONS: u32 = 1_048_576;
 pub struct ShadowCatcher {
     pub center_mm: [f64; 3],
     pub half_extent_mm: [f64; 2],
+    /// Compositing weight on blocked receiver samples only.
+    #[serde(default = "full_shadow", skip_serializing_if = "is_full_shadow")]
+    pub opacity: f64,
+}
+
+fn full_shadow() -> f64 {
+    1.0
+}
+
+fn is_full_shadow(value: &f64) -> bool {
+    *value == 1.0
 }
 
 /// Runtime sampling intent, separate from saved documents and device resources.
@@ -294,6 +305,9 @@ impl JobOptions {
     }
     pub fn validate(&self) -> Result<()> {
         if let Some(panel) = self.shadow_catcher {
+            if !(0.0..=1.0).contains(&panel.opacity) {
+                return Err(JobError::new(ErrorCode::InvalidRequest, "shadow catcher opacity must be finite in 0..1"));
+            }
             if panel.center_mm.iter().any(|v| !v.is_finite() || v.abs() > 1e9) || panel.half_extent_mm.iter().any(|v| !(0.01..=10_000.0).contains(v))
             {
                 return Err(JobError::new(

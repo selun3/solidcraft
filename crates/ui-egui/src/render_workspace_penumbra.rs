@@ -597,7 +597,7 @@ mod tests {
         let mut h = fixture();
         let name = "Receiver";
         let camera = h.app.cam;
-        let panel = json!({"center_mm":[0.0,0.0,-2.0],"half_extent_mm":[50.0,40.0]});
+        let panel = json!({"center_mm":[0.0,0.0,-2.0],"half_extent_mm":[50.0,40.0],"opacity":0.375});
         h.app
             .run(
                 "render.settings.set",
