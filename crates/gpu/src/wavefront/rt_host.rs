@@ -1,6 +1,6 @@
 //! Optional Vulkan traversal for the isolated full-image benchmark.
 //! Keep the original buffers and shader available for a setup fallback.
-use super::{Device, Pipelines, Result, TRIANGLE_BYTES, finish_setup_scopes, rt_shader};
+use super::{Device, Pipelines, Result, TRIANGLE_BYTES, finish_setup_scopes, rt_bounds, rt_shader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -140,9 +140,13 @@ fn submit_and_fence<T>(healthy: &AtomicBool, submit: impl FnOnce() -> Result<T>,
     Ok(())
 }
 
-fn build(gpu: &Device, bytes: &[u8]) -> Result<w::Tlas> {
+fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
     let device = &gpu.device;
-    let size = w::BlasTriangleGeometrySizeDescriptor {
+    let boxes = w::BlasAABBGeometrySizeDescriptor {
+        primitive_count: u32::try_from(bytes.len() / 24)?,
+        flags: w::AccelerationStructureGeometryFlags::empty(),
+    };
+    let triangles = w::BlasTriangleGeometrySizeDescriptor {
         vertex_format: w::VertexFormat::Float32x3,
         vertex_count: u32::try_from(bytes.len() / 12)?,
         index_format: None,
@@ -151,17 +155,21 @@ fn build(gpu: &Device, bytes: &[u8]) -> Result<w::Tlas> {
     };
     let (verts, blas, mut tlas) = checked(device, || {
         let verts = device.create_buffer_init(&w::util::BufferInitDescriptor {
-            label: Some("Penumbra packed triangle positions"),
+            label: Some("Penumbra packed query geometry"),
             contents: bytes,
             usage: w::BufferUsages::BLAS_INPUT,
         });
         let blas = device.create_blas(
             &w::CreateBlasDescriptor {
-                label: Some("Penumbra triangle geometry"),
+                label: Some("Penumbra query geometry"),
                 flags: w::AccelerationStructureFlags::PREFER_FAST_TRACE,
                 update_mode: w::AccelerationStructureUpdateMode::Build,
             },
-            w::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
+            if leaves {
+                w::BlasGeometrySizeDescriptors::AABBs { descriptors: vec![boxes.clone()] }
+            } else {
+                w::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![triangles.clone()] }
+            },
         );
         let tlas = device.create_tlas(&w::CreateTlasDescriptor {
             label: Some("Penumbra scene"),
@@ -176,16 +184,20 @@ fn build(gpu: &Device, bytes: &[u8]) -> Result<w::Tlas> {
         let mut encoder = device.create_command_encoder(&Default::default());
         let entry = w::BlasBuildEntry {
             blas: &blas,
-            geometry: w::BlasGeometries::TriangleGeometries(vec![w::BlasTriangleGeometry {
-                size: &size,
-                vertex_buffer: &verts,
-                first_vertex: 0,
-                vertex_stride: 12,
-                index_buffer: None,
-                first_index: None,
-                transform_buffer: None,
-                transform_buffer_offset: None,
-            }]),
+            geometry: if leaves {
+                w::BlasGeometries::AabbGeometries(vec![w::BlasAabbGeometry { size: &boxes, stride: 24, aabb_buffer: &verts, primitive_offset: 0 }])
+            } else {
+                w::BlasGeometries::TriangleGeometries(vec![w::BlasTriangleGeometry {
+                    size: &triangles,
+                    vertex_buffer: &verts,
+                    first_vertex: 0,
+                    vertex_stride: 12,
+                    index_buffer: None,
+                    first_index: None,
+                    transform_buffer: None,
+                    transform_buffer_offset: None,
+                }])
+            },
         };
         encoder.build_acceleration_structures([&entry], [&tlas]);
         encoder.finish()
@@ -210,11 +222,19 @@ pub(super) struct Prepared {
     pub(super) miss: bool,
 }
 
-pub(super) fn prepare(gpu: &Device, geometry: &[u8], source: &str, bindings: u32, retain: bool) -> Result<Prepared> {
+pub(super) fn prepare(gpu: &Device, geometry: &[u8], nodes: Option<&[u8]>, source: &str, bindings: u32, retain: bool) -> Result<Prepared> {
     let start = Instant::now();
-    let source = rt_shader::compose(source, bindings).ok_or("unsupported shader variant")?;
-    let bytes = vertices(geometry, gpu.device.limits().max_blas_primitive_count)?;
-    let scene = build(gpu, &bytes)?;
+    let limit = gpu.device.limits().max_blas_primitive_count;
+    let triangles = geometry.len() / TRIANGLE_BYTES as usize;
+    if triangles > MAX_TRIANGLES as usize || !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) {
+        return Err("unsupported RT triangle count".into());
+    }
+    let (source, bytes) = match nodes {
+        Some(tree) => (rt_shader::compose_leaves(source, bindings), rt_bounds::boxes(tree, triangles, limit)?),
+        None => (rt_shader::compose(source, bindings), vertices(geometry, limit)?),
+    };
+    let source = source.ok_or("unsupported shader variant")?;
+    let scene = build(gpu, &bytes, nodes.is_some())?;
     let build_us = start.elapsed().as_micros();
     let cached = if retain { gpu.pipelines.lookup(&source, bindings) } else { None };
     let miss = cached.is_none();
@@ -223,7 +243,11 @@ pub(super) fn prepare(gpu: &Device, geometry: &[u8], source: &str, bindings: u32
         None => checked(&gpu.device, || Arc::new(Pipelines::new(&gpu.device, &source, bindings, true)))?,
     };
     if diagnostics() {
-        eprintln!("PERF_ROUTE,rt_query,triangles={},pack_build_fence_us={build_us},setup_us={}", bytes.len() / 36, start.elapsed().as_micros());
+        let traversal = if nodes.is_some() { "leaves" } else { "triangles" };
+        eprintln!(
+            "PERF_ROUTE,rt_query,triangles={triangles},pack_build_fence_us={build_us},setup_us={},traversal={traversal}",
+            start.elapsed().as_micros()
+        );
     }
     Ok(Prepared { scene, source, pipelines, miss })
 }

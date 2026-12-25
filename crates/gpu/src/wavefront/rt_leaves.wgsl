@@ -1,0 +1,31 @@
+// The hardware query only proposes packed BVH leaves. Test the original
+// boxes and triangles below, in the same order as the software stack.
+// Unsupported rays or too many candidates restart from node zero.
+fn rt_leaf_stack(o:vec3<f32>, d:vec3<f32>, end:f32, stack:ptr<function,array<u32,32>>) -> u32 {
+    if camera.optical_meta.x!=0u || camera.optical_meta.z!=0u || !(end>EPS) {return MISS;}
+    if !box_hit(nodes[0],o,d,end,false,false) {return 0u;}
+    let extent=max(abs(nodes[0].lo),abs(nodes[0].hi));
+    let limit=16.0*max(1.0,max(extent.x,max(extent.y,extent.z)));
+    if any(abs(o)>vec3(limit)) || any((d!=vec3(0.0)) & (abs(d)<vec3(1e-18))) {return MISS;}
+    var q:ray_query;
+    rayQueryInitialize(&q,rt_scene,RayDesc(2u,255u,0.0,end,o,d));
+    var total=0u;
+    while rayQueryProceed(&q) {
+        let hit=rayQueryGetCandidateIntersection(&q);
+        let index=hit.primitive_index;
+        if hit.kind!=RAY_QUERY_INTERSECTION_AABB || index>=arrayLength(&nodes) {return MISS;}
+        let leaf=nodes[index];
+        if leaf.count==0u || !box_hit(leaf,o,d,end,false,false) {continue;}
+        // Right children are popped first, so the stack must be sorted
+        // by triangle offset, not node index or intersection distance.
+        var pos=total;
+        while pos>0u && nodes[(*stack)[pos-1u]].start>leaf.start {pos--;}
+        // A procedural primitive may produce more than one candidate.
+        if pos>0u && (*stack)[pos-1u]==index {continue;}
+        if total>=32u {return MISS;}
+        for (var k=total;k>pos;k--) {(*stack)[k]=(*stack)[k-1u];}
+        (*stack)[pos]=index;
+        total++;
+    }
+    return total;
+}
