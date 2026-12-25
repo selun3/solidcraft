@@ -867,6 +867,53 @@ fn key_lane(
     None
 }
 
+/// Keep the timeline transform exact even when a frame is less than one pixel.
+/// Only the painted grips and their hit areas extend into the navigator padding.
+struct NavigatorGripLayout {
+    left: f32,
+    right: f32,
+    center: f32,
+    radius: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NavigatorDrag {
+    Start,
+    Pan,
+    End,
+}
+
+impl NavigatorGripLayout {
+    fn new(start: f32, end: f32, row: egui::Rect, t: &Tokens) -> Self {
+        let center = (start + end) * 0.5;
+        let left = start.min(center - t.space_12).max(row.left() + t.space_4);
+        let right = end.max(center + t.space_12).min(row.right() - t.space_4);
+        Self { left, right, center, radius: t.space_8 }
+    }
+
+    fn drag(&self, x: f32) -> NavigatorDrag {
+        // The middle always belongs to pan, including at the first and last frame.
+        if (x - self.left).abs() <= self.radius && x < (self.left + self.center) * 0.5 {
+            NavigatorDrag::Start
+        } else if (x - self.right).abs() <= self.radius && x > (self.right + self.center) * 0.5 {
+            NavigatorDrag::End
+        } else {
+            NavigatorDrag::Pan
+        }
+    }
+}
+
+impl NavigatorDrag {
+    fn apply(self, mut initial: TimelineRange, delta: f64) -> TimelineRange {
+        match self {
+            Self::Start => initial.set_start(initial.start() + delta),
+            Self::End => initial.set_end(initial.end() + delta),
+            Self::Pan => initial.pan(delta),
+        }
+        initial
+    }
+}
+
 /// Presentation-only navigator. Its initial range is frozen for the whole drag,
 /// so moving a grip never accumulates a delta or changes the actual clip.
 fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut TimelineRange) {
@@ -881,6 +928,7 @@ fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut Tim
     let track = egui::Rect::from_min_max(egui::pos2(left, r.top() + t.space_6), egui::pos2(right, r.bottom() - t.space_6));
     let x = |v: f64| egui::lerp(left..=right, v as f32);
     let fraction = |p: f32| f64::from((p - left) / (right - left));
+    let grips = |range: TimelineRange| NavigatorGripLayout::new(x(range.start()), x(range.end()), r, &t);
     let drag_id = hit.id.with("time_navigator_origin");
     if hit.drag_started() {
         ui.ctx().data_mut(|d| d.insert_temp(drag_id, *range));
@@ -889,18 +937,8 @@ fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut Tim
         if let (Some(initial), Some(origin), Some(current)) =
             (ui.ctx().data(|d| d.get_temp::<TimelineRange>(drag_id)), ui.input(|i| i.pointer.press_origin()), hit.interact_pointer_pos())
         {
-            let a = x(initial.start());
-            let b = x(initial.end());
-            let grip = t.space_8;
             let delta = fraction(current.x - origin.x + left);
-            *range = initial;
-            if (origin.x - a).abs() <= grip && (origin.x - a).abs() <= (origin.x - b).abs() {
-                range.set_start(initial.start() + delta);
-            } else if (origin.x - b).abs() <= grip {
-                range.set_end(initial.end() + delta);
-            } else {
-                range.pan(delta);
-            }
+            *range = grips(initial).drag(origin.x).apply(initial, delta);
             ui.ctx().request_repaint();
         }
     } else {
@@ -912,7 +950,8 @@ fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut Tim
         hit.request_focus();
         if let Some(p) = hit.interact_pointer_pos() {
             let at = fraction(p.x);
-            if !(range.start()..=range.end()).contains(&at) {
+            let layout = grips(*range);
+            if !(layout.left..=layout.right).contains(&p.x) {
                 range.pan(at - (range.start() + range.end()) * 0.5);
             }
         }
@@ -943,12 +982,16 @@ fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut Tim
     let thumb = egui::Rect::from_min_max(egui::pos2(x(range.start()), track.top()), egui::pos2(x(range.end()), track.bottom()));
     let p = ui.painter_at(r);
     p.rect_filled(track, t.control_radius, t.panel);
+    let layout = grips(*range);
+    if layout.left < thumb.left() || layout.right > thumb.right() {
+        let grab = egui::Rect::from_x_y_ranges(layout.left..=layout.right, thumb.y_range());
+        p.rect_filled(grab, t.control_radius, t.accent.gamma_multiply(0.25));
+    }
     p.rect_filled(thumb, t.control_radius, t.accent.gamma_multiply(0.65));
     if hit.has_focus() {
         p.rect_stroke(track, t.control_radius, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     }
-    for edge in [thumb.left(), thumb.right()] {
-        let edge = edge.clamp(track.left() + t.space_2, track.right() - t.space_2);
+    for edge in [layout.left, layout.right] {
         p.line_segment(
             [egui::pos2(edge, track.top() + t.space_2), egui::pos2(edge, track.bottom() - t.space_2)],
             egui::Stroke::new(t.space_2, t.text),
@@ -956,7 +999,7 @@ fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut Tim
     }
     if hit.hovered() {
         if let Some(p) = hit.hover_pos() {
-            let edge = (p.x - thumb.left()).abs().min((p.x - thumb.right()).abs()) <= t.space_8;
+            let edge = layout.drag(p.x) != NavigatorDrag::Pan;
             ui.ctx().set_cursor_icon(if edge { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grab });
         }
     }
@@ -964,8 +1007,10 @@ fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut Tim
     hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), range.span(), label));
     let hit = hit.backing_on_hover_text(label);
     crate::scenario::publish_target("animation:timeline:navigator", hit.rect);
-    crate::scenario::publish_handle("animation:timeline:navigator:left", egui::pos2(thumb.left(), thumb.center().y));
-    crate::scenario::publish_handle("animation:timeline:navigator:right", egui::pos2(thumb.right(), thumb.center().y));
+    crate::scenario::publish_handle("animation:timeline:navigator:start", thumb.left_center());
+    crate::scenario::publish_handle("animation:timeline:navigator:end", thumb.right_center());
+    crate::scenario::publish_handle("animation:timeline:navigator:left", egui::pos2(layout.left, thumb.center().y));
+    crate::scenario::publish_handle("animation:timeline:navigator:right", egui::pos2(layout.right, thumb.center().y));
     crate::scenario::publish_handle("animation:timeline:navigator:body", thumb.center());
 }
 
@@ -2768,6 +2813,52 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigator_one_frame_keeps_both_grips_and_pan_at_clip_boundaries() {
+        let t = Tokens::get();
+        for width in [720.0, 1100.0] {
+            let row = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(width, t.control_height));
+            let bounds = row.left() + key_lane_left_inset(width, &t)..=row.right() - t.space_12;
+            let x = |v: f64| egui::lerp(bounds.clone(), v as f32);
+            let mut range = TimelineRange::new(1.0 / 1440.0);
+            range.set_end(0.0);
+            for shift in [0.0, 0.5, 1.0] {
+                range.pan(shift);
+                let layout = NavigatorGripLayout::new(x(range.start()), x(range.end()), row, &t);
+                assert!(layout.left > row.left() && layout.right < row.right());
+                for jitter in [-2.0, 0.0, 2.0] {
+                    assert_eq!(layout.drag(layout.left.round() + jitter), NavigatorDrag::Start);
+                    assert_eq!(layout.drag(layout.right.round() + jitter), NavigatorDrag::End);
+                    assert_eq!(layout.drag(layout.center.round() + jitter), NavigatorDrag::Pan);
+                }
+                let delta = if shift == 1.0 { -0.25 } else { 0.25 };
+                let moved = layout.drag(layout.center).apply(range, delta);
+                assert!((moved.span() - 1.0 / 1440.0).abs() < 1e-12);
+                assert!((moved.start() - range.start() - delta).abs() < 1e-12);
+                let earlier = layout.drag(layout.left).apply(range, -0.25);
+                let later = layout.drag(layout.right).apply(range, 0.25);
+                assert_eq!(earlier.end(), range.end());
+                assert_eq!(later.start(), range.start());
+                assert_eq!(earlier.start(), (range.start() - 0.25).max(0.0));
+                assert_eq!(later.end(), (range.end() + 0.25).min(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn navigator_wide_span_keeps_original_grips_and_zoom_limits() {
+        let t = Tokens::get();
+        let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, t.control_height));
+        let layout = NavigatorGripLayout::new(200.0, 600.0, row, &t);
+        assert_eq!((layout.left, layout.right), (200.0, 600.0));
+        assert_eq!(layout.drag(200.0 + t.space_8), NavigatorDrag::Start);
+        assert_eq!(layout.drag(600.0 - t.space_8), NavigatorDrag::End);
+        assert_eq!(layout.drag(400.0), NavigatorDrag::Pan);
+        let full = TimelineRange::new(0.125);
+        assert_eq!(layout.drag(layout.left).apply(full, 2.0).start(), 0.875);
+        assert_eq!(layout.drag(layout.right).apply(full, -2.0).end(), 0.125);
+    }
 
     fn capture_workspace(h: &mut crate::scenario::Harness, variable: &str, stem: &str, width: u32, height: u32) {
         if let Ok(dir) = std::env::var(variable) {
