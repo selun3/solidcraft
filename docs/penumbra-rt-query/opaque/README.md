@@ -28,3 +28,28 @@ arms. Verify the intended route from diagnostics and compare each PNG with
 the software traversal reference. The [Final pilot](../FINAL.md) accepts
 the `rt_query` setup diagnostic only. It cannot certify a separate leaf
 traversal route. Archive equality alone says nothing about rendered pixels.
+
+## Longer traces and tile selection
+
+The default profile above is unchanged. Use separate directories to
+isolate the cost of more samples from the change in geometry at UHD.
+
+```bash
+python3 -B "$tools/dense.py" --profile large "$OUT/large"
+python3 -B "$tools/dense.py" --profile uhd "$OUT/uhd"
+```
+
+* `large` keeps the same 24 bodies, camera and lighting. Each setup now
+  uses 1600 × 1000 and 32 samples. Compare traversals on each scene.
+* `uhd` writes one `dense.sc` with two 5 × 3 layers, a camera distance
+  of 360 mm, 3840 × 2160, four samples and eight bounces. It requests a
+  linear master alongside the PNG. At 4,096 triangles per ring this
+  passes 100,000 triangles, enough to exercise automatic tile selection.
+
+For the UHD comparison use a single ordinary Final binary with large
+tiles disabled and with automatic selection. Confirm the actual plan,
+including partial tiles and excluding the provisional image. Keep the
+same shot, seed and output mode on both sides. Check both the PNG and
+the linear master before reporting timings. Separate instrumented
+controls from timed launches and run both orders (ABBA and BAAB).
+Neither profile changes application defaults or starts a render.

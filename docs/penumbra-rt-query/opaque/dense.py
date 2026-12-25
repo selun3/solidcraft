@@ -1,4 +1,4 @@
-"""Generate two deterministic opaque torus arrays for Penumbra Final."""
+"""Generate deterministic opaque torus arrays for Penumbra Final."""
 import argparse
 import hashlib
 import itertools
@@ -8,6 +8,7 @@ from zipfile import ZipFile, ZipInfo
 
 SHOT = "Optics | Penumbra"
 LAYOUTS = {"mosaic": (6, 4, 1, 64, 62), "overlap": (4, 3, 2, 91, 82)}
+PROFILES = {"standard": LAYOUTS, "large": LAYOUTS, "uhd": {"dense": (5, 3, 2, 91, 82)}}
 COLORS = [(211, 79, 44), (31, 104, 181), (229, 173, 42),
           (30, 147, 128), (139, 76, 164), (105, 127, 148)]
 PENDING = [
@@ -16,8 +17,8 @@ PENDING = [
 ]
 
 
-def document(name):
-    cols, rows, layers, dx, dy = LAYOUTS[name]
+def document(name, profile="standard"):
+    cols, rows, layers, dx, dy = PROFILES[profile][name]
     features, bodies = [], {}
     for layer, row, col in itertools.product(range(layers), range(rows), range(cols)):
         i = len(features) + 1
@@ -40,18 +41,26 @@ def document(name):
                 camera=camera, background=[236, 240, 245], exposure_ev=0.0,
                 environment_intensity=1.0, environment_rotation=0.0,
                 job=dict(method="gpu_path", options=options, transparent_background=False))
+    if profile == "large":
+        shot.update(width=1600, height=1000)
+        options.update(samples=32)
+    elif profile == "uhd":
+        shot.update(width=3840, height=2160)
+        camera.update(distance=360.0)
+        options.update(samples=4, max_depth=8, linear_exr=True)
     return dict(name=name, format="solidcraft/94", format_pending=PENDING, units="mm",
                 features=features, params=[], next_id=len(features) + 1, next_component_color_index=0,
                 appearances=dict(bodies=bodies), render=dict(setups={SHOT: shot}))
 
 
-def generate(directory):
+def generate(directory, profile="standard"):
+    layouts = PROFILES[profile]
     directory.mkdir(mode=0o700)
     hashes = {}
-    for name in LAYOUTS:
+    for name in layouts:
         path = directory / f"{name}.sc"
         with ZipFile(path, "x") as archive:
-            for filename, data in (("document.json", document(name)),
+            for filename, data in (("document.json", document(name, profile)),
                                    ("container.json", {"format": "solidcraft-container/1"})):
                 entry = ZipInfo(filename, (1980, 1, 1, 0, 0, 0))
                 entry.create_system = 3
@@ -64,5 +73,7 @@ def generate(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="new directory for generated files")
-    for filename, digest in generate(parser.parse_args().directory).items():
+    parser.add_argument("--profile", choices=PROFILES, default="standard")
+    args = parser.parse_args()
+    for filename, digest in generate(args.directory, args.profile).items():
         print(f"{digest}  {filename}")
