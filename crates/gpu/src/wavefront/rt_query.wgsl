@@ -30,10 +30,10 @@ fn rt_candidate(o:vec3<f32>, d:vec3<f32>, end:f32, medium:f32, excluded:u32, low
             second=min(second,hit.t);
         }
     }
-    if index==MISS {
-        if medium>0.0 {return retry;}
-        return Hit(end,MISS,0u);
-    }
+    // A hardware miss near the silhouette can still be a hit under
+    // Penumbra's predicates. Only a positive shell proposal may bypass
+    // the original traversal, even when the ray starts in air.
+    if index==MISS {return retry;}
     // A close pair, seam or grazing contact requires the original
     // traversal order, orientation and ownership rules.
     if first<=EPS || second-first<=8.0e-6*max(1.0,first) || margin<=8.0e-6 {
