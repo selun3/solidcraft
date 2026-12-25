@@ -5,7 +5,7 @@ fn rt_candidate(o:vec3<f32>, d:vec3<f32>, end:f32, medium:f32, excluded:u32, low
     let retry=Hit(end,MISS,1u);
     // BLAS geometry does not represent analytic volumes, compensated
     // starts, or scattering events inside a volume.
-    if camera.optical_meta.x!=camera.optical_meta.z || any(low!=vec3(0.0)) ||
+    if camera.optical_meta.x==0u || camera.optical_meta.x!=camera.optical_meta.z || any(low!=vec3(0.0)) ||
         (excluded!=MISS && excluded>=arrayLength(&triangles)) || !(end>EPS) {
         return retry;
     }
@@ -44,7 +44,7 @@ fn rt_candidate(o:vec3<f32>, d:vec3<f32>, end:f32, medium:f32, excluded:u32, low
     // Re-testing the proposed triangle alone cannot establish that it was
     // the first eligible hit. Keep opaque and recovery-sheet ownership in
     // the original BVH, including primary and secondary intersections.
-    if camera.optical_meta.x==0u || !(t.glass.w>0.0) {return retry;}
+    if !(t.glass.w>0.0) {return retry;}
     let occupied=medium==t.a.w;
     let parent=select(0.0,t.brush.y,camera.optical_upper.z!=0u);
     if t.brush.x<=0.0 || (!occupied && medium!=parent) {return retry;}
