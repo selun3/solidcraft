@@ -9189,6 +9189,57 @@ fn render_results_compare_segments_work_from_live_and_close_safely_when_a_source
     assert!(h.app.run("render.compare", json!({"left":"live","right":99})).is_err());
 }
 
+// These engine-control tests deliberately own a cooperative raster queue.
+// Use the authored request, before the desktop Final action converts it.
+#[cfg(not(target_arch = "wasm32"))]
+fn batch_raster_request(app: &SolveApp) -> serde_json::Value {
+    image_host(app, ImageMethod::Raster).unwrap();
+    let request = image_request(app).unwrap();
+    assert_eq!(request["settings"]["job"]["method"], "raster");
+    request
+}
+
+// Pointer tests go through the native Final action. Give it a progressive
+// executor with real admission and a cancellable task, without a GPU.
+#[cfg(not(target_arch = "wasm32"))]
+fn batch_pointer_host(h: &mut Harness) -> solidcraft_engine::render::job::ImageHost {
+    use solidcraft_engine::render::{EXPERIMENTAL_WAVEFRONT_V2_ID, RenderFeature, RenderMode, job};
+    struct Pending(job::CancelToken);
+    impl job::ImageWork for Pending {
+        fn step(&mut self, _: usize) -> job::Result<job::TaskPoll> {
+            self.0.check()?;
+            std::thread::yield_now();
+            self.0.check()?;
+            Ok(job::TaskPoll::Pending(job::Progress { phase: job::Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    struct BatchExecutor;
+    impl job::ImageExecutor for BatchExecutor {
+        fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
+            let mut descriptor = job::CpuHost::cooperative().descriptor()?;
+            descriptor.id = ExecutorId::new(EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+            descriptor.profiles[0].mode = RenderMode::Final;
+            descriptor.profiles[0].features.push(RenderFeature::Progressive);
+            Ok(descriptor)
+        }
+        fn admit(&self, scene: &ProductScene, request: &job::ImageRequest, _: job::JobOptions) -> job::Result<job::Admission> {
+            job::admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: job::ImageRequest, _: job::JobOptions, cancel: job::CancelToken) -> job::Result<Box<dyn job::ImageWork>> {
+            Ok(Box::new(Pending(cancel)))
+        }
+    }
+    let host = job::ImageHost::with_executor(Arc::new(BatchExecutor)).unwrap();
+    h.app.session.register_render_job_host(host.clone()).unwrap();
+    h.app.render_workspace.path_host = PathHost::Ready(host.clone());
+    let view = &mut h.app.render_workspace.view;
+    view.live_paused = true;
+    view.explicit_image_method = true;
+    view.method = ImageMethod::Raster;
+    view.draft.mode = RenderMode::Final;
+    host
+}
+
 fn render_results_batch_fixture() -> Harness {
     let mut h = output_viewer_fixture();
     h.call("ui.resize", json!({"width":1440,"height":900}));
@@ -9386,6 +9437,8 @@ fn all_shots_batch_waits_for_live_cleanup_and_keeps_the_captured_current_setting
 #[test]
 fn render_results_batch_output_footer_only_starts_on_click_and_cancel_drops_waiting_shots() {
     let mut h = render_results_batch_fixture();
+    #[cfg(not(target_arch = "wasm32"))]
+    let _host = batch_pointer_host(&mut h);
     assert!(h.app.render_workspace.view.job.is_none());
     assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
     h.app.render_workspace.view.draft.width = 128;
@@ -14461,7 +14514,7 @@ fn native_batch_defers_first_reply_then_uses_one_common_request_and_each_exact_s
     let model = h.app.session.model.state();
     let camera = h.app.cam;
     let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
-    let request = image_params(&h.app).unwrap();
+    let request = batch_raster_request(&h.app);
     let (control, reply) =
         ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":request},"param_check":"strict"}));
     h.app.run_control(&h.ctx, control);
@@ -14516,7 +14569,8 @@ fn native_batch_defers_first_reply_then_uses_one_common_request_and_each_exact_s
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_batch_output_all_shots_pointer_prepares_without_submitting_during_paint() {
-    let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
+    let (mut h, _cpu, gate, ready, retired, _) = native_batch_fixture(false);
+    let host = batch_pointer_host(&mut h);
     h.call("ui.resize", json!({"width":1600,"height":2200}));
     h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
     h.frames(3);
@@ -14545,7 +14599,7 @@ fn native_batch_output_all_shots_pointer_prepares_without_submitting_during_pain
 fn native_batch_control_cancel_before_first_job_is_truthful_and_waits_for_cleanup() {
     use crate::control::ControlRequest;
     let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
-    let request = image_params(&h.app).unwrap();
+    let request = batch_raster_request(&h.app);
     let document = h.app.session.doc.clone();
     let camera = h.app.cam;
     let (control, reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":request}}));
@@ -14582,7 +14636,7 @@ fn native_batch_finishes_in_exact_inactive_owner_and_close_cancels_its_claim_wit
         let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
         let owner = h.app.session.uid;
         let (control, reply) =
-            ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":image_params(&h.app).unwrap()}}));
+            ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":batch_raster_request(&h.app)}}));
         h.app.run_control(&h.ctx, control);
         native_batch_ready(&mut h, &ready);
         crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
@@ -14626,8 +14680,7 @@ fn native_batch_finishes_in_exact_inactive_owner_and_close_cancels_its_claim_wit
 fn native_batch_plan_credit_releases_only_after_background_plan_retirement() {
     use crate::control::ControlRequest;
     let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
-    let (control, reply) =
-        ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":image_params(&h.app).unwrap()}}));
+    let (control, reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":batch_raster_request(&h.app)}}));
     h.app.run_control(&h.ctx, control);
     native_batch_ready(&mut h, &ready);
     gate.send(()).unwrap();
@@ -14655,7 +14708,7 @@ fn native_batch_plan_credit_releases_only_after_background_plan_retirement() {
 fn native_batch_and_individual_check_share_one_preparation_lane_without_deadlock() {
     use crate::control::ControlRequest;
     let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
-    let request = image_params(&h.app).unwrap();
+    let request = batch_raster_request(&h.app);
     let (batch, batch_reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":request}}));
     h.app.run_control(&h.ctx, batch);
     native_batch_ready(&mut h, &ready);
@@ -14719,7 +14772,7 @@ fn native_batch_replacement_keeps_first_priority_and_cancels_old_epoch_only_afte
     use crate::control::ControlRequest;
     for valid in [false, true] {
         let (mut h, host, gate, ready, retired, cameras) = native_batch_fixture(false);
-        let request = image_params(&h.app).unwrap();
+        let request = batch_raster_request(&h.app);
         let document = h.app.session.doc.clone();
         let camera = h.app.cam;
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
@@ -14803,7 +14856,7 @@ fn native_batch_replacement_keeps_first_priority_and_cancels_old_epoch_only_afte
 fn native_batch_document_close_drains_first_proof_and_raw_replacement_without_minting_either() {
     use crate::control::ControlRequest;
     let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
-    let request = image_params(&h.app).unwrap();
+    let request = batch_raster_request(&h.app);
     let (batch, batch_reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":request}}));
     h.app.run_control(&h.ctx, batch);
     native_batch_ready(&mut h, &ready);
@@ -14840,7 +14893,7 @@ fn native_batch_disconnected_retirement_holds_credit_and_never_cleanup_cancels_a
     use crate::control::ControlRequest;
     let (mut h, host, gate, ready, _retired, _) = native_batch_fixture(true);
     let owner = h.app.session.uid;
-    let (batch, reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":image_params(&h.app).unwrap()}}));
+    let (batch, reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":batch_raster_request(&h.app)}}));
     h.app.run_control(&h.ctx, batch);
     native_batch_ready(&mut h, &ready);
     gate.send(()).unwrap();
@@ -14872,7 +14925,7 @@ fn native_batch_disconnected_retirement_holds_credit_and_never_cleanup_cancels_a
 fn native_batch_no_job_cancel_preserves_schema_scope_and_embedding_host_refusals() {
     use crate::control::ControlRequest;
     let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
-    let (batch, reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":image_params(&h.app).unwrap()}}));
+    let (batch, reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":batch_raster_request(&h.app)}}));
     h.app.run_control(&h.ctx, batch);
     native_batch_ready(&mut h, &ready);
     let bytes = host.admitted_bytes();
