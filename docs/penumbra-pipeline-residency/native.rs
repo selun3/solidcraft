@@ -18,7 +18,7 @@ fn wait(d: &w::Device) -> R<()> {
 fn compile(d: &w::Device, src: &str, bindings: u32) -> R<Arc<Pipelines>> {
     let allocation = d.push_error_scope(w::ErrorFilter::OutOfMemory);
     let validation = d.push_error_scope(w::ErrorFilter::Validation);
-    let p = Arc::new(Pipelines::new(d, src, bindings));
+    let p = Arc::new(Pipelines::new(d, src, bindings, false, |_| Ok::<(), std::convert::Infallible>(()))?);
     let validation = validation.pop();
     let allocation = allocation.pop();
     if let Some(e) = pollster::block_on(allocation).or(pollster::block_on(validation)) {
