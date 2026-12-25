@@ -237,6 +237,11 @@ pub(crate) fn saved_batch_rows<'a>(
             };
             if let Some(background) = &output.background {
                 *transparent_background = matches!(background, BatchBackground::Transparent);
+                if matches!(background, BatchBackground::Scene) {
+                    // The catcher contributes to coverage only. Keep the saved
+                    // shot intact for transparent and inherited output rows.
+                    options.shadow_catcher = None;
+                }
             }
             if let Some(retain) = output.linear_exr {
                 options.linear_exr = retain;
@@ -679,6 +684,47 @@ fn render_results_batch_outputs_snapshot_repeated_shots_in_supplied_order() {
             setup["job"]["options"]["linear_exr"] = json!(false);
         }
         assert_eq!(payload.shot(i, &cancel).unwrap(), json!({"settings":setup,"experimental_executor":"wavefront_v2"}));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn render_results_batch_outputs_scene_omits_only_its_own_saved_shadow_catcher_in_either_order() {
+    use crate::render_preparation::batch_payload;
+    let mut s = batch_fixture(1);
+    let catcher = json!({"center_mm":[-12.0,0.0,1.9],"half_extent_mm":[25.0,25.0],"opacity":0.375});
+    let options = json!({"shadow_catcher":catcher,"linear_exr":true,"samples":16,"seed":2026,"max_depth":6});
+    let job = json!({"method":"gpu_path","transparent_background":true,"options":options});
+    s.execute("render.settings.set", &json!({"name":"Shot 00","set":{"mode":"final","job":job}})).unwrap();
+    let doc = s.doc.clone();
+    let saved = json!(doc.render.setups["Shot 00"]);
+    assert_eq!(saved["job"]["options"]["shadow_catcher"], catcher);
+    let before = (s.revision, s.undo.len(), s.redo.len(), s.is_dirty());
+    let mut rows = [
+        json!({"shot":"Shot 00","width":320,"height":180,"background":"scene"}),
+        json!({"shot":"Shot 00","width":180,"height":320,"background":"transparent","linear_exr":false}),
+        json!({"shot":"Shot 00","width":180,"height":180}),
+    ];
+    let cancel = Default::default();
+    for _ in 0..2 {
+        let (shared, targets) = batch_inputs(&s, &json!({"outputs":rows})).unwrap();
+        assert!(shared.is_none());
+        let (_, counts) = batch_payload::count_rows(saved_batch_rows(&s, &targets, &cancel), &cancel).unwrap();
+        let payload = batch_payload::Payload::from_rows(saved_batch_rows(&s, &targets, &cancel), counts, &cancel).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            let settings = payload.shot(index, &cancel).unwrap()["settings"].clone();
+            let scene = row["background"] == "scene";
+            assert_eq!(settings["width"], row["width"]);
+            assert_eq!(settings["height"], row["height"]);
+            assert_eq!(settings["job"]["transparent_background"], !scene);
+            let actual = &settings["job"]["options"];
+            assert_eq!(actual["linear_exr"], row["linear_exr"].as_bool().unwrap_or(true));
+            assert_eq!(actual.get("shadow_catcher"), (!scene).then_some(&catcher));
+        }
+        assert!(std::sync::Arc::ptr_eq(&s.doc, &doc));
+        assert_eq!(json!(s.doc.render.setups["Shot 00"]), saved);
+        assert_eq!((s.revision, s.undo.len(), s.redo.len(), s.is_dirty()), before);
+        rows.reverse();
     }
 }
 

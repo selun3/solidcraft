@@ -105,6 +105,10 @@ geometry. It does not edit the design or history.
   ```
 
   `transparent` requests geometry coverage. A modeled floor remains visible.
+  If a transparent shot has a saved shadow catcher, both `transparent` and
+  an omitted background keep its opacity. An explicit `"background":"scene"`
+  omits the catcher for that row only. The saved shot stays unchanged.
+  The `linear_exr` choice is independent of the background.
   Physical transmission requires a scene background. A linear master is an
   additional retained EXR alongside the PNG. The command does not encode a
   video, pick a destination, or write files. Use the job ID to read each
