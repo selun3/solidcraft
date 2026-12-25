@@ -107,6 +107,9 @@ class Pilot(unittest.TestCase):
         probe = cmd[0] == self.args.probe
         self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"), "auto" if probe else None)
         self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT"), "1" if probe else None)
+        return self.automatic_response(cmd, probe)
+
+    def automatic_response(self, cmd, probe):
         route = self.args.expect
         count = {"triangles": 8192, "leaves": 65536, "threshold": 8191}[route]
         charge = 0
@@ -130,6 +133,119 @@ class Pilot(unittest.TestCase):
                          request=dict(width=4, height=2), admission=admission)
         data = json.dumps(dict(preflight=preflight, export=export)).encode()
         return bench.subprocess.CompletedProcess(cmd, 0, stdout=data, stderr=log.encode())
+
+    def token_gate(self, mutate=None):
+        self.args.check_token_gate = True
+        calls = []
+
+        def process(cmd, *, env, **kwargs):
+            i = len(calls)
+            arm = "AUB"[i]
+            calls.append(arm)
+            self.assertEqual(cmd[0], self.args.probe if arm == "B" else self.args.baseline)
+            self.assertEqual(cmd[6].name, f"{i:03}-control-{arm}.png")
+            self.assertEqual(Path(env["HOME"]), self.args.output / f"profile-{arm}" / "HOME")
+            self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT"), None if arm == "A" else "1")
+            self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"), None if arm == "A" else "auto")
+            self.assertEqual(env["PENUMBRA_BENCH_DIAGNOSTICS"], "1")
+            result = self.automatic_response(cmd, arm == "B")
+            if arm == "U":
+                result.stderr = b"PERF_ROUTE,rt_fallback,no benchmark token"
+            if mutate:
+                mutate(arm, result)
+            return result
+
+        with patch.object(bench.subprocess, "run", process):
+            report = bench.run(self.args)
+        self.assertEqual(calls, list("AUB"))
+        return report
+
+    def test_token_gate_controls_are_not_performance_samples(self):
+        self.automatic_build()
+        for route, count in (("leaves", 65536), ("triangles", 8192)):
+            with self.subTest(route=route):
+                self.args.expect = route
+                self.args.output = self.args.source / route
+                report = self.token_gate()
+                self.assertEqual(report["control_order"], "AUB")
+                self.assertEqual(report["measured_order"], "")
+                self.assertNotIn("reduction_percent", report)
+                self.assertEqual(report, json.loads((self.args.output / "summary.json").read_text()))
+                rows = [json.loads(s) for s in (self.args.output / "runs.jsonl").read_text().splitlines()]
+                self.assertEqual(rows, report["controls"])
+                self.assertEqual([r["arm"] for r in rows], list("AUB"))
+                self.assertEqual([r["route"] for r in rows], ["ordinary", "no benchmark token", route])
+                self.assertEqual([r["rt_reserve_bytes"] for r in rows], [0, 0, (2 << 20) + 256 * count])
+                self.assertEqual([len(r["rt"]) for r in rows], [0, 0, 1])
+                self.assertEqual(rows[0]["admission"], rows[1]["admission"])
+                for row in rows:
+                    self.assertEqual(row["phase"], "control")
+                    self.assertTrue(row["exact"])
+                    self.assertEqual(row["linear_master"]["sha256"], "a" * 64)
+
+    def test_token_gate_rejects_invalid_plan_before_launch(self):
+        self.automatic_build()
+        self.args.check_token_gate = True
+        self.args.expect = "leaves"
+        for traversal, expect, rounds in (("triangle", None, 1), ("leaves", None, 1),
+                                          ("auto", "threshold", 1), ("auto", "leaves", 2)):
+            self.args.traversal, self.args.expect, self.args.rounds = traversal, expect, rounds
+            with self.subTest(traversal=traversal, expect=expect, rounds=rounds):
+                with patch.object(bench.subprocess, "run") as process, self.assertRaises(RuntimeError):
+                    bench.run(self.args)
+                process.assert_not_called()
+        self.args.rounds = 1
+        self.args.baseline.write_bytes(self.args.probe.read_bytes())
+        with patch.object(bench.subprocess, "run") as process, self.assertRaisesRegex(RuntimeError, "distinct executables"):
+            bench.run(self.args)
+        process.assert_not_called()
+
+    def test_token_gate_requires_one_exact_refusal_and_positive_query(self):
+        self.automatic_build()
+        self.args.expect = "leaves"
+        token = b"PERF_ROUTE,rt_fallback,no benchmark token"
+        query = b"PERF_ROUTE,rt_query,triangles=65536,pack_build_fence_us=2,setup_us=4,traversal=leaves"
+        for i, (target, line) in enumerate([("U", b""), ("U", token + b"!"), ("U", query),
+                                             ("U", token + b"\n" + token), ("U", token + b"\n" + query),
+                                             ("A", token), ("B", token)]):
+            self.args.output = self.args.source / f"diagnostic-{i}"
+
+            def change(arm, result):
+                if arm == target:
+                    result.stderr = line
+
+            with self.subTest(target=target, line=line), self.assertRaises(RuntimeError):
+                self.token_gate(change)
+
+    def test_token_gate_rejects_missing_master_or_drift_on_ordinary_binary(self):
+        self.automatic_build()
+        self.args.expect = "triangles"
+        for fault in ("no-master", "master", "charge", "png"):
+            self.args.output = self.args.source / fault
+
+            def change(arm, result):
+                data = json.loads(result.stdout)
+                if fault == "no-master":
+                    data["preflight"]["options"]["linear_exr"] = False
+                    data["export"]["linear_master"] = None
+                elif arm == "U":
+                    if fault == "master":
+                        data["export"]["linear_master"]["sha256"] = "b" * 64
+                    elif fault == "charge":
+                        plan = data["preflight"]["admission"]
+                        plan["preparation_bytes"] += 1
+                        plan["estimated_total_bytes"] += 1
+                        plan["host_memory"]["required_bytes"] += 1
+                    else:
+                        png = result.args[6]
+                        png.write_bytes(png.read_bytes() + b"x")
+                        frame = data["export"]["frame"]
+                        frame["png_sha256"] = hashlib.sha256(png.read_bytes()).hexdigest()
+                        frame["png_bytes"] = data["export"]["bytes"] = png.stat().st_size
+                result.stdout = json.dumps(data).encode()
+
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                self.token_gate(change)
 
     def test_auto_pilots(self):
         self.automatic_build()

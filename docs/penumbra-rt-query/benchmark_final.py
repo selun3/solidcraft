@@ -59,7 +59,7 @@ def environment(profile, arm, traversal="triangle"):
     env.update(SOLIDCRAFT_GPU="hardware", SOLIDCRAFT_REQUIRE_GPU="1",
                WGPU_BACKEND="vulkan", RAYON_NUM_THREADS="4", SOLIDCRAFT_NO_TELEMETRY="1",
                SOLIDCRAFT_UPDATE_CHECK="0", PENUMBRA_BENCH_DIAGNOSTICS="1")
-    if arm == "B":
+    if arm in ("B", "U"):
         env["SOLIDCRAFT_EXPERIMENTAL_RT"] = "1"
         if traversal in ("leaves", "auto"):
             env["SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"] = "1" if traversal == "leaves" else "auto"
@@ -78,6 +78,11 @@ def route(arm, log, traversal="triangle", *, tagged=False, expect=None):
     if traversal == "leaves":
         suffix = ",traversal=leaves"
     lines = [line for line in log.splitlines() if "PERF_ROUTE,rt_" in line]
+    if arm == "U":
+        require(traversal == "auto" and expect in ("triangles", "leaves")
+                and lines == ["PERF_ROUTE,rt_fallback,no benchmark token"],
+                "the ordinary CLI must refuse RT exactly once for lack of a token")
+        return []
     if arm == "A":
         require(not lines, "baseline entered an RT route")
     else:
@@ -128,6 +133,8 @@ def compare_auto(baseline, actual, arm, expect, setup):
     plan = baseline["plan"].copy()
     count = plan["triangles"]
     charge = 0
+    if arm == "U":
+        require(not setup and actual["master"] is not None, "token control requires a linear master and no query")
     if arm == "B":
         if expect == "threshold":
             require(not setup and count < 65_536, "invalid threshold refusal")
@@ -163,16 +170,24 @@ def run(args):
     automatic = args.traversal == "auto"
     require((expect in ("triangles", "leaves", "threshold")) if automatic else expect is None,
             "--expect is required and only valid for --traversal auto")
+    control = getattr(args, "check_token_gate", False)
     binaries = {"A": args.baseline.resolve(strict=True), "B": args.probe.resolve(strict=True)}
+    if control:
+        require(automatic and expect in ("leaves", "triangles") and args.rounds == 1,
+                "token control requires one automatic round with a positive RT expectation")
+        # U requests exactly what B requests but uses A's ordinary executable.
+        binaries["U"] = binaries["A"]
     scene = args.scene.resolve(strict=True)
     inputs = {**binaries, "scene": scene}
     hashes = {key: sha(path) for key, path in inputs.items()}
+    if control:
+        require(hashes["A"] != hashes["B"], "token control needs distinct executables")
     try:
         sources = shader_sources(args.source)
         tagged = "rt_leaves.wgsl" in sources
         if args.traversal in ("leaves", "auto") and not tagged:
             raise ValueError("the selected composer does not include rt_leaves.wgsl")
-        shaders = verify_shaders(binaries.values(), sources)
+        shaders = verify_shaders([binaries["A"], binaries["B"]], sources)
         if automatic:
             host = args.source / "crates/gpu/src/wavefront/rt_host.rs"
             with binaries["B"].open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as probe:
@@ -182,19 +197,21 @@ def run(args):
         raise ValueError(f"{error}. Set --source to the exact checkout used to build both CLIs") from error
     work = args.output.resolve()
     work.mkdir(mode=0o700)
-    envs = {arm: environment(work / ("profile-" + arm), arm, args.traversal) for arm in "AB"}
-    order = "ABBABAAB"*args.rounds
+    envs = {arm: environment(work / ("profile-" + arm), arm, args.traversal) for arm in binaries}
+    order = "" if control else "ABBABAAB"*args.rounds
     meta = dict(sha256=hashes, shader_sha256=shaders, setup=args.setup, traversal=args.traversal,
-                cold_order="AB", measured_order=order,
+                cold_order="" if control else "AB", measured_order=order,
                 max_busy=args.max_busy, timeout=args.timeout, idle_timeout=args.idle_timeout,
                 device={k: os.environ.get(k) for k in ("MESA_VK_DEVICE_SELECT", "VK_DRIVER_FILES")})
     if automatic:
         meta["expect"] = expect
+    if control:
+        meta["control_order"] = "AUB"
     (work / "inputs.json").write_text(json.dumps(meta, indent=2))
     rows = []
     reference = None
-    for i, arm in enumerate("AB"+order):
-        phase = "cold" if i < 2 else "measured"
+    for i, arm in enumerate(meta.get("control_order", "AB"+order)):
+        phase = "control" if control else ("cold" if i < 2 else "measured")
         out = work / f"{i:03}-{phase}-{arm}.png"
         binary = binaries[arm]
         cmd = [binary, "render", scene, "--setup", args.setup, "--out", out,
@@ -229,13 +246,20 @@ def run(args):
             if i == 0:
                 baseline = receipt
             charge = compare_auto(baseline, receipt, arm, expect, setup)
-            row.update(route="ordinary" if arm == "A" else expect, admission=receipt["plan"],
+            decision = {"A": "ordinary", "U": "no benchmark token", "B": expect}[arm]
+            row.update(route=decision, admission=receipt["plan"],
                        rt_reserve_bytes=charge, linear_master=receipt["master"])
         rows.append(row)
         with (work / "runs.jsonl").open("a") as log:
             print(json.dumps(row), file=log)
         require(row["exact"], f"PNG differs from cold baseline at {out.name}")
-    summary = dict(**meta, **summarize(rows), png_sha256=rows[0]["png_sha256"])
+    # A missing-token refusal is meaningful only if B actually ran the query.
+    # This three-process control never contributes a speed estimate.
+    summary = dict(**meta, png_sha256=rows[0]["png_sha256"])
+    if control:
+        summary["controls"] = rows
+    else:
+        summary.update(summarize(rows))
     (work / "summary.json").write_text(json.dumps(summary, indent=2))
     return summary
 
@@ -251,6 +275,8 @@ def main():
                         help="RT probe geometry (leaves requires an AABB-capable --source and both matching CLIs)")
     parser.add_argument("--expect", choices=("triangles", "leaves", "threshold"),
                         help="required only with --traversal auto, including for a measured threshold refusal")
+    parser.add_argument("--check-token-gate", action="store_true",
+                        help="replace timing with ordinary, missing-token and positive query controls (auto, linear EXR)")
     parser.add_argument("--setup", required=True)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--max-busy", type=int, default=12)
