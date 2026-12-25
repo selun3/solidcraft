@@ -2091,7 +2091,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                             ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
                             let mut snap = !state.snap_disabled;
-                            ui_kit::checkbox(ui, tr!(app, "animation.selection.snap"), &mut snap);
+                            let response = ui_kit::checkbox(ui, tr!(app, "animation.selection.snap"), &mut snap);
+                            crate::scenario::publish_target("animation:timeline:snap", response.rect);
                             state.snap_disabled = !snap;
                         });
                         ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
@@ -2353,9 +2354,12 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 if reveal && (state.camera_editor.open || state.clip_editor.open) {
                                     reveal_row(ui);
                                 }
-                                if let Some(packet) =
-                                    state.clip_editor.lane(app, ui, lane_width, axis, study, idle && !state.playing && state.video.is_none())
-                                {
+                                let clips = clip_editor::Track {
+                                    study,
+                                    editable: idle && !state.playing && state.video.is_none(),
+                                    snap: !state.snap_disabled,
+                                };
+                                if let Some(packet) = state.clip_editor.lane(app, ui, lane_width, axis, clips) {
                                     state.metadata_request = Some((app.session.revision, study.id, packet));
                                 }
                                 if state.clip_editor.open {

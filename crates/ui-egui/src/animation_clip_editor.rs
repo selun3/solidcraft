@@ -7,7 +7,8 @@ use crate::{
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{
     motion::{MotionStudy, StudyEasing},
-    motion_preset_plan::{ClipPlacement, Interval},
+    motion_camera_clip::{CameraClips, edit::Change},
+    motion_preset_plan::{ClipPlacement, Interval, Owner},
     study_camera::StudyCameraKey,
 };
 use solidcraft_theme::Tokens;
@@ -28,11 +29,50 @@ enum Handle {
 }
 #[derive(Clone, Copy)]
 struct Drag {
-    revision: u64,
+    owner: Owner,
     origin: f32,
     frames_per_pixel: f64,
     handle: Handle,
     placement: ClipPlacement,
+}
+
+pub(super) struct Track<'a> {
+    pub study: &'a MotionStudy,
+    pub editable: bool,
+    pub snap: bool,
+}
+
+impl Drag {
+    fn operation(self, film: &CameraClips, steps: u32, owner: Owner, x: f32, snap: bool) -> Option<Value> {
+        if owner != self.owner {
+            return None;
+        }
+        let delta = f64::from(x - self.origin) * self.frames_per_pixel;
+        // Match key and caption drags: snap the displacement, never the existing
+        // endpoints. At pointer precision a fractional shift can be added to both
+        // ends in f64 without losing the source offsets required by move_clip.
+        let delta = if snap { delta.round() } else { f64::from(delta as f32) };
+        if !delta.is_finite() || delta == 0.0 {
+            return None;
+        }
+        let clip = self.placement.id;
+        let old = self.placement.visible;
+        let change = match self.handle {
+            Handle::Start => Change::Trim { start: old.start + delta, end: old.end },
+            Handle::Move => Change::Move { start: old.start + delta },
+            Handle::End => Change::Trim { start: old.start, end: old.end + delta },
+        };
+        // On release only, use the same bounds, collision and fade rules as motion.study.
+        let edited = film.edit(steps, owner, clip, change).ok()?;
+        let visible = edited.clips.iter().find(|c| c.id == clip)?.visible;
+        if visible == old {
+            return None;
+        }
+        Some(match self.handle {
+            Handle::Move => json!({"op":"move","clip":clip,"start":visible.start}),
+            _ => json!({"op":"trim","clip":clip,"start":visible.start,"end":visible.end}),
+        })
+    }
 }
 
 struct ClipGeometry {
@@ -329,15 +369,10 @@ impl State {
         }
         result
     }
-    pub(super) fn lane(
-        &mut self,
-        app: &SolveApp,
-        ui: &mut egui::Ui,
-        width: f32,
-        axis: TimeAxis,
-        study: &MotionStudy,
-        enabled: bool,
-    ) -> Option<Value> {
+    pub(super) fn lane(&mut self, app: &SolveApp, ui: &mut egui::Ui, width: f32, axis: TimeAxis, track: Track<'_>) -> Option<Value> {
+        let Track { study, editable, snap } = track;
+        let owner = Owner { document: app.session.uid, study: study.id, revision: app.session.revision };
+        let enabled = editable && ui.is_enabled();
         let film = study.camera_clips.as_ref()?;
         if film.clips.is_empty() {
             return None;
@@ -405,7 +440,7 @@ impl State {
                             d.insert_temp(
                                 id,
                                 Drag {
-                                    revision: app.session.revision,
+                                    owner,
                                     origin: origin.x,
                                     frames_per_pixel: (axis.end() - axis.first()) / f64::from(right - left),
                                     handle,
@@ -414,28 +449,19 @@ impl State {
                             )
                         });
                     }
-                    let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let cancel = !enabled || ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape));
                     if cancel || hit.drag_stopped() {
                         let drag = ui.ctx().data_mut(|d| {
                             let v = d.get_temp::<Drag>(id);
                             d.remove::<Drag>(id);
                             v
                         });
-                        if enabled
-                            && !cancel
-                            && let Some(drag) = drag.filter(|d| d.revision == app.session.revision)
+                        if !cancel
+                            && let Some(drag) = drag
                             && let Some(at) = hit.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                            && let Some(op) = drag.operation(film, study.steps, owner, at.x, snap)
                         {
-                            let delta = f64::from(at.x - drag.origin) * drag.frames_per_pixel;
-                            if delta.is_finite() && delta != 0.0 {
-                                let old = drag.placement.visible;
-                                let op = match drag.handle {
-                                    Handle::Start => json!({"op":"trim","clip":clip.id,"start":old.start+delta,"end":old.end}),
-                                    Handle::Move => json!({"op":"move","clip":clip.id,"start":old.start+delta}),
-                                    Handle::End => json!({"op":"trim","clip":clip.id,"start":old.start,"end":old.end+delta}),
-                                };
-                                result = Some(Self::packet(app, study, op));
-                            }
+                            result = Some(Self::packet(app, study, op));
                         }
                     }
                 }
@@ -448,6 +474,54 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snap_fixture() -> (CameraClips, Drag) {
+        use solidcraft_engine::doc::motion_camera_clip::Source;
+
+        let keys = [0.0, 1.0].map(|at| StudyCameraKey { at, camera: Default::default(), easing: StudyEasing::Step, name: String::new() }).to_vec();
+        let source = Source { id: 0, name: "View".into(), duration: 12.0, keys };
+        let film = CameraClips::empty(1).insert(48, 6.25, source.clone()).unwrap().insert(48, 30.25, source).unwrap();
+        let drag = Drag {
+            owner: Owner { document: 1, study: 1, revision: 3 },
+            origin: 100.0,
+            frames_per_pixel: 0.125,
+            handle: Handle::Move,
+            placement: film.clips[0],
+        };
+        (film, drag)
+    }
+
+    #[test]
+    fn camera_clip_snap_rounds_displacement_from_press_for_body_and_both_edges() {
+        let (film, drag) = snap_fixture();
+        let edit = |handle, x, snap| Drag { handle, ..drag }.operation(&film, 48, drag.owner, x, snap).unwrap();
+        assert_eq!(edit(Handle::Move, 113.0, true), json!({"op":"move","clip":2,"start":8.25}));
+        assert_eq!(edit(Handle::Start, 113.0, true), json!({"op":"trim","clip":2,"start":8.25,"end":18.25}));
+        assert_eq!(edit(Handle::End, 87.0, true), json!({"op":"trim","clip":2,"start":6.25,"end":16.25}));
+        assert_eq!(edit(Handle::Move, 113.0, false)["start"], 7.875);
+        assert_eq!(edit(Handle::Start, 103.0, false)["start"], 6.625);
+        assert_eq!(edit(Handle::End, 87.0, false)["end"], 16.625);
+        // Pixel scales need not be binary fractions. Both offsets must survive an exact move.
+        let scaled = Drag { frames_per_pixel: 48.0 / 917.0, ..drag };
+        let start = scaled.operation(&film, 48, drag.owner, 123.0, false).unwrap()["start"].as_f64().unwrap();
+        assert!((start - (6.25 + 23.0 * 48.0 / 917.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn camera_clip_snap_rejects_empty_stale_overlapping_and_disconnected_edits() {
+        let (film, drag) = snap_fixture();
+        for x in [100.0, 103.0, 97.0, 40.0, 201.0, f32::NAN] {
+            assert!(drag.operation(&film, 48, drag.owner, x, true).is_none());
+        }
+        assert!(drag.operation(&film, 48, Owner { revision: 4, ..drag.owner }, 116.0, true).is_none());
+        assert!(drag.operation(&film, 48, Owner { document: 2, ..drag.owner }, 116.0, true).is_none());
+        let end = Drag { handle: Handle::End, ..drag };
+        assert!(end.operation(&film, 48, drag.owner, 4.0, true).is_none());
+        let joined = film.edit(48, drag.owner, 4, Change::Move { start: 18.25 }).unwrap();
+        let faded = joined.set_crossfade(48, 2, 4, Some(4.0)).unwrap();
+        assert!(end.operation(&joined, 48, drag.owner, 92.0, true).is_some());
+        assert!(end.operation(&faded, 48, drag.owner, 92.0, true).is_none());
+    }
 
     fn geometry(start: f64, end: f64) -> Option<ClipGeometry> {
         let mut axis = TimeAxis { last: 48.0, range: Default::default() };
