@@ -624,8 +624,13 @@ fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraf
         setup = serde_json::from_value(reply["setup"].clone()).map_err(|e| e.to_string())?;
     }
     if coverage {
-        if !matches!(&setup.job, Some(RenderJob::GpuPath { transparent_background: true, .. })) {
+        let Some(RenderJob::GpuPath { options, transparent_background: true }) = &setup.job else {
             return Err("This studio cannot preserve transparent video coverage.".into());
+        };
+        // Surface bindings survive the studio copy. Fail the profile check
+        // before an earlier MP4 can be published from this same shot.
+        if options.shadow_catcher.is_some() && !setup.surfaces.is_empty() {
+            return Err("A shadow catcher requires untextured bodies. Remove the surface maps or disable the shadow catcher.".into());
         }
         if !setup.optics.is_empty() {
             return Err("Transparent video coverage cannot represent physical transmission.".into());
@@ -1476,6 +1481,34 @@ mod tests {
     }
 
     #[test]
+    fn video_plan_rejects_mapped_receivers_before_the_first_output() {
+        let (mut source, _, camera, mut options) = shadow_video_fixture();
+        let scene = solidcraft_engine::product_scene::extract(&source).unwrap();
+        let surface = json!({"id":"SURF-001","body_index":0,"body_name":scene.meshes[0].name,"scale":0.25});
+        command(&mut source, "render.library.surface.bind", &json!({"name":"Shadow","surface":surface})).unwrap();
+        let plain = json!({"mode":"final","camera":camera,"job":{"method":"gpu_path","options":{}}});
+        command(&mut source, "render.library.surface.bind", &json!({"name":"Mapped","set":plain,"surface":surface})).unwrap();
+        let doc = source.doc.clone();
+        let maps = &doc.render.setups["Shadow"].surfaces;
+        assert_eq!(maps.len(), 1);
+        let mp4 = plan(&mut source.scratch(), &options, camera, VideoProfile::SceneMp4).unwrap();
+        let setup: RenderSetup = serde_json::from_value(mp4["settings"].clone()).unwrap();
+        assert_eq!(&setup.surfaces, maps);
+        let Some(RenderJob::GpuPath { options: job, .. }) = setup.job else { panic!() };
+        assert!(job.shadow_catcher.is_none());
+        for profile in [VideoProfile::CoverageWebm, VideoProfile::CoverageMov] {
+            options.shot = Some("Shadow".into());
+            let error = plan(&mut source.scratch(), &options, camera, profile).unwrap_err();
+            assert!(error.contains("shadow catcher") && error.contains("surface maps"), "{error}");
+            options.shot = Some("Mapped".into());
+            let request = plan(&mut source.scratch(), &options, camera, profile).unwrap();
+            let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).unwrap();
+            assert_eq!(&setup.surfaces, maps);
+        }
+        assert!(Arc::ptr_eq(&source.doc, &doc));
+    }
+
+    #[test]
     fn video_shadow_catcher_is_only_removed_from_the_opaque_copy() {
         use solidcraft_engine::doc::study_light::LightKey;
         let (source, motion, camera, mut options) = shadow_video_fixture();
@@ -1781,6 +1814,12 @@ mod tests {
         command(&mut source, "render.settings.set", &json!({"name":"Hero","set":{"mode":"final","camera":camera,"job":job}})).unwrap();
         job["options"]["backdrop"] = json!({"mode":"radial","first_srgb":[230,220,200],"second_srgb":[25,35,45],"center":[0.4,0.3],"radius":0.8});
         command(&mut source, "render.settings.set", &json!({"name":"Baked","set":{"mode":"final","camera":camera,"job":job}})).unwrap();
+        let scene = solidcraft_engine::product_scene::extract(&source).unwrap();
+        let receiver = json!({"center_mm":[4.0,0.0,-30.0],"half_extent_mm":[70.0,70.0],"opacity":0.375});
+        let mapped = json!({"method":"gpu_path","transparent_background":true,"options":{"shadow_catcher":receiver}});
+        let surface = json!({"id":"SURF-001","body_index":0,"body_name":scene.meshes[0].name,"scale":0.25});
+        let shot = json!({"name":"Mapped","surface":surface,"set":{"mode":"final","camera":camera,"job":mapped}});
+        command(&mut source, "render.library.surface.bind", &shot).unwrap();
         options.shot = Some("Hero".into());
         options.environment = None;
         let mut h = crate::scenario::Harness::new();
@@ -1795,7 +1834,7 @@ mod tests {
             ("vertical.webm", (90, 160), VideoProfile::CoverageWebm),
             ("square.mov", (108, 108), VideoProfile::CoverageMov),
         ];
-        for name in ["rejected", "cancelled", "batch", "baseline"] {
+        for name in ["rejected", "mapped", "cancelled", "batch", "baseline"] {
             let folder = root.join(name);
             std::fs::create_dir(&folder).unwrap();
             let rows = cases.map(|(file, size, profile)| outputs::Output { path: folder.join(file).to_string_lossy().into_owned(), size, profile });
@@ -1804,6 +1843,8 @@ mod tests {
                 let mut opts = options.clone();
                 if name == "rejected" {
                     opts.shot = Some("Baked".into());
+                } else if name == "mapped" {
+                    opts.shot = Some("Mapped".into());
                 }
                 let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera };
                 let receipts = start_outputs(&mut h.app, request, group, crate::render_workspace::request_animation_video_host).unwrap();
@@ -1844,6 +1885,10 @@ mod tests {
                                 assert!(result.unwrap_err().contains("backdrop"));
                                 assert!(published.is_empty());
                             }
+                            "mapped" => {
+                                assert!(result.unwrap_err().contains("surface maps"));
+                                assert!(published.is_empty());
+                            }
                             "cancelled" => {
                                 assert!(result.unwrap_err().contains("cancelled"));
                                 let original = before_cancel.as_ref().unwrap();
@@ -1864,14 +1909,14 @@ mod tests {
                 }
                 h.app.animation_workspace_state.video = None;
                 for (i, row) in group.iter().enumerate() {
-                    let expected = name != "rejected" && (name != "cancelled" || i == 0);
+                    let expected = !matches!(name, "rejected" | "mapped") && (name != "cancelled" || i == 0);
                     assert_eq!(Path::new(&row.path).is_file(), expected);
                 }
                 assert_eq!(h.app.session.revision, revision);
                 assert!(Arc::ptr_eq(&document, &h.app.session.doc));
             }
             let count = match name {
-                "rejected" => 0,
+                "rejected" | "mapped" => 0,
                 "cancelled" => 1,
                 _ => 3,
             };
