@@ -1393,7 +1393,13 @@ pub(super) fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     let response = ui_kit::button(ui, &summary, ui_kit::Button::Normal).backing_on_hover_text(tr!(app, "render.output_check_help"));
     crate::scenario::publish_target("render:stage:check", response.rect);
     if response.clicked() {
-        let _ = app.run("view.render_select", json!({"kind":"check"}));
+        let selected = app.run("view.render_select", json!({"kind":"check"})).is_ok();
+        // A narrow window can temporarily hide the open inspector. Use its
+        // small-window button's reveal without toggling a visible panel off.
+        let fit = &mut app.shell.small_window;
+        if selected && fit.hides("render-inspector") {
+            fit.toggle("render-inspector");
+        }
     }
 }
 
