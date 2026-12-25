@@ -40,22 +40,21 @@ fn rt_candidate(o:vec3<f32>, d:vec3<f32>, end:f32, medium:f32, excluded:u32, low
         return retry;
     }
     let t=triangles[index];
-    var distance=end;
-    if camera.optical_meta.x>0u && t.glass.w>0.0 {
-        let occupied=medium==t.a.w;
-        let parent=select(0.0,t.brush.y,camera.optical_upper.z!=0u);
-        if t.brush.x<=0.0 || (!occupied && medium!=parent) {return retry;}
-        var same_previous=false;
-        if excluded<arrayLength(&triangles) {
-            let prev=triangles[excluded];
-            same_previous=prev.glass.w>0.0 && prev.brush.x>0.0 && prev.a.w==t.a.w;
-            if same_previous && prev.brush.x==t.brush.x {return retry;}
-        }
-        distance=shell_triangle_hit(t,o,d,end,same_previous,occupied,low,false);
-    } else {
-        if t.color.w<0.0 && (medium>0.0 || camera.optical[0].planes[4].w>0.0) {return retry;}
-        distance=triangle_hit(t,o,d,end);
+    // An air ray can reach an opaque surface behind a missed silhouette.
+    // Re-testing the proposed triangle alone cannot establish that it was
+    // the first eligible hit. Keep opaque and recovery-sheet ownership in
+    // the original BVH, including primary and secondary intersections.
+    if camera.optical_meta.x==0u || !(t.glass.w>0.0) {return retry;}
+    let occupied=medium==t.a.w;
+    let parent=select(0.0,t.brush.y,camera.optical_upper.z!=0u);
+    if t.brush.x<=0.0 || (!occupied && medium!=parent) {return retry;}
+    var same_previous=false;
+    if excluded<arrayLength(&triangles) {
+        let prev=triangles[excluded];
+        same_previous=prev.glass.w>0.0 && prev.brush.x>0.0 && prev.a.w==t.a.w;
+        if same_previous && prev.brush.x==t.brush.x {return retry;}
     }
+    let distance=shell_triangle_hit(t,o,d,end,same_previous,occupied,low,false);
     if !(distance<end) || abs(distance-first)>8.0e-6*max(1.0,first) {return retry;}
     return Hit(distance,index,0u);
 }
