@@ -6,7 +6,10 @@ const UPPER: usize = OPTICAL_END + 16 + 40 * 16;
 // disk after optical_upper. Admit only the original zero-extension case.
 const CAMERA_BYTES: usize = UPPER + 16 + 7 * 32 + 16;
 
-// rt_candidate defers *every* ray when any volume lacks mesh geometry.
+// A scene needs at least one optical mesh. For opaque-only scenes the
+// candidate can only bypass traversal on a miss, including silhouettes
+// where ray queries and the canonical intersection may disagree.
+// One analytic volume also forces the per-ray fallback for every ray.
 // Check the packed camera after recovery, before packing and building the
 // acceleration structures. The shader guard still covers later tile resets.
 pub(super) fn rt_camera_eligible(camera: &[u8]) -> bool {
@@ -15,7 +18,7 @@ pub(super) fn rt_camera_eligible(camera: &[u8]) -> bool {
     }
     let meta = &camera[OPTICAL_START..OPTICAL_START + 12];
     let count = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
-    count <= super::super::OPTICAL_VOLUME_CAP as u32 && meta[..4] == meta[8..]
+    (1..=super::super::OPTICAL_VOLUME_CAP as u32).contains(&count) && meta[..4] == meta[8..]
 }
 
 // Camera ABI: all optical words, including unused records and shadow masks,
@@ -105,9 +108,9 @@ pub(super) fn unrolled_slabs(source: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
-    fn rt_camera_eligible_only_for_opaque_or_all_mesh_volumes() {
+    fn rt_camera_eligible_only_for_nonempty_all_mesh_volumes() {
         let mut camera = vec![0; CAMERA_BYTES];
-        assert!(rt_camera_eligible(&camera));
+        assert!(!rt_camera_eligible(&camera)); // opaque scene
         assert!(!rt_camera_eligible(&camera[..CAMERA_BYTES - 1]));
         let word = |n: usize| OPTICAL_START + n * 4..OPTICAL_START + n * 4 + 4;
         camera[word(0)].copy_from_slice(&2_u32.to_le_bytes());
@@ -117,10 +120,13 @@ mod tests {
         assert!(!rt_camera_eligible(&camera)); // mixed scene
         camera[word(2)].copy_from_slice(&2_u32.to_le_bytes());
         assert!(rt_camera_eligible(&camera)); // mesh SSS
-        for n in [0, 2] {
-            camera[word(n)].copy_from_slice(&u32::MAX.to_le_bytes());
+        let limit = super::super::super::OPTICAL_VOLUME_CAP as u32;
+        for count in [0, 1, limit, limit + 1, u32::MAX] {
+            for n in [0, 2] {
+                camera[word(n)].copy_from_slice(&count.to_le_bytes());
+            }
+            assert_eq!(rt_camera_eligible(&camera), count == 1 || count == limit);
         }
-        assert!(!rt_camera_eligible(&camera));
     }
 
     #[test]

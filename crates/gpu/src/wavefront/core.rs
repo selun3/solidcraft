@@ -1411,7 +1411,7 @@ impl Run {
             rt_host::fallback(&"incompatible traversal or fixture");
             None
         } else if !traversal_specialization::rt_camera_eligible(&camera) {
-            rt_host::fallback(&"analytic volume or unknown camera layout");
+            rt_host::fallback(&"requires optical mesh volumes and a known camera layout");
             None
         } else {
             match rt_host::prepare(&gpu, &geo, &source, binding_count, retain) {
