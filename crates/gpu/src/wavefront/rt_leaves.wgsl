@@ -13,6 +13,7 @@ fn rt_opaque(o:vec3<f32>, d:vec3<f32>, end:f32, visibility:bool, excluded:u32) -
     var q:ray_query;
     rayQueryInitialize(&q,rt_scene,RayDesc(2u,255u,0.0,end,o,d));
     var winner=MISS;
+    var far=end;
     while rayQueryProceed(&q) {
         let hit=rayQueryGetCandidateIntersection(&q);
         let id=hit.primitive_index;
@@ -33,6 +34,19 @@ fn rt_opaque(o:vec3<f32>, d:vec3<f32>, end:f32, visibility:bool, excluded:u32) -
             if distance<best.distance {
                 best=Hit(distance,index,0u);
                 winner=id;
+            }
+        }
+        // A confirmed procedural hit can shorten the remaining hardware
+        // walk. Keep twice the tie window and stay inside half the padding
+        // applied by rt_bounds::boxes. If either test fails, leave the
+        // query alone. Only the original triangle test supplies film depth.
+        if winner==id {
+            let cutoff=best.distance+1.6e-5*max(1.0,best.distance);
+            let point=o+d*cutoff;
+            let inset=vec3(limit*4.0e-6);
+            if cutoff<far && all(point>=leaf.lo-inset) && all(point<=leaf.hi+inset) {
+                rayQueryGenerateIntersection(&q,cutoff);
+                far=cutoff;
             }
         }
     }
