@@ -164,3 +164,74 @@ An aborted run cannot pass. If cold pairs exist for all five steps,
 `compare` can still report their errors when measurement stopped at a PNG
 difference. Check the original benchmark failure separately. Agreement in
 RGBA8 does not establish linear radiance equality or which rays used RT.
+
+## Opaque controls for experimental leaf queries
+
+These nine uncached, synthetic box studies use Final at 320×192, 8 spp
+and seed 2026 with denoising off. The two coloured front faces in
+`depth0` through `depth4` cross at distance 18 mm. The separations of
+0.00010 and 0.00020 mm bracket an 8e-6 relative depth threshold. The
+coplanar case deliberately has no unique physical winner. Two nearly
+axial views of thin fins exercise grazing angles. The last two eyes
+straddle 16 times the nominal root extent of 8 mm.
+
+From the checkout root, run the standard-library tests and generate fresh inputs:
+
+```bash
+tools=docs/penumbra-rt-query
+python3 -B -m unittest discover -s "$tools/optical" -p test_opaque.py
+python3 -B "$tools/optical/opaque.py" generate "$OUT/opaque"
+```
+
+For a differential run use three separate CLI builds. Set `A` to the ordinary
+reference, `B` and `C` to two distinct experimental leaf builds, and
+`SOURCE_B` and `SOURCE_C` to their corresponding source trees. These
+builds must log `traversal=leaves` with diagnostics enabled. The optical
+triangle benchmark uses a different route contract. Run serially on one
+reserved GPU with clean profiles and a fresh output directory. Set `OUT`
+and all binary and source paths to absolute paths. The following example
+uses the existing shader verification and environment helpers:
+
+```bash
+export A B C SOURCE_B SOURCE_C OUT
+PYTHONPATH="$tools" python3 -B - <<'PY'
+import json, os, subprocess
+from pathlib import Path
+from benchmark_final import environment, sha
+from build_final import shader_sources, verify_shaders
+
+root = Path(os.environ["OUT"])
+run = root / "check-opaque"
+run.mkdir(mode=0o700)
+bins = {k: Path(os.environ[k]) for k in "ABC"}
+scenes = sorted((root / "opaque").glob("*.sc"))
+pins = dict(inputs={p.name: sha(p) for p in scenes},
+            exe={k: sha(p) for k, p in bins.items()})
+for k in "BC":
+    shaders = shader_sources(Path(os.environ["SOURCE_"+k]))
+    pins[k.lower()] = verify_shaders([bins[k]], shaders)
+(run / "receipts.json").write_text(json.dumps(pins))
+for scene in scenes:
+    target = run / scene.stem
+    target.mkdir()
+    for i, (k, binary) in enumerate(bins.items()):
+        env = environment(run / ("profile-"+k), "A" if k == "A" else "B")
+        if k != "A":
+            env["SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"] = "1"
+        dst = target / f"{i:02}-{k}.png"
+        if sha(scene) != pins["inputs"][scene.name] or sha(binary) != pins["exe"][k]:
+            raise RuntimeError("input changed")
+        with dst.with_suffix(".json").open("xb") as out, dst.with_suffix(".log").open("xb") as log:
+            subprocess.run([binary, "render", scene, "--setup", "Optics | Penumbra",
+                            "--out", dst, "--timeout", "180"],
+                           env=env, stdout=out, stderr=log, check=True, timeout=210)
+PY
+python3 -B "$tools/optical/opaque.py" compare "$OUT/check-opaque"
+```
+
+The comparator checks all 27 receipts, input pins, route logs, settings and
+exact PNG SHA-256 values. A re-encoded PNG may fail even with identical
+pixels. The depth sweep must change the reference between its endpoints.
+A successful route log only establishes that the renderer selected the leaf
+pipeline. Individual rays may still run the original traversal. The check
+does not determine hit IDs, linear radiance, per-ray coverage or speed.
