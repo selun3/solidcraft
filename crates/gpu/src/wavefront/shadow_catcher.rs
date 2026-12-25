@@ -15,16 +15,8 @@ pub(super) fn validate(scene: &ProductScene, request: &ImageRequest, panel: Shad
         return Err(invalid("Penumbra shadow catcher requires transparent output, opaque untextured bodies and implicit sunlight"));
     }
     let z = panel.center_mm[2];
-    let floor = z - request.camera.target.z;
-    // Keep the 4*EPS visibility offset below the nearest product even
-    // after conversion to the camera-relative f32 transport frame.
-    let gap = 0.0001 + 8.0 * f64::from(f32::EPSILON) * floor.abs();
-    if scene.bounds.is_empty()
-        || !scene.bounds.min.z.is_finite()
-        || scene.bounds.min.z - z <= gap
-        || request.camera.eye().z - z <= gap
-        || request.camera.basis().2.z <= 1e-5
-    {
+    let gap = panel.clearance_mm(&request.camera);
+    if scene.bounds.is_empty() || !scene.bounds.min.z.is_finite() || scene.bounds.min.z - z <= gap || !panel.admits_camera(&request.camera) {
         return Err(scene_error("Penumbra shadow catcher requires a downward view and positive clearance below the product"));
     }
     Ok(())

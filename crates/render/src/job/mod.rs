@@ -166,6 +166,19 @@ pub struct ShadowCatcher {
     pub opacity: f64,
 }
 
+impl ShadowCatcher {
+    /// Keep the visibility offset below the nearest product even after
+    /// conversion to the camera-relative f32 transport frame.
+    pub fn clearance_mm(self, camera: &Camera) -> f64 {
+        0.0001 + 8.0 * f64::from(f32::EPSILON) * (self.center_mm[2] - camera.target.z).abs()
+    }
+
+    /// Camera-only admission. The posed product still needs a bounds check.
+    pub fn admits_camera(self, camera: &Camera) -> bool {
+        camera.eye().z - self.center_mm[2] > self.clearance_mm(camera) && camera.basis().2.z > 1e-5
+    }
+}
+
 fn full_shadow() -> f64 {
     1.0
 }

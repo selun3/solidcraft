@@ -482,9 +482,9 @@ pub(crate) fn start_outputs(
                         let request = plan(&mut source.scratch(), opts, camera, *profile)?;
                         let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|e| e.to_string())?;
                         setup.validate().map_err(|e| e.to_string())?;
-                        if let Some(study) =
-                            source.animation_study(&selection).map_err(|e| e.to_string())?.filter(|s| !s.light_muted && !s.light_keys.is_empty())
-                        {
+                        let study = source.animation_study(&selection).map_err(|e| e.to_string())?;
+                        check_shadow_views(&setup, study, span, &worker)?;
+                        if let Some(study) = study.filter(|s| !s.light_muted && !s.light_keys.is_empty()) {
                             let base = serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| e.to_string())?;
                             frame_lighting(&base, study.light_keys[0])?;
                         }
@@ -932,6 +932,39 @@ fn encode(
     encode_group(source, motion, Targets { first: path, companion: None, published: &|_| {} }, span, options, camera, control)
 }
 
+// Resolve exactly the views that reach Penumbra. At the start of a
+// dissolve only the outgoing camera contributes. A gap uses the shot.
+fn frame_views(
+    study: Option<&solidcraft_engine::doc::motion::MotionStudy>,
+    fraction: f64,
+    fixed: solidcraft_viewport::Camera,
+) -> (solidcraft_viewport::Camera, Option<(solidcraft_viewport::Camera, f64)>) {
+    let incoming = study.and_then(|s| s.camera_at(fraction));
+    let fade = study.and_then(|s| s.camera_clips.as_ref()?.crossfade_at(fraction * f64::from(s.steps)));
+    let first = fade.map(|(camera, _)| camera).or(incoming).unwrap_or(fixed);
+    let next = fade.filter(|(camera, mix)| *mix > 0.0 && Some(*camera) != incoming).map(|(_, mix)| (incoming.unwrap_or(fixed), mix));
+    (first, next)
+}
+
+fn check_shadow_views(
+    setup: &RenderSetup,
+    study: Option<&solidcraft_engine::doc::motion::MotionStudy>,
+    span: ExportSpan,
+    control: &JobControl,
+) -> Result<()> {
+    let Some(RenderJob::GpuPath { options, .. }) = &setup.job else { return Ok(()) };
+    let Some(receiver) = options.shadow_catcher else { return Ok(()) };
+    for i in span.output() {
+        check(&control.cancelled)?;
+        let fraction = i as f64 / (span.solver_pose_count() - 1) as f64;
+        let (first, next) = frame_views(study, fraction, setup.camera);
+        if !receiver.admits_camera(&first) || next.is_some_and(|(camera, _)| !receiver.admits_camera(&camera)) {
+            return Err(format!("Frame {}: the shadow catcher needs a downward view from above the receiver.", i + 1));
+        }
+    }
+    Ok(())
+}
+
 fn encode_group(
     source: &mut solidcraft_engine::Session,
     motion: &Value,
@@ -947,7 +980,9 @@ fn encode_group(
     let profile = validate(targets.first, options.size, frames)?;
     let mut request = plan(source, options, camera, profile)?;
     let camera_study = source.animation_study(motion).map_err(|e| e.to_string())?.cloned();
-    let fixed_camera = request["settings"]["camera"].clone();
+    let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|e| e.to_string())?;
+    check_shadow_views(&setup, camera_study.as_ref(), span, control)?;
+    let fixed_camera = setup.camera;
     if options.environment.is_some() {
         fit_studio_ground(source, motion, span, &mut request, control)?;
     }
@@ -996,26 +1031,20 @@ fn encode_group(
         || control.cancelled(),
         |i, pose| {
             let fraction = i as f64 / (span.solver_pose_count() - 1) as f64;
-            let fade = camera_study.as_ref().and_then(|study| study.camera_clips.as_ref()?.crossfade_at(fraction * f64::from(study.steps)));
-            let incoming = camera_study.as_ref().and_then(|study| study.camera_at(fraction));
+            let (first, dual) = frame_views(camera_study.as_ref(), fraction, fixed_camera);
             let fail = |e: String| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1));
             if let Some((study, base)) = &animated {
                 let key = solidcraft_engine::doc::study_light::sample(&study.light_keys, fraction * f64::from(study.steps))
                     .ok_or_else(|| fail("Missing animation light sample".into()))?;
                 request["settings"]["job"]["options"]["lighting"] = frame_lighting(base, key).map_err(fail)?;
             }
-            let render = |request: &mut Value, camera: Option<solidcraft_viewport::Camera>, progress| {
-                request["settings"]["camera"] = match camera {
-                    Some(camera) => serde_json::to_value(camera).map_err(|e| e.to_string())?,
-                    None => fixed_camera.clone(),
-                };
+            let render = |request: &mut Value, camera: solidcraft_viewport::Camera, progress| {
+                request["settings"]["camera"] = serde_json::to_value(camera).map_err(|e| e.to_string())?;
                 png(pose, request, control, progress)
             };
-            let first = fade.map(|(camera, _)| camera).or(incoming);
-            let dual = fade.filter(|(camera, mix)| *mix > 0.0 && Some(*camera) != incoming);
             let (frame, mut elapsed) = render(&mut request, first, 0.0..if dual.is_some() { 0.5 } else { 1.0 }).map_err(fail)?;
             let dissolved;
-            let picture = if let Some((_, mix)) = dual {
+            let picture = if let Some((incoming, mix)) = dual {
                 // Release the outgoing render reservation before starting the second view.
                 let outgoing = frame.png().to_vec();
                 drop(frame);
@@ -1548,6 +1577,50 @@ mod tests {
     }
 
     #[test]
+    fn video_shadow_preflight_checks_the_saved_camera_and_eye_clearance() {
+        let (source, _, camera, options) = shadow_video_fixture();
+        let mut setup = source.doc.render.setups["Shadow"].clone();
+        let span = ExportSpan::new(16, Some(5..9)).unwrap();
+        let control = JobControl::default();
+        check_shadow_views(&setup, None, span, &control).unwrap();
+        setup.camera.pitch = 0.0;
+        assert!(check_shadow_views(&setup, None, span, &control).unwrap_err().contains("Frame 6:"));
+        setup.camera = camera;
+        setup.camera.target.z = -30.0 - setup.camera.distance;
+        assert!(check_shadow_views(&setup, None, span, &control).is_err());
+        let mp4 = plan(&mut source.scratch(), &options, camera, VideoProfile::SceneMp4).unwrap();
+        let mut opaque: RenderSetup = serde_json::from_value(mp4["settings"].clone()).unwrap();
+        opaque.camera = setup.camera;
+        check_shadow_views(&opaque, None, span, &control).unwrap();
+    }
+
+    #[test]
+    fn video_shadow_preflight_follows_both_views_only_inside_the_export_span() {
+        for invalid_first in [true, false] {
+            let (mut source, motion, camera, _) = shadow_video_fixture();
+            let id = source.doc.assembly.studies[0].id;
+            let mut edit = |operation: Value| {
+                let revision = source.revision;
+                command(&mut source, "motion.study", &json!({"study":id,"camera_clip":{"revision":revision,"operation":operation}})).unwrap();
+            };
+            for at in [0, 8] {
+                let view = if (at == 0) == invalid_first { solidcraft_viewport::Camera { pitch: 0.0, ..camera } } else { camera };
+                edit(json!({"op":"insert","at":at,"duration":8,"name":"Shot","keys":[{"at":0,"camera":view},{"at":1,"camera":view}]}));
+            }
+            edit(json!({"op":"crossfade","left":2,"right":4,"duration":4}));
+            let study = source.animation_study(&motion).unwrap();
+            // The bad saved view is unused while clips cover the export.
+            let mut setup = source.doc.render.setups["Shadow"].clone();
+            setup.camera.pitch = 0.0;
+            let validate = |range| check_shadow_views(&setup, study, ExportSpan::new(16, Some(range)).unwrap(), &JobControl::default());
+            assert_eq!(validate(8..9).is_err(), invalid_first);
+            assert!(validate(9..10).unwrap_err().contains("Frame 10:"));
+            assert_eq!(validate(12..16).is_ok(), invalid_first);
+            assert_eq!(validate(0..8).is_err(), invalid_first);
+        }
+    }
+
+    #[test]
     fn video_plan_rejects_mapped_receivers_before_the_first_output() {
         let (mut source, _, camera, mut options) = shadow_video_fixture();
         let scene = solidcraft_engine::product_scene::extract(&source).unwrap();
@@ -1992,6 +2065,9 @@ mod tests {
         let surface = json!({"id":"SURF-001","body_index":0,"body_name":scene.meshes[0].name,"scale":0.25});
         let shot = json!({"name":"Mapped","surface":surface,"set":{"mode":"final","camera":camera,"job":mapped}});
         command(&mut source, "render.library.surface.bind", &shot).unwrap();
+        let horizontal = solidcraft_viewport::Camera { pitch: 0.0, ..camera };
+        let shot = json!({"name":"Horizontal","set":{"mode":"final","camera":horizontal,"job":mapped}});
+        command(&mut source, "render.settings.set", &shot).unwrap();
         options.shot = Some("Hero".into());
         options.environment = None;
         let mut h = crate::scenario::Harness::new();
@@ -2006,7 +2082,7 @@ mod tests {
             ("vertical.webm", (90, 160), VideoProfile::CoverageWebm),
             ("square.mov", (108, 108), VideoProfile::CoverageMov),
         ];
-        for name in ["rejected", "mapped", "cancelled", "batch", "baseline"] {
+        for name in ["rejected", "mapped", "horizontal", "cancelled", "batch", "baseline"] {
             let folder = root.join(name);
             std::fs::create_dir(&folder).unwrap();
             let rows = cases.map(|(file, size, profile)| outputs::Output { path: folder.join(file).to_string_lossy().into_owned(), size, profile });
@@ -2017,6 +2093,8 @@ mod tests {
                     opts.shot = Some("Baked".into());
                 } else if name == "mapped" {
                     opts.shot = Some("Mapped".into());
+                } else if name == "horizontal" {
+                    opts.shot = Some("Horizontal".into());
                 }
                 let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera, pair_coverage: false };
                 let receipts = start_outputs(&mut h.app, request, group, crate::render_workspace::request_animation_video_host).unwrap();
@@ -2057,6 +2135,10 @@ mod tests {
                                 assert!(result.unwrap_err().contains("backdrop"));
                                 assert!(published.is_empty());
                             }
+                            "horizontal" => {
+                                assert!(result.unwrap_err().contains("Frame 6: the shadow catcher"));
+                                assert!(published.is_empty());
+                            }
                             "mapped" => {
                                 assert!(result.unwrap_err().contains("surface maps"));
                                 assert!(published.is_empty());
@@ -2081,14 +2163,14 @@ mod tests {
                 }
                 h.app.animation_workspace_state.video = None;
                 for (i, row) in group.iter().enumerate() {
-                    let expected = !matches!(name, "rejected" | "mapped") && (name != "cancelled" || i == 0);
+                    let expected = !matches!(name, "rejected" | "mapped" | "horizontal") && (name != "cancelled" || i == 0);
                     assert_eq!(Path::new(&row.path).is_file(), expected);
                 }
                 assert_eq!(h.app.session.revision, revision);
                 assert!(Arc::ptr_eq(&document, &h.app.session.doc));
             }
             let count = match name {
-                "rejected" | "mapped" => 0,
+                "rejected" | "mapped" | "horizontal" => 0,
                 "cancelled" => 1,
                 _ => 3,
             };
