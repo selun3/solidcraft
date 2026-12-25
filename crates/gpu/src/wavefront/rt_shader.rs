@@ -17,18 +17,18 @@ pub(super) fn compose(source: &str, binding: u32) -> Option<String> {
     Some(format!("enable wgpu_ray_query;\n{body}\n@group(0) @binding({binding}) var rt_scene: acceleration_structure;\n{query}"))
 }
 
-// Replace only the initial stack. All hit tests, exclusions, tie breaks
-// and closest-hit pruning stay in the original shader.
+// Keep trace_filtered intact for filtered segments and ambiguous proposals.
 pub(super) fn compose_leaves(source: &str, binding: u32) -> Option<String> {
-    const STACK: &str = "    var stack: array<u32,32>; var count=1u;stack[0]=0u;";
-    if !(8..=10).contains(&binding) || source.matches(STACK).count() != 1 || source.contains("wgpu_ray_query") {
+    if !(8..=10).contains(&binding) || source.matches(DISPATCH).count() != 1 || source.contains("wgpu_ray_query") {
         return None;
     }
     let body = source.replacen(
-        STACK,
-        "    var stack: array<u32,32>;
-    var count=rt_leaf_stack(o,d,end,&stack);
-    if count==MISS {count=1u;stack[0]=0u;}",
+        DISPATCH,
+        "    if medium==0.0 && all(origin_low==vec3(0.0)) && (excluded==MISS || excluded<arrayLength(&triangles)) {
+        let candidate=rt_opaque(o,d,end,any,excluded);
+        if candidate.error==0u {return candidate;}
+    }
+    return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);",
         1,
     );
     let query = include_str!("rt_leaves.wgsl");
@@ -38,6 +38,20 @@ pub(super) fn compose_leaves(source: &str, binding: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_streaming_leaves_keep_ambiguous_and_filtered_segments_on_the_original_walk() {
+        let base = super::super::SHADER;
+        let code = compose_leaves(base, 8).unwrap();
+        let (_, gate) =
+            code.split_once("if medium==0.0 && all(origin_low==vec3(0.0)) && (excluded==MISS || excluded<arrayLength(&triangles)) {").unwrap();
+        let (proposal, rest) = gate.split_once(DISPATCH).unwrap();
+        assert!(proposal.contains("if candidate.error==0u {return candidate;}"));
+        let original = base.split_once(DISPATCH).unwrap().1;
+        assert!(rest.starts_with(original));
+        assert!(compose_leaves(&base.replace(DISPATCH, ""), 8).is_none());
+        assert!(!compose(base, 8).unwrap().contains("rt_opaque("));
+    }
 
     #[test]
     fn rt_requires_one_canonical_dispatch_and_one_new_binding() {
