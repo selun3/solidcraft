@@ -7,7 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{
     motion::{MotionStudy, StudyEasing},
-    motion_preset_plan::ClipPlacement,
+    motion_preset_plan::{ClipPlacement, Interval},
     study_camera::StudyCameraKey,
 };
 use solidcraft_theme::Tokens;
@@ -34,6 +34,61 @@ struct Drag {
     handle: Handle,
     placement: ClipPlacement,
 }
+
+struct ClipGeometry {
+    bounds: egui::Rect,
+    middle: egui::Rect,
+    fade: Option<[egui::Pos2; 2]>,
+}
+
+impl ClipGeometry {
+    fn new(axis: TimeAxis, lane: egui::Rect, clip: Interval, fade_duration: Option<f64>, max_grip: f32) -> Option<Self> {
+        let start = clip.start.max(axis.first());
+        let end = clip.end.min(axis.end());
+        if start >= end {
+            return None;
+        }
+        let x = |step| axis.x(lane.left(), lane.right(), step);
+        let bounds = egui::Rect::from_min_max(egui::pos2(x(start), lane.top()), egui::pos2(x(end), lane.bottom()));
+        if !bounds.is_positive() {
+            return None;
+        }
+        // Only a real cut can be trimmed. The viewport boundary belongs to
+        // the movable body when the corresponding clip edge is offscreen.
+        let grip = (bounds.width() / 4.0).min(max_grip);
+        let mut middle = bounds;
+        if start == clip.start {
+            middle.min.x += grip;
+        }
+        if end == clip.end {
+            middle.max.x -= grip;
+        }
+        // Interpolate on the original fade interval, then clip to the window.
+        let fade = fade_duration.and_then(|duration| {
+            let stop = end.min(clip.start + duration);
+            if start >= stop || x(start) >= x(stop) {
+                return None;
+            }
+            let point = |step: f64| {
+                let progress = ((step - clip.start) / duration).clamp(0.0, 1.0) as f32;
+                egui::pos2(x(step), egui::lerp(bounds.bottom()..=bounds.top(), progress))
+            };
+            Some([point(start), point(stop)])
+        });
+        Some(Self { bounds, middle, fade })
+    }
+
+    fn segments(&self) -> impl Iterator<Item = (Handle, &'static str, egui::Rect)> {
+        [
+            (Handle::Start, "start", egui::Rect::from_min_max(self.bounds.min, self.middle.left_bottom())),
+            (Handle::Move, "move", self.middle),
+            (Handle::End, "end", egui::Rect::from_min_max(self.middle.right_top(), self.bounds.max)),
+        ]
+        .into_iter()
+        .filter(|(_, _, rect)| rect.is_positive())
+    }
+}
+
 impl State {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
@@ -321,28 +376,19 @@ impl State {
             if ui.interact(gutter, ui.scope_id().with(("camera_clip_gutter", source.id)), egui::Sense::click()).clicked() {
                 self.open = true;
             }
+            let lane = egui::Rect::from_min_max(egui::pos2(left, row.top() + t.space_2), egui::pos2(right, row.bottom() - t.space_2));
             for clip in film.clips.iter().filter(|c| c.source_id == source.id) {
-                let (a, b) = (axis.x(left, right, clip.visible.start), axis.x(left, right, clip.visible.end));
-                if b <= a {
-                    continue;
-                }
-                let bounds = egui::Rect::from_min_max(egui::pos2(a, row.top() + t.space_2), egui::pos2(b, row.bottom() - t.space_2));
+                let fade = film.crossfades.iter().find(|fade| fade.right == clip.id).map(|fade| fade.duration);
+                let Some(geometry) = ClipGeometry::new(axis, lane, clip.visible, fade, t.space_8) else { continue };
                 let ink = if self.selected == Some(clip.id) { t.accent } else { t.selected_bg };
-                p.rect_filled(bounds, t.radius_sm, ink);
-                if let Some(fade) = film.crossfades.iter().find(|fade| fade.right == clip.id) {
-                    let end = axis.x(left, right, clip.visible.start + fade.duration).min(b);
-                    p.line_segment([bounds.left_bottom(), egui::pos2(end, bounds.top())], egui::Stroke::new(1.0, t.text));
+                p.rect_filled(geometry.bounds, t.radius_sm, ink);
+                if let Some(line) = geometry.fade {
+                    p.with_clip_rect(geometry.bounds).line_segment(line, egui::Stroke::new(1.0, t.text));
                 }
-                let grip = (bounds.width() / 4.0).min(t.space_8);
-                let middle = egui::Rect::from_min_max(bounds.min + egui::vec2(grip, 0.0), bounds.max - egui::vec2(grip, 0.0));
+                let middle = geometry.middle;
                 let name = &source.name;
                 p.with_clip_rect(middle).text(middle.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(t.font_caption), t.text);
-                let segments = [
-                    (Handle::Start, "start", egui::Rect::from_min_max(bounds.min, egui::pos2(a + grip, bounds.bottom()))),
-                    (Handle::Move, "move", middle),
-                    (Handle::End, "end", egui::Rect::from_min_max(egui::pos2(b - grip, bounds.top()), bounds.max)),
-                ];
-                for (handle, name, rect) in segments {
+                for (handle, name, rect) in geometry.segments() {
                     let id = ui.scope_id().with((study.id, clip.id, name));
                     let hit = ui.interact(rect, id, egui::Sense::click_and_drag());
                     crate::scenario::publish_target(&format!("animation:clip:{}:{name}", clip.id), rect);
@@ -396,5 +442,49 @@ impl State {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geometry(start: f64, end: f64) -> Option<ClipGeometry> {
+        let mut axis = TimeAxis { last: 48.0, range: Default::default() };
+        axis.range.set_start(start / axis.last);
+        axis.range.set_end(end / axis.last);
+        let lane = egui::Rect::from_min_max(egui::pos2(100.0, 10.0), egui::pos2(340.0, 34.0));
+        ClipGeometry::new(axis, lane, Interval { start: 6.0, end: 30.0 }, Some(12.0), 8.0)
+    }
+
+    #[test]
+    fn camera_clip_window_exposes_only_real_edges_and_keeps_the_body_movable() {
+        assert!(geometry(0.0, 6.0).is_none());
+        assert!(geometry(30.0, 48.0).is_none());
+        let parts = |a, b| {
+            let placement = geometry(a, b).unwrap();
+            let segments: Vec<_> = placement.segments().collect();
+            assert_eq!(segments.first().unwrap().2.left(), placement.bounds.left());
+            assert_eq!(segments.last().unwrap().2.right(), placement.bounds.right());
+            assert!(segments.windows(2).all(|pair| pair[0].2.right() == pair[1].2.left()));
+            segments.iter().map(|(_, name, _)| *name).collect::<Vec<_>>()
+        };
+        assert_eq!(parts(0.0, 48.0), ["start", "move", "end"]);
+        assert_eq!(parts(6.0, 30.0), ["start", "move", "end"]);
+        assert_eq!(parts(12.0, 30.0), ["move", "end"]);
+        assert_eq!(parts(6.0, 24.0), ["start", "move"]);
+        assert_eq!(parts(12.0, 24.0), ["move"]);
+        assert_eq!(parts(6.25, 29.75), ["move"]);
+    }
+
+    #[test]
+    fn camera_clip_window_keeps_absolute_crossfade_progress() {
+        // A 12-frame fade starting at frame 6 is halfway up the row at frame 12.
+        let line = |a, b| geometry(a, b).unwrap().fade.unwrap();
+        assert_eq!(line(6.0, 18.0), [egui::pos2(100.0, 34.0), egui::pos2(340.0, 10.0)]);
+        assert_eq!(line(12.0, 24.0), [egui::pos2(100.0, 22.0), egui::pos2(220.0, 10.0)]);
+        assert_eq!(line(9.0, 15.0), [egui::pos2(100.0, 28.0), egui::pos2(340.0, 16.0)]);
+        assert!(geometry(18.0, 24.0).unwrap().fade.is_none());
+        assert!(geometry(24.0, 30.0).unwrap().fade.is_none());
     }
 }
