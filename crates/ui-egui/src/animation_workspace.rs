@@ -2741,11 +2741,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             Ok(_) => {
                 let state = &mut app.animation_workspace_state;
                 if edited_markers
-                    && let Some(step) = state.marker_editor.selected()
-                    && let Some(source) = app.session.doc.assembly.studies.iter().find(|source| source.id == study)
-                    && let Some(length) = source.markers.iter().find(|m| m.step == step).and_then(|m| m.caption_duration)
+                    && let Some(before) = source_doc.assembly.studies.iter().find(|s| s.id == study)
+                    && let Some(after) = app.session.doc.assembly.studies.iter().find(|s| s.id == study)
                 {
-                    state.marker_editor.sync_duration(length);
+                    state.marker_editor.sync_duration(&before.markers, &after.markers);
                 }
                 state.selection_revision = Some(app.session.revision);
                 state.cancel_preview();
@@ -3381,6 +3380,68 @@ mod tests {
         let markers = &h.app.session.doc.assembly.studies[0].markers;
         assert_eq!(markers[0].caption_duration, Some(10.0));
         assert_eq!(markers[1..], doc.assembly.studies[0].markers[1..]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.studies, doc.assembly.studies);
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn caption_draft_survives_dragging_another_caption_until_apply() {
+        use egui::{Event, PointerButton};
+        assert!(enabled());
+        let mut h = joint_harness();
+        h.app
+            .run(
+                "motion.study",
+                json!({"steps":24,"markers":[
+                    {"step":2,"name":"First","caption_duration":4},
+                    {"step":12,"name":"Second","caption_duration":4}
+                ]}),
+            )
+            .unwrap();
+        h.call("ui.resize", json!({"width":1440,"height":1100}));
+        h.frames(5);
+        let doc = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        for id in [
+            "ribbon:workspace",
+            "workspace:menu:animation",
+            "tab:ANIMATION EDIT",
+            "animation:metadata:menu",
+            "animation:metadata:select:2",
+            "animation:marker:select:0",
+            "animation:marker:duration",
+        ] {
+            h.step(&json!({"click":{"handle":id}})).unwrap();
+            h.frames(15);
+        }
+        h.step(&json!({"key":"A","cmd":true,"ctrl":true})).unwrap();
+        h.step(&json!({"text":"7"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+        let from = crate::scenario::handle_at("animation:marker:end:1").unwrap();
+        let span = crate::scenario::handle_at("animation:lane:end").unwrap().x - crate::scenario::handle_at("animation:lane:start").unwrap().x;
+        let to = from + egui::vec2(span * 2.0 / 24.0, 0.0);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![Event::PointerMoved(from), button(from, true)]);
+        h.frame_with(vec![Event::PointerMoved(to)]);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+        h.frame_with(vec![button(to, false)]);
+        h.frames(3);
+        let resized = h.app.session.doc.clone();
+        let markers = &resized.assembly.studies[0].markers;
+        assert_eq!(markers[0].caption_duration, Some(4.0));
+        assert_eq!(markers[1].caption_duration, Some(6.0));
+        assert_eq!(h.app.animation_workspace_state.marker_editor.selected(), Some(2.0));
+        h.step(&json!({"click":{"handle":"animation:marker:apply"}})).unwrap();
+        h.frames(3);
+        let saved = &h.app.session.doc.assembly.studies[0].markers;
+        assert_eq!(saved[0].caption_duration, Some(7.0));
+        assert_eq!(saved[1], markers[1]);
+        assert_eq!(h.app.session.undo.len(), undo + 2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.studies, resized.assembly.studies);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.assembly.studies, doc.assembly.studies);
     }

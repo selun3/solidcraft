@@ -19,9 +19,16 @@ impl State {
     pub(super) fn selected(&self) -> Option<f64> {
         self.selected
     }
-    pub(super) fn sync_duration(&mut self, length: f64) {
-        // Preserve unsaved label and start-frame edits during a timeline resize.
-        self.duration = length;
+    pub(super) fn sync_duration(&mut self, before: &[StudyMarker], after: &[StudyMarker]) {
+        // A resize submits every marker. Only a change to the selected caption
+        // supersedes its duration draft. The start field may itself be unsaved.
+        let Some(step) = self.selected else { return };
+        let duration = |markers: &[StudyMarker]| markers.iter().find(|m| m.step == step).and_then(|m| m.caption_duration);
+        if let Some(length) = duration(after)
+            && duration(before) != Some(length)
+        {
+            self.duration = length;
+        }
     }
     pub(super) fn select(&mut self, marker: &StudyMarker, cursor: &mut f64, range: &mut TimelineRange, steps: u32) {
         // A visible caption can begin outside the current window. Follow an
@@ -84,7 +91,8 @@ impl State {
             if self.caption {
                 ui.label(tr!(app, "animation.markers.duration"));
                 self.duration = self.duration.clamp(1.0, remaining.max(1.0));
-                ui_kit::number_field(ui, &mut self.duration, 1.0..=remaining.max(1.0), 1.0, " f");
+                let field = ui_kit::number_field(ui, &mut self.duration, 1.0..=remaining.max(1.0), 1.0, " f");
+                crate::scenario::publish_target("animation:marker:duration", field.rect);
             }
             ui.horizontal_wrapped(|ui| {
                 let apply = ui_kit::text_button(ui, tr!(app, "ui.apply"), !self.draft.trim().is_empty());
@@ -131,6 +139,32 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_draft_follows_only_changes_to_the_selected_caption() {
+        let first = StudyMarker { step: 2.5, name: "First".into(), caption_duration: Some(4.0) };
+        let second = StudyMarker { step: 12.0, name: "Second".into(), caption_duration: Some(4.0) };
+        let mut editor =
+            State { selected: Some(first.step), step: 3.0, draft: "Unsaved name".into(), caption: true, duration: 6.5, ..Default::default() };
+        let before = [first, second];
+        let mut after = before.clone();
+        after[1].caption_duration = Some(6.0);
+        editor.sync_duration(&before, &after);
+        assert_eq!(editor.duration, 6.5);
+        let mut resized = after.clone();
+        resized[0].caption_duration = Some(5.0);
+        editor.sync_duration(&after, &resized);
+        assert_eq!(editor.duration, 5.0);
+        assert_eq!(editor.step, 3.0);
+        assert_eq!(editor.draft, "Unsaved name");
+        assert_eq!(editor.selected(), Some(2.5));
+        editor.sync_duration(&resized, &resized[1..]);
+        assert_eq!(editor.duration, 5.0);
+        editor.begin(2.5);
+        editor.duration = 7.0;
+        editor.sync_duration(&after, &resized);
+        assert_eq!(editor.duration, 7.0);
+    }
 
     #[test]
     fn marker_selection_reveals_offscreen_caption_start_without_changing_zoom() {
