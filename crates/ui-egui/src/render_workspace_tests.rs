@@ -15673,6 +15673,39 @@ fn bounded_result_card_frame(h: &mut Harness, bounds: egui::Rect, events: Vec<eg
 }
 
 #[test]
+fn compact_result_image_and_mask_labels_fit_without_clipping_actions() {
+    for language in ["en", "es"] {
+        for (width, height) in [(900, 560), (1280, 720)] {
+            let (mut h, _, _) = render_results_compare_fixture();
+            h.call("ui.prefs", json!({"language":language}));
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
+            crate::panel_runtime::enable_host_specimen(&mut h.app, "tabs").unwrap();
+            h.app.run("render.result.select", json!({"index":1})).unwrap();
+            h.frames(6);
+            let card = h.app.shell.workspace_panels["render:result-controls"];
+            let clip = crate::scenario::rect_of("render:result-actions-clip").unwrap().intersect(card);
+            let visible = |target: &str| {
+                let rect = crate::scenario::rect_of(target).unwrap();
+                assert!(rect.is_positive() && clip.contains_rect(rect), "{language} {width}: {target} {rect:?} outside {clip:?}");
+                rect
+            };
+            for (target, key) in [("render:result:image", "render.denoise_view_image"), ("render:result:denoise-mask", "render.denoise_view_mask")] {
+                let rect = visible(target);
+                let label = h.app.tr_by_id(key).to_string();
+                let t = Tokens::get();
+                let font = crate::ui_kit::type_face::semibold(t.font_label);
+                let text_width = h.ctx.fonts_mut(|f| f.layout_no_wrap(label.clone(), font, t.form_ink).size().x);
+                assert!(rect.width() >= text_width, "{language} {width}: {label} needs {text_width} points in {rect:?}");
+            }
+            for target in ["render:result-export", "render:result-copy", "render:result-close"] {
+                visible(target);
+            }
+        }
+    }
+}
+
+#[test]
 fn host_narrow_result_cards_scroll_real_actions_into_their_clip() {
     use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, TouchPhase};
     for comparison in [false, true] {
