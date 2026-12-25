@@ -80,3 +80,43 @@ assert check("A.exr") == check("B.exr")
 
 Decoded float equality excludes container metadata. This analytical check
 only applies to the axial IOR 1 control.
+
+## A second glass surface behind the silhouette
+
+A hardware query can miss a nearer curved surface yet return a positive
+proposal for a more distant glass body. Retesting that triangle confirms
+its distance but cannot prove visibility. Neither an empty query nor an
+opaque proposal exercises this case.
+
+`silhouette.py` places a red-absorbing cylinder in front of a separate
+blue-absorbing glass cylinder. A 2 mm air gap separates their Y bounds.
+Before refraction, rays on both sides of the foreground contour reach the
+rear cap. In the ideal continuous geometry, half the pixel-center columns
+also intersect the foreground. The three cameras use a target-plane
+half-width of about 0.24 mm. Moving from 40 to 4,096 mm increases the scale
+of the distance comparison while keeping that footprint. The last view
+samples the opposite edge to probe differences at tessellation seams.
+
+Set tools as in the first example. Use a matched pair of fixtures containing the optical RT experiment and
+the exclusive reservation described above. If using a separate renderer
+checkout, set SOURCE to the clean checkout used for both fixtures.
+
+```bash
+export RT_WITNESS_EXCLUSIVE=1
+python3 -B -m unittest discover -s "$tools/optical" -p test_silhouette.py
+python3 -B "$tools/optical/silhouette.py" "$OUT/silhouettes"
+for case in backstop backstop-far backstop-mirror; do
+  python3 -B "$tools/benchmark_final.py" --source "$SOURCE" \
+    --baseline "$OUT/standard" --probe "$OUT/probe" \
+    --scene "$OUT/silhouettes/$case.sc" --setup 'Optics | Penumbra' \
+    --output "$OUT/check-$case" --gpu-busy "$GPU_BUSY" --lock-fd "$LOCK_FD" \
+    --rounds 1 || exit 1
+done
+```
+
+Compare each probe only with its own software traversal reference. Check
+that each reference shows both the foreground edge and exposed rear glass.
+A flat image or a clipped contour is inconclusive. The CPU tests describe
+ideal geometry before tessellation and jitter. A matching PNG does not
+prove that a hardware query skipped the foreground or that every ray took
+the intended path.
