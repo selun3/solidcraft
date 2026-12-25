@@ -77,6 +77,11 @@ fn core_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError
     {
         return job.clone();
     }
+    // Geometry packing can fail before creating any GPU resources.
+    // The failed reservation gives no estimate of the available memory.
+    if error.is::<std::collections::TryReserveError>() {
+        return JobError::new(ErrorCode::AllocationFailed, "Penumbra could not reserve host memory for render setup");
+    }
     if matches!(error.downcast_ref::<wgpu::Error>(), Some(wgpu::Error::OutOfMemory { .. })) {
         return JobError::new(ErrorCode::AllocationFailed, "Penumbra GPU could not allocate render resources");
     }
@@ -3095,6 +3100,18 @@ mod tests {
         let error = cancel.check().unwrap_err();
         assert_eq!(core_setup_error(Box::new(error.clone())), error);
         assert_eq!(core_setup_error("cancelled".into()).code, ErrorCode::HostUnavailable);
+    }
+
+    #[test]
+    fn captured_host_reservation_failure_preserves_the_memory_domain() {
+        // Capacity overflow is deterministic and never allocates.
+        let failure = Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
+        let job = core_setup_error(Box::new(failure));
+        assert_eq!(job.code, ErrorCode::AllocationFailed);
+        assert!(job.to_string().contains("host memory"));
+        assert!(!job.to_string().contains("GPU"));
+        let text = std::io::Error::other("could not reserve host memory");
+        assert_eq!(core_setup_error(Box::new(text)).code, ErrorCode::HostUnavailable);
     }
 
     #[test]
