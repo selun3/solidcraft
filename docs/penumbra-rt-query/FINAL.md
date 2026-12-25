@@ -88,7 +88,7 @@ Build both CLIs from the same checkout with the automatic selector in
 `crates/gpu/src/wavefront/rt_host.rs` and both query shaders. Set
 `AUTO_SOURCE` to that checkout and `AUTO_OUT` to its build output.
 Keep the same exclusive reservation. Choose the expected outcome **before**
-starting a run. Only B gets `SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES=auto`.
+starting a timed run. Only B gets `SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES=auto`.
 The harness checks the selector diagnostic in the source and probe before
 launch and requires exactly one matching decision per probe process.
 
@@ -126,6 +126,27 @@ each process. A threshold run has no query setup entries and zero RT setup
 time in the summary. Its wall time still includes the whole process and
 measures the cost of the fallback decision. Keep this control separate
 from hardware timings.
+
+### Test the token gate on eligible inputs
+
+Use a trusted scene with a linear EXR master enabled. Run the same command
+as above with `--check-token-gate`, a fresh output directory and either
+`--expect triangles` or `--expect leaves`. Repeat for the other path with
+a suitable scene. Leave the round count at one. This correctness check
+replaces timing with three separate processes and fresh profiles.
+
+| Arm | Executable | RT request | Required evidence |
+| --- | --- | --- | --- |
+| A | Ordinary CLI | None | Ordinary Penumbra with no RT marker |
+| U | Same ordinary CLI | Automatic | One missing-token refusal, unchanged admission |
+| B | Isolated test launcher | Automatic | The requested query and its full reservation |
+
+All three must agree on PNG bytes, linear master size and SHA-256, frame
+settings and geometry count. A threshold refusal fails the control. A
+positive B demonstrates eligibility on the selected device. The test
+cannot establish how many rays took the hardware path. Use the controls
+array in `summary.json` for diagnosis. Run the separate timing mode for
+a speed comparison.
 
 For a separate desktop test under the same reservation, launch the isolated
 desktop fixture with SOLIDCRAFT_EXPERIMENTAL_RT=1 and
