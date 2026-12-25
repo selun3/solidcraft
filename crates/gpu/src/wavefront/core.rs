@@ -1183,6 +1183,25 @@ fn stratified_studio_shader(source: &str, mode: StudioStrata) -> Option<String> 
     })
 }
 
+// A cancellation can race a scoped setup error. Neither a successful RT
+// result nor an ordinary fallback is useful once the job was cancelled.
+fn resolve_rt_setup<T>(
+    attempt: Result<T>,
+    cancel: Option<&super::CancelToken>,
+    fallback: impl FnOnce(&dyn std::fmt::Display) -> Result<()>,
+) -> Result<Option<T>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    match attempt {
+        Ok(prepared) => Ok(Some(prepared)),
+        Err(error) => {
+            fallback(&error)?;
+            Ok(None)
+        }
+    }
+}
+
 impl Run {
     pub(super) fn diagnostic_queue_empty(&self) -> Option<bool> {
         self.gpu.ensure_available().ok()?;
@@ -1191,6 +1210,23 @@ impl Run {
     }
 
     pub(super) fn new(
+        gpu: Arc<Device>,
+        camera: Vec<u8>,
+        light_data: Vec<u8>,
+        caustic_data: Option<Vec<u8>>,
+        geometry: Vec<Triangle>,
+        pixels: u32,
+        depth: u32,
+        layout: Option<(&LayoutCache, bool)>,
+        texture_data: Option<Vec<u8>>,
+        adaptive: Option<Arc<[u8]>>,
+        aging: bool,
+        hdr_data: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::new_with_cancel(gpu, camera, light_data, caustic_data, geometry, pixels, depth, layout, texture_data, adaptive, aging, hdr_data, None)
+    }
+
+    pub(super) fn new_with_cancel(
         gpu: Arc<Device>,
         camera: Vec<u8>,
         light_data: Vec<u8>,
@@ -1203,7 +1239,20 @@ impl Run {
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
+        cancel: Option<&super::CancelToken>,
     ) -> Result<Self> {
+        let check = |stage: &'static str| -> Result<()> {
+            if let Some(token) = cancel
+                && let Err(error) = token.check()
+            {
+                if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                    eprintln!("PERF_ROUTE,setup_cancelled,before={stage}");
+                }
+                return Err(error.into());
+            }
+            Ok(())
+        };
+        check("setup")?;
         gpu.ensure_available()?;
         let device = &gpu.device;
         let triangle_count = geometry.len();
@@ -1411,6 +1460,7 @@ impl Run {
         // shader source and layout, on this same healthy Device.
         let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
         let leaves = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES").is_some_and(|v| v == "1");
+        check("route")?;
         let rt = if !rt_host::enabled(&gpu) {
             None
         } else if threaded_active || caustic_data.is_some() || adaptive.is_some() {
@@ -1423,14 +1473,12 @@ impl Run {
             rt_host::fallback(&"requires optical mesh volumes and a known camera layout");
             None
         } else {
-            match rt_host::prepare(&gpu, &geo, leaves.then_some(node.as_slice()), &source, binding_count, retain) {
-                Ok(prepared) => Some(prepared),
-                Err(error) => {
-                    gpu.ensure_available()?;
-                    rt_host::fallback(&error);
-                    None
-                }
-            }
+            let attempt = rt_host::prepare(&gpu, &geo, leaves.then_some(node.as_slice()), &source, binding_count, retain, check);
+            resolve_rt_setup(attempt, cancel, |error| {
+                gpu.ensure_available()?;
+                rt_host::fallback(error);
+                Ok(())
+            })?
         };
         let source = rt.as_ref().map_or(source.as_ref(), |p| p.source.as_str());
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -1457,7 +1505,17 @@ impl Run {
         } else {
             let cached = if retain { gpu.pipelines.lookup(source, binding_count) } else { None };
             let miss = cached.is_none();
-            (cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, source, binding_count, false))), miss)
+            let pipelines = match cached {
+                Some(pipelines) => pipelines,
+                None => match Pipelines::new(device, source, binding_count, false, check) {
+                    Ok(pipelines) => Arc::new(pipelines),
+                    Err(error) => {
+                        finish_setup_scopes(validation, allocation)?;
+                        return Err(error);
+                    }
+                },
+            };
+            (pipelines, miss)
         };
         if retain && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
             eprintln!("PERF_ROUTE,pipeline_cache,{}", if miss { "miss" } else { "hit" });
@@ -1534,6 +1592,7 @@ impl Run {
         }
         finish_setup_scopes(validation, allocation)?;
         gpu.ensure_available()?;
+        check("publish")?;
         if retain && miss {
             gpu.pipelines.publish(source, binding_count, &pipelines);
         }
@@ -2134,6 +2193,19 @@ mod layout_tests {
 #[cfg(test)]
 mod tiled_diagnostic_tests {
     use super::*;
+    #[test]
+    fn cancelled_rt_setup_never_enters_fallback_or_accepts_a_late_pipeline() {
+        use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        for attempt in [Ok(()), Err("scoped validation".into())] {
+            let error = super::resolve_rt_setup(attempt, Some(&cancel), |_| panic!("unexpected fallback")).unwrap_err();
+            assert_eq!(error.downcast_ref::<JobError>().unwrap().code, ErrorCode::Cancelled);
+        }
+        let result = super::resolve_rt_setup::<()>(Err("scoped validation".into()), None, |_| Ok(())).unwrap();
+        assert!(result.is_none());
+    }
+
     #[test]
     fn addresses_match_nonzero_tiles_and_supersampling() {
         let p = tiled_failure_pixel(2 * 64 + 13, [256, 128, 64, 2]);
