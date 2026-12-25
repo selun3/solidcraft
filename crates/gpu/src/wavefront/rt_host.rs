@@ -113,6 +113,44 @@ fn enabled(gpu: &Device) -> bool {
 const LEAF_CAMERA: &str = "leaf queries require a camera without optical volumes";
 const MESH_CAMERA: &str = "requires optical mesh volumes and a known camera layout";
 
+// A controlled comparison across distinct scene families. The ordinary
+// application supplies no experimental token and cannot enter this path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Triangles,
+    Leaves,
+    Auto,
+}
+
+impl Mode {
+    pub(super) fn requested() -> Self {
+        match std::env::var("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES").as_deref() {
+            Ok("auto") => Self::Auto,
+            Ok("1") => Self::Leaves,
+            _ => Self::Triangles,
+        }
+    }
+
+    fn plan(self, recover: bool, incompatible: bool, triangles: u64, limit: u32, optics: impl Iterator<Item = usize>) -> Plan {
+        let mut optics = optics.peekable();
+        let leaves = match self {
+            Self::Leaves => true,
+            Self::Triangles => false,
+            Self::Auto => {
+                // Use the source bound for both admission and setup. Never
+                // choose opaque traversal for an uncertain optical capture.
+                let opaque = optics.peek().is_none();
+                let minimum = if opaque { 65_536 } else { 8_192 };
+                if !incompatible && triangles < minimum {
+                    return Plan::Skip("below automatic RT work threshold");
+                }
+                opaque
+            }
+        };
+        Plan::select(leaves, recover, incompatible, triangles, limit, optics)
+    }
+}
+
 // Admission and setup use the same immutable device policy and source scene.
 // Recovery can discard triangles or turn every volume into a sheet. The
 // packed camera may veto a reservation, never upgrade an unbudgeted run.
@@ -129,14 +167,7 @@ impl Plan {
             return Self::Disabled;
         }
         let optics = scene.meshes.iter().filter(|body| body.transmission.is_some()).map(|body| body.mesh.triangle_count());
-        Self::select(
-            gpu.rt_leaves,
-            gpu.recovers_scene(),
-            gpu.threaded_bvh || fixture,
-            triangles,
-            gpu.device.limits().max_blas_primitive_count,
-            optics,
-        )
+        gpu.rt_mode.plan(gpu.recovers_scene(), gpu.threaded_bvh || fixture, triangles, gpu.device.limits().max_blas_primitive_count, optics)
     }
 
     fn select(leaves: bool, recover: bool, incompatible: bool, triangles: u64, limit: u32, optics: impl Iterator<Item = usize>) -> Self {
@@ -406,6 +437,30 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_auto_chooses_by_source_class_before_any_reservation() {
+        let auto = |n, faces: Option<usize>| Mode::Auto.plan(false, false, n, u32::MAX, faces.into_iter());
+        let below = Plan::Skip("below automatic RT work threshold");
+        assert_eq!(auto(65_535, None), below);
+        assert_eq!(auto(8_191, Some(7820)), below);
+        assert_eq!(below.reserve(), 0);
+        assert_eq!(auto(65_536, None), Plan::Candidate { leaves: true, bound: 65_536 });
+        assert_eq!(auto(8_192, Some(7820)), Plan::Candidate { leaves: false, bound: 8_192 });
+        assert_eq!(auto(98_304, Some(1800)), Plan::Candidate { leaves: false, bound: 98_304 });
+        assert_eq!(auto(98_304, Some(12)), Plan::Skip(MESH_CAMERA));
+        assert_eq!(auto(300_000, None).reserve(), 0);
+    }
+
+    #[test]
+    fn rt_auto_keeps_existing_vetoes_and_manual_probes() {
+        assert_eq!(Mode::Auto.plan(false, true, 12, u32::MAX, [].into_iter()), Plan::Skip("incompatible traversal or fixture"));
+        assert_eq!(Mode::Auto.plan(false, false, 8192, 24575, [7200].into_iter()).reserve(), 0);
+        assert_eq!(Mode::Auto.plan(false, false, 8192, u32::MAX, [12, 1800].into_iter()).reserve(), 0);
+        assert_eq!(Mode::Auto.plan(true, false, 98_304, u32::MAX, [12].into_iter()).reserve(), 0);
+        assert!(Mode::Leaves.plan(false, false, 12, u32::MAX, [].into_iter()).reserve() > 0);
+        assert!(Mode::Triangles.plan(false, false, 1800, u32::MAX, [1800].into_iter()).reserve() > 0);
+    }
 
     #[test]
     fn rt_admission_never_charges_or_upgrades_a_known_fallback() {
