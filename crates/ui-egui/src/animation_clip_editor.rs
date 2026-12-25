@@ -1,5 +1,5 @@
 //! Native camera source placements: edit only the placement, not the sampled curve.
-use super::{TimeAxis, key_lane_height, key_lane_left_inset};
+use super::{TimeAxis, TimelineRange, key_lane_height, key_lane_left_inset};
 use crate::{
     SolveApp,
     ui_kit::{self, BackingTooltipExt as _},
@@ -129,6 +129,16 @@ impl ClipGeometry {
     }
 }
 
+// Follow only an explicit Properties choice. Moving the playhead as well
+// would lose the destination of Duplicate at cursor.
+fn reveal_clip(range: &mut TimelineRange, steps: u32, clip: Interval) {
+    let last = f64::from(steps.max(1));
+    if clip.end <= range.start() * last || clip.start >= range.end() * last {
+        let center = (clip.start + clip.end) / (2.0 * last);
+        range.pan(center - (range.start() + range.end()) * 0.5);
+    }
+}
+
 impl State {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
@@ -183,7 +193,15 @@ impl State {
     fn packet(app: &SolveApp, study: &MotionStudy, op: Value) -> Value {
         json!({"study":study.id,"camera_clip":{"revision":app.session.revision,"operation":op}})
     }
-    pub(super) fn controls(&mut self, app: &SolveApp, ui: &mut egui::Ui, study: &MotionStudy, cursor: f64, enabled: bool) -> Option<Value> {
+    pub(super) fn controls(
+        &mut self,
+        app: &SolveApp,
+        ui: &mut egui::Ui,
+        study: &MotionStudy,
+        cursor: f64,
+        range: &mut TimelineRange,
+        enabled: bool,
+    ) -> Option<Value> {
         ui.strong(tr!(app, "animation.quick.create"));
         let film = study.camera_clips.as_ref();
         let until =
@@ -314,6 +332,7 @@ impl State {
             let label = format!("{name} · {:.2}–{:.2} s", clip.visible.start / 24.0, clip.visible.end / 24.0);
             if ui_kit::list_picker(ui, &format!("animation:clip:select:{}", clip.id), &label, self.selected == Some(clip.id)).clicked() {
                 self.selected = Some(clip.id);
+                reveal_clip(range, study.steps, clip.visible);
             }
         }
         let clip = film.clips.iter().find(|c| Some(c.id) == self.selected)?;
@@ -474,6 +493,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_clip_reveal_respects_partial_visibility_and_clamps_at_both_ends() {
+        let mut range = TimelineRange::new(1.0 / 64.0);
+        range.set_start(0.25);
+        range.set_end(0.5);
+        let before = range;
+        for (start, end) in [(0.0, 16.25), (31.75, 35.0), (16.0, 32.0), (1.0, 60.0)] {
+            reveal_clip(&mut range, 64, Interval { start, end });
+            assert_eq!(range, before);
+        }
+        // Touching the window at a single endpoint paints no clip body.
+        reveal_clip(&mut range, 64, Interval { start: 8.0, end: 16.0 });
+        assert_eq!((range.start(), range.end()), (4.0 / 64.0, 20.0 / 64.0));
+        reveal_clip(&mut range, 64, Interval { start: 20.0, end: 22.5 });
+        assert_eq!((range.start(), range.end()), (13.25 / 64.0, 29.25 / 64.0));
+        reveal_clip(&mut range, 64, Interval { start: 0.0, end: 1.0 });
+        assert_eq!((range.start(), range.end()), (0.0, 0.25));
+        reveal_clip(&mut range, 64, Interval { start: 63.0, end: 64.0 });
+        assert_eq!((range.start(), range.end()), (0.75, 1.0));
+    }
 
     fn snap_fixture() -> (CameraClips, Drag) {
         use solidcraft_engine::doc::motion_camera_clip::Source;

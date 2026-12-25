@@ -1407,7 +1407,7 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                 ui.separator();
                 let editable=!state.playing && state.video.is_none();
                 if state.clip_editor.open {
-                    if let Some(packet)=state.clip_editor.controls(app,ui,study,state.cursor,editable){
+                    if let Some(packet)=state.clip_editor.controls(app,ui,study,state.cursor,&mut state.time_range,editable){
                         state.metadata_request=Some((app.session.revision,study.id,packet));
                     }
                     if ui_kit::text_button(ui,tr!(app,"Motion"),true).clicked(){state.clip_editor.reset();}
@@ -3538,6 +3538,48 @@ mod tests {
         assert_eq!(h.app.session.doc.assembly.studies, resized.assembly.studies);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.assembly.studies, doc.assembly.studies);
+    }
+
+    #[test]
+    #[ignore = "requires SOLIDCRAFT_EXPERIMENTAL_ANIMATION=1 in an isolated UI test process"]
+    fn camera_clip_reveal_from_properties_keeps_cursor_zoom_marks_and_manual_pan() {
+        assert!(enabled());
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.preferences.ribbon_tabs_only = false;
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":5})).unwrap();
+        h.app.run("motion.study", json!({"steps":48})).unwrap();
+        h.call("ui.resize", json!({"width":1440,"height":1100}));
+        h.frames(4);
+        for id in ["ribbon:workspace", "workspace:menu:animation", "toolbar:animation.quick.create", "animation:quick:orbit"] {
+            h.step(&json!({"click":{"handle":id}})).unwrap();
+            h.frames(4);
+        }
+        let doc = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        let clip = doc.assembly.studies[0].camera_clips.as_ref().unwrap().clips[0];
+        let body = format!("animation:clip:{}:move", clip.id);
+        let state = &mut h.app.animation_workspace_state;
+        state.cursor = 34.5;
+        state.export_marks = Some(3..42);
+        state.time_range.set_start(0.75);
+        h.frames(4);
+        assert!(crate::scenario::rect_of(&body).is_none());
+        let picker = format!("dialog:list:animation:clip:select:{}", clip.id);
+        h.step(&json!({"click":{"handle":picker}})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of(&body).is_some());
+        let state = &mut h.app.animation_workspace_state;
+        assert_eq!(state.cursor, 34.5);
+        assert_eq!(state.export_marks, Some(3..42));
+        assert_eq!((state.time_range.start(), state.time_range.end()), (0.125, 0.375));
+        state.time_range.pan(1.0);
+        h.frames(4);
+        assert!(crate::scenario::rect_of(&body).is_none());
+        assert_eq!(h.app.animation_workspace_state.time_range.start(), 0.75);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]
