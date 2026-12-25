@@ -409,12 +409,13 @@ pub(super) struct Prepared {
     pub(super) source: String,
     pub(super) pipelines: Arc<Pipelines>,
     pub(super) miss: bool,
+    pub(super) opaque_shadow: bool,
 }
 
 pub(super) fn prepare(
     gpu: &Device,
     geometry: &[u8],
-    nodes: Option<&[u8]>,
+    leaf_inputs: Option<(&[u8], &[u8])>,
     source: &str,
     bindings: u32,
     retain: bool,
@@ -427,12 +428,13 @@ pub(super) fn prepare(
     if triangles > MAX_TRIANGLES as usize || !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) {
         return Err("unsupported RT triangle count".into());
     }
-    let (source, bytes) = match nodes {
-        Some(tree) => (rt_shader::compose_leaves(source, bindings), rt_bounds::boxes(tree, triangles, limit)?),
+    let (source, bytes) = match leaf_inputs {
+        Some((tree, _)) => (rt_shader::compose_leaves(source, bindings), rt_bounds::boxes(tree, triangles, limit)?),
         None => (rt_shader::compose(source, bindings), vertices(geometry, limit)?),
     };
-    let source = source.ok_or("unsupported shader variant")?;
-    let scene = build(gpu, &bytes, nodes.is_some(), check)?;
+    let mut source = source.ok_or("unsupported shader variant")?;
+    let opaque_shadow = leaf_inputs.is_some_and(|(_, camera)| rt_shader::opaque_leaf_shadow(&mut source, camera));
+    let scene = build(gpu, &bytes, leaf_inputs.is_some(), check)?;
     let build_us = start.elapsed().as_micros();
     let cached = if retain { gpu.pipelines.lookup(&source, bindings) } else { None };
     let miss = cached.is_none();
@@ -448,13 +450,16 @@ pub(super) fn prepare(
     gpu.ensure_available()?;
     check("rt_ready")?;
     if diagnostics() {
-        let traversal = if nodes.is_some() { "leaves" } else { "triangles" };
+        if opaque_shadow {
+            eprintln!("PERF_ROUTE,opaque_leaf_shadow");
+        }
+        let traversal = if leaf_inputs.is_some() { "leaves" } else { "triangles" };
         eprintln!(
             "PERF_ROUTE,rt_query,triangles={triangles},pack_build_fence_us={build_us},setup_us={},traversal={traversal}",
             start.elapsed().as_micros()
         );
     }
-    Ok(Prepared { scene, source, pipelines, miss })
+    Ok(Prepared { scene, source, pipelines, miss, opaque_shadow })
 }
 
 #[cfg(test)]
