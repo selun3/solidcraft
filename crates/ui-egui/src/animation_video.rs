@@ -524,7 +524,15 @@ fn png(
         || {
             let _ = job.cancel();
         },
-        || job.work_released(),
+        #[cfg(not(target_arch = "wasm32"))]
+        || job.wait_work_released_timeout(POLL),
+        #[cfg(target_arch = "wasm32")]
+        || {
+            if !job.work_released() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            job.work_released()
+        },
     )?;
     let frame = job.frame().map_err(|e| e.to_string())?.ok_or("Penumbra did not return a frame.")?;
     Ok((frame, start.elapsed().as_secs_f64()))
@@ -535,7 +543,7 @@ fn wait_for_frame(
     progress: Range<f32>,
     mut wait: impl FnMut() -> Result<(RenderProgress, Option<JobError>)>,
     mut cancel: impl FnMut(),
-    mut released: impl FnMut() -> bool,
+    mut wait_release: impl FnMut() -> bool,
 ) -> Result<()> {
     use solidcraft_engine::render::job::Phase;
     let mut cancelling = false;
@@ -554,9 +562,7 @@ fn wait_for_frame(
         if state.phase.terminal() {
             // Terminal status can precede the drop of the work lease. Waiting
             // for terminal status again would return immediately and spin.
-            while !released() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            while !wait_release() {}
             check(&control.cancelled)?;
             if state.phase != Phase::Completed {
                 return Err(error.map_or_else(|| "Penumbra did not complete the frame.".into(), |e| e.to_string()));
@@ -851,6 +857,7 @@ mod tests {
     fn frame_wait_honours_cancel_during_terminal_release() {
         use solidcraft_engine::render::job::{Phase, Progress};
         let control = JobControl::default();
+        let mut waits = 0;
         let result = wait_for_frame(
             &control,
             0.0..1.0,
@@ -858,9 +865,11 @@ mod tests {
             || panic!("terminal job"),
             || {
                 control.cancelled.store(true, Ordering::Release);
-                true
+                waits += 1;
+                waits == 2
             },
         );
+        assert_eq!(waits, 2, "cancellation cannot bypass the work lease");
         assert!(result.unwrap_err().contains("cancelled"));
     }
 
