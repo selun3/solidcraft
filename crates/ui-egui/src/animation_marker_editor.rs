@@ -18,6 +18,10 @@ impl State {
     pub(super) fn selected(&self) -> Option<f64> {
         self.selected
     }
+    pub(super) fn sync_duration(&mut self, length: f64) {
+        // Preserve unsaved label and start-frame edits during a timeline resize.
+        self.duration = length;
+    }
     pub(super) fn select(&mut self, marker: &StudyMarker) {
         self.open = true;
         self.selected = Some(marker.step);
