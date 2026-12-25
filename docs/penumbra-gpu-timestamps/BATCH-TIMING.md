@@ -4,7 +4,16 @@ For non-progressive tiled Final jobs, set `PENUMBRA_BATCH_TIMING=1` to
 write one `PERF_BATCH` line to stderr after each successful sample batch.
 The option is off by default. It leaves the selector, sample sequence,
 submission count, mapping, waits, readback policy and GPU query settings alone.
-Whole-frame and progressive jobs do not emit these rows.
+Whole-frame jobs do not emit these rows.
+
+For a **progressive tiled** job, including a saved Final still on the
+progressive host, set `PENUMBRA_BATCH_TIMING=progressive` instead. The two
+values select mutually exclusive hosts. A progressive UI update can spend
+time preparing a provisional image between batches. Compare the sum of
+batch intervals with the full process time separately. The difference
+includes other work such as scene preparation, device setup and encoding.
+Use the same arm with timing disabled to check measurement overhead.
+GPU spans still require the separate timestamp option and adapter support.
 
 `PERF_TILED` and `PERF_GPU` retain their existing fields. Their host wait
 intervals can include processing a deferred read from the previous tile.

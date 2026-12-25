@@ -1,4 +1,4 @@
-//! Optional host intervals for non-progressive tiled Final. One stack record
+//! Optional host intervals for tiled Final. One stack record
 //! per in-flight batch. No sample history or additional GPU synchronization.
 use std::{
     io::Write,
@@ -17,7 +17,10 @@ impl Frame {
     }
 
     fn from_flag(progressive: bool, value: Option<&std::ffi::OsStr>) -> Option<Self> {
-        if progressive || value != Some(std::ffi::OsStr::new("1")) {
+        // Keep existing captures restricted to non-progressive exports.
+        // Tiled stills use a progressive host even for a saved Final shot.
+        let flag = if progressive { "progressive" } else { "1" };
+        if value != Some(std::ffi::OsStr::new(flag)) {
             return None;
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -128,7 +131,7 @@ impl Batch {
 mod tests {
     use super::*;
     #[test]
-    fn only_explicit_non_progressive_jobs_get_a_clock() {
+    fn numeric_flag_selects_only_non_progressive_jobs() {
         use std::ffi::OsStr;
         assert!(Frame::from_flag(false, None).is_none());
         for v in ["", "0", "true", "01", " 1"] {
@@ -139,6 +142,18 @@ mod tests {
         let a = Frame::from_flag(false, enabled).unwrap();
         let b = Frame::from_flag(false, enabled).unwrap();
         assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn progressive_clock_requires_its_own_exact_flag() {
+        use std::ffi::OsStr;
+        assert!(Frame::from_flag(true, None).is_none());
+        for v in ["", "0", "1", "true", "Progressive", " progressive", "progressive "] {
+            assert!(Frame::from_flag(true, Some(OsStr::new(v))).is_none());
+        }
+        let enabled = Some(OsStr::new("progressive"));
+        assert!(Frame::from_flag(false, enabled).is_none());
+        assert!(Frame::from_flag(true, enabled).is_some());
     }
 
     #[test]
