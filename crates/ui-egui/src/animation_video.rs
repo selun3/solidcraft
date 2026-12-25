@@ -2,6 +2,8 @@
 //! The live design and CAD timeline are never mutated by this worker.
 #[path = "animation_export_range.rs"]
 mod export_range;
+#[path = "animation_video_outputs.rs"]
+pub(crate) mod outputs;
 use crate::SolveApp;
 use export_range::{ExportSpan, MAX_MP4_FRAMES};
 use serde_json::{Value, json};
@@ -99,6 +101,7 @@ impl Drop for Workspace {
 
 #[derive(Clone, Copy, Default)]
 struct Telemetry {
+    prior_frames: usize,
     done: usize,
     frame: f32,
     active_frame_s: f64,
@@ -140,6 +143,10 @@ impl JobControl {
         }
         self.record(|s| s.parked = false);
         check(&self.cancelled)
+    }
+
+    fn begin_output(&self, completed_frames: usize) {
+        self.record(|s| *s = Telemetry { prior_frames: completed_frames, ..Telemetry::default() });
     }
 
     fn complete_frame(&self, index: usize, active_s: f64) {
@@ -209,14 +216,15 @@ fn progress(control: &JobControl, total: usize) -> Progress {
     let s = control.snapshot();
     let pausing = control.requested();
     let cancelling = control.cancelled();
-    let completed = (s.done as f64 + f64::from(s.frame)).min(total as f64);
+    let done = s.prior_frames + s.done;
+    let completed = (done as f64 + f64::from(s.frame)).min(total as f64);
     // Wait for two whole frame costs. Preparation/GPU waits count; time
     // parked does not. This is a forecast, not an encoding deadline.
-    let remaining = (s.done >= 2 && s.done < total && !pausing && !s.parked && !cancelling && !s.encoding)
+    let remaining = (s.done >= 2 && done < total && !pausing && !s.parked && !cancelling && !s.encoding)
         .then(|| Duration::try_from_secs_f64((total as f64 - completed) * s.active_frame_s).ok())
         .flatten();
     Progress {
-        done: s.done,
+        done,
         total,
         fraction: (completed / total.max(1) as f64) as f32,
         remaining,
@@ -364,13 +372,10 @@ fn open_picker_with(
     (options, profile): (Options, VideoProfile),
     request_host: impl FnOnce(&mut SolveApp) -> std::result::Result<VideoHost, &'static str> + 'static,
 ) {
-    let span = match ExportSpan::new(frames, output) {
-        Ok(span) => span,
-        Err(message) => {
-            app.set_status(message.to_owned(), true);
-            return;
-        }
-    };
+    if let Err(message) = ExportSpan::new(frames, output.clone()) {
+        app.set_status(message.to_owned(), true);
+        return;
+    }
     if app.animation_workspace_state.video.is_some() {
         return;
     }
@@ -397,26 +402,40 @@ fn open_picker_with(
         if app.animation_workspace_state.video.is_some() {
             return;
         }
-        let job = start(app, selection, path, span, options, camera, request_host);
-        match job {
-            Ok(job) => app.animation_workspace_state.video = Some(job),
-            Err(e) => app.set_status(e, true),
+        let row = outputs::Output { path, size: options.size, profile };
+        let request = VideoRequest { selection, frames, output, options, camera };
+        if let Err(e) = start_outputs(app, request, &[row], request_host) {
+            app.set_status(e, true);
         }
     });
 }
 
-fn start(
+/// One source study, trim and camera for every output in this export.
+pub(crate) struct VideoRequest {
+    pub(crate) selection: Value,
+    pub(crate) frames: usize,
+    pub(crate) output: Option<Range<usize>>,
+    pub(crate) options: Options,
+    pub(crate) camera: solidcraft_viewport::Camera,
+}
+
+/// Run through the app's existing task and pending-host lifecycle. Each event
+/// identifies a zero-based output that was successfully published. A client
+/// may keep the receiver after the task is drained, or discard it.
+pub(crate) fn start_outputs(
     app: &mut SolveApp,
-    selection: Value,
-    path: String,
-    span: ExportSpan,
-    options: Options,
-    camera: solidcraft_viewport::Camera,
+    request: VideoRequest,
+    rows: &[outputs::Output],
     request_host: impl FnOnce(&mut SolveApp) -> std::result::Result<VideoHost, &'static str>,
-) -> Result<Task> {
-    let frames = span.output_frames();
-    validate(Path::new(&path), options.size, frames)?;
-    solidcraft_engine::io::vfs::check(&path).map_err(|e| e.to_string())?;
+) -> Result<mpsc::Receiver<usize>> {
+    if app.animation_workspace_state.video.is_some() {
+        return Err("Video export already active.".into());
+    }
+    let VideoRequest { selection, frames, output, options, camera } = request;
+    let span = ExportSpan::new(frames, output)?;
+    let per_output = span.output_frames();
+    let prepared = outputs::preflight(rows, per_output, &options)?;
+    let total = per_output.checked_mul(prepared.len()).ok_or("Video frame count overflow.")?;
     let shared = match request_host(app) {
         Ok(host) => Some(host),
         Err("render.gpu_path_preparing") => {
@@ -438,19 +457,48 @@ fn start(
     let control = Arc::new(JobControl::default());
     let worker = control.clone();
     let (tx, rx) = mpsc::channel();
+    let (published, receipts) = mpsc::channel();
     solidcraft_engine::kernel::kernel_thread("penumbra-video")
         .spawn(move || {
             let outcome = solidcraft_engine::io::vfs::scoped(scope, || {
                 worker.wait_at_boundary()?;
                 let host = shared.map_or_else(|| await_video_host(&receiver, &worker), Ok)?;
                 source.register_render_job_host(host).map_err(|e| e.to_string())?;
-                encode(&mut source, &selection, Path::new(&path), span, &options, camera, &worker)?;
-                Ok(path)
+                // Check profile compatibility before publishing any file. A preset
+                // can modify its scratch document, so give each row a fresh copy.
+                if prepared.len() > 1 {
+                    for (_, opts, profile) in &prepared {
+                        worker.wait_at_boundary()?;
+                        let request = plan(&mut source.scratch(), opts, camera, *profile)?;
+                        let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|e| e.to_string())?;
+                        setup.validate().map_err(|e| e.to_string())?;
+                        if let Some(study) =
+                            source.animation_study(&selection).map_err(|e| e.to_string())?.filter(|s| !s.light_muted && !s.light_keys.is_empty())
+                        {
+                            let base = serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| e.to_string())?;
+                            frame_lighting(&base, study.light_keys[0])?;
+                        }
+                    }
+                }
+                let mut last = None;
+                for (index, (path, opts, _)) in prepared.into_iter().enumerate() {
+                    worker.begin_output(index * per_output);
+                    worker.wait_at_boundary()?;
+                    if total == per_output {
+                        encode(&mut source, &selection, Path::new(&path), span, &opts, camera, &worker)?;
+                    } else {
+                        encode(&mut source.scratch(), &selection, Path::new(&path), span, &opts, camera, &worker)?;
+                    }
+                    let _ = published.send(index);
+                    last = Some(path);
+                }
+                last.ok_or_else(|| "Video export has no outputs.".to_owned())
             });
             let _ = tx.send(outcome);
         })
         .map_err(|e| e.to_string())?;
-    Ok(Task { control, total: frames, rx, pending_host })
+    app.animation_workspace_state.video = Some(Task { control, total, rx, pending_host });
+    Ok(receipts)
 }
 
 fn await_video_host(receiver: &mpsc::Receiver<Result<VideoHost>>, worker: &JobControl) -> Result<VideoHost> {
@@ -1692,6 +1740,150 @@ mod tests {
         }
     }
 
+    #[test]
+    fn video_outputs_keep_total_progress_across_row_boundaries() {
+        let control = JobControl::default();
+        for row in 0..3 {
+            control.begin_output(row * 4);
+            let fresh = progress(&control, 12);
+            assert_eq!(fresh.done, row * 4);
+            assert!(fresh.remaining.is_none() && !fresh.encoding);
+            for frame in 0..4 {
+                control.complete_frame(frame, 0.1);
+                let current = progress(&control, 12);
+                assert_eq!(current.done, row * 4 + frame + 1);
+                assert_eq!(current.fraction, current.done as f32 / 12.);
+            }
+            control.record(|s| s.encoding = true);
+        }
+    }
+
+    #[test]
+    fn video_outputs_reject_late_path_collision_before_requesting_a_host() {
+        let mut h = crate::scenario::Harness::new();
+        let (_, selection, camera, options) = swinging_studio_fixture();
+        let folder = Workspace::new(&std::env::temp_dir()).unwrap();
+        let path = folder.0.join("movie.mp4").to_string_lossy().into_owned();
+        let row = || outputs::Output { path: path.clone(), size: options.size, profile: VideoProfile::SceneMp4 };
+        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options: options.clone(), camera };
+        assert!(start_outputs(&mut h.app, request, &[row(), row()], |_| panic!("unexpected host")).is_err());
+        assert!(h.app.animation_workspace_state.video.is_none());
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    #[ignore = "native Penumbra, cancellation and three FFmpeg profiles"]
+    fn native_video_series_rejects_bad_coverage_then_cancels_and_retries_in_order() {
+        let (mut source, motion, camera, mut options) = swinging_studio_fixture();
+        let id = source.doc.assembly.studies[0].id;
+        command(&mut source, "motion.study", &json!({"study":id,"markers":[{"step":5,"name":"Swing","caption_duration":3}]})).unwrap();
+        let mut job = json!({"method":"gpu_path","options":{"samples":37,"linear_exr":true}});
+        command(&mut source, "render.settings.set", &json!({"name":"Hero","set":{"mode":"final","camera":camera,"job":job}})).unwrap();
+        job["options"]["backdrop"] = json!({"mode":"radial","first_srgb":[230,220,200],"second_srgb":[25,35,45],"center":[0.4,0.3],"radius":0.8});
+        command(&mut source, "render.settings.set", &json!({"name":"Baked","set":{"mode":"final","camera":camera,"job":job}})).unwrap();
+        options.shot = Some("Hero".into());
+        options.environment = None;
+        let mut h = crate::scenario::Harness::new();
+        h.app.session = source;
+        let document = h.app.session.doc.clone();
+        let revision = h.app.session.revision;
+        let temp = Workspace::new(&std::env::temp_dir()).unwrap();
+        let evidence = std::env::var_os("SOLIDCRAFT_VIDEO_SERIES_EVIDENCE").map(PathBuf::from);
+        let root = evidence.as_deref().unwrap_or(&temp.0);
+        let cases = [
+            ("hero.mp4", (160, 90), VideoProfile::SceneMp4),
+            ("vertical.webm", (90, 160), VideoProfile::CoverageWebm),
+            ("square.mov", (108, 108), VideoProfile::CoverageMov),
+        ];
+        for name in ["rejected", "cancelled", "batch", "baseline"] {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let rows = cases.map(|(file, size, profile)| outputs::Output { path: folder.join(file).to_string_lossy().into_owned(), size, profile });
+            let groups = if name == "baseline" { 1 } else { rows.len() };
+            for group in rows.chunks(groups) {
+                let mut opts = options.clone();
+                if name == "rejected" {
+                    opts.shot = Some("Baked".into());
+                }
+                let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera };
+                let receipts = start_outputs(&mut h.app, request, group, crate::render_workspace::request_animation_video_host).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(240);
+                let first_file = || {
+                    let path = Path::new(&group[0].path);
+                    let metadata = std::fs::metadata(path).unwrap();
+                    #[cfg(unix)]
+                    let ino = std::os::unix::fs::MetadataExt::ino(&metadata);
+                    #[cfg(not(unix))]
+                    let ino = 0u64;
+                    (std::fs::read(path).unwrap(), metadata.modified().unwrap(), ino)
+                };
+                let mut before_cancel = None;
+                let mut done = 0;
+                let mut published = Vec::new();
+                loop {
+                    crate::render_workspace::sync_backend(&mut h.app);
+                    poll_host(&mut h.app, &h.ctx);
+                    let task = h.app.animation_workspace_state.video.as_ref().unwrap();
+                    let progress = task.progress();
+                    assert_eq!(progress.total, group.len() * 4);
+                    assert!(progress.done >= done);
+                    done = progress.done;
+                    published.extend(receipts.try_iter());
+                    if name == "cancelled" && before_cancel.is_none() && published == [0] && (5..=8).contains(&done) {
+                        task.set_paused(true);
+                        if task.progress().paused {
+                            assert!(task.control.encoder.lock().unwrap().is_some());
+                            before_cancel = Some(first_file());
+                            task.cancel();
+                        }
+                    }
+                    if let Some(result) = task.poll() {
+                        published.extend(receipts.try_iter());
+                        match name {
+                            "rejected" => {
+                                assert!(result.unwrap_err().contains("backdrop"));
+                                assert!(published.is_empty());
+                            }
+                            "cancelled" => {
+                                assert!(result.unwrap_err().contains("cancelled"));
+                                let original = before_cancel.as_ref().unwrap();
+                                assert_eq!(original, &first_file());
+                                assert!(task.control.encoder.lock().unwrap().is_none());
+                                assert_eq!(published, [0]);
+                            }
+                            _ => {
+                                assert_eq!(result.unwrap(), group.last().unwrap().path);
+                                assert_eq!(task.progress().done, group.len() * 4);
+                                assert_eq!(published, (0..group.len()).collect::<Vec<_>>());
+                            }
+                        }
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                h.app.animation_workspace_state.video = None;
+                for (i, row) in group.iter().enumerate() {
+                    let expected = name != "rejected" && (name != "cancelled" || i == 0);
+                    assert_eq!(Path::new(&row.path).is_file(), expected);
+                }
+                assert_eq!(h.app.session.revision, revision);
+                assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+            }
+            let count = match name {
+                "rejected" => 0,
+                "cancelled" => 1,
+                _ => 3,
+            };
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), count);
+            if evidence.is_none() {
+                for (file, _, _) in cases.iter().take(count) {
+                    std::fs::remove_file(folder.join(file)).unwrap();
+                }
+                std::fs::remove_dir(&folder).unwrap();
+            }
+        }
+    }
     #[test]
     #[ignore = "native profile picker, Penumbra motion and FFmpeg integration"]
     fn native_profile_picker_exports_one_saved_hinge_range_in_all_three_formats() {
