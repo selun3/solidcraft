@@ -1226,6 +1226,60 @@ fn ribbon_navigation_reuses_inspector_and_preserves_exact_unsaved_intent() {
 }
 
 #[test]
+fn output_strip_translated_choices_fit_after_live_controls() {
+    // At 900×560 the Spanish toolbar can have less than 400 points
+    // left for resolution, format and quality after the live status.
+    fn draw(h: &mut Harness, width: f32, events: Vec<egui::Event>) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 500.0, 560.0));
+        let strip = egui::Rect::from_min_size(egui::pos2(490.0, 40.0), egui::vec2(width, ui_kit::StageBar::HEIGHT));
+        crate::scenario::clear_handles();
+        let mut output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() }, |ui| {
+            let _ = ui_kit::StageBar::row(ui, strip, true, |ui| {
+                stage_tools(&mut h.app, ui);
+            });
+        });
+        output.textures_delta.clear();
+    }
+    for language in ["es", "de", "fr"] {
+        let mut h = fixture();
+        h.app.preferences.language = language.into();
+        let _language = solidcraft_ui_text::scope(language);
+        let doc = h.app.session.doc.clone();
+        let rect = |name| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name} in {language}"));
+        // Use the wide groups as the reference rather than the implementation's width estimate.
+        let groups = || {
+            let f = rect("render:format-png").union(rect("render:format-denoise-mask"));
+            let q = rect("render:quality:draft").union(rect("render:quality:custom"));
+            [f, q]
+        };
+        for _ in 0..2 {
+            draw(&mut h, 920.0, vec![]);
+        }
+        let [format, quality] = groups();
+        assert!(rect("render:stage:size").right() < format.left() && format.right() < quality.left());
+        assert!(quality.right() < rect("render:stage:check").left());
+        for _ in 0..2 {
+            draw(&mut h, 400.0, vec![]);
+        }
+        let size = rect("render:stage:size");
+        let check = rect("render:stage:check");
+        assert!(size.right() < check.left() && check.right() <= 890.0, "{language} {size:?} {check:?}");
+        // The entire gap between the two persistent controls is the compact trigger, apart from spacing.
+        let pos = egui::pos2((size.right() + check.left()) * 0.5, size.center().y);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            draw(&mut h, 400.0, vec![egui::Event::PointerMoved(pos), button]);
+        }
+        draw(&mut h, 400.0, vec![]);
+        draw(&mut h, 400.0, vec![]);
+        let [f, q] = groups();
+        assert!(f.bottom() < q.top() && f.right().max(q.right()) <= 900.0, "{language} {f:?} {q:?}");
+        assert!(f.width() + 1.0 >= format.width() && q.width() + 1.0 >= quality.width(), "{language} {f:?} {q:?}");
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    }
+}
+
+#[test]
 fn render_stage_bar_keeps_actions_and_personal_preferences_in_both_layouts() {
     assert!(crate::workspace::panels("RENDER").is_empty());
     for layout in [crate::ui_kit::LayoutMode::Docked, crate::ui_kit::LayoutMode::Floating] {

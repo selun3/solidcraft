@@ -1168,9 +1168,13 @@ fn quality_hover(app: &SolveApp) -> String {
     })
 }
 
+fn quality_labels(app: &SolveApp) -> [&'static str; 4] {
+    ["render.quality_draft", "render.quality_balanced", "render.quality_high", "render.quality_custom"].map(|key| app.tr_by_id(key))
+}
+
 pub(super) fn quality_choices(app: &mut SolveApp, ui: &mut egui::Ui) {
     prepare_quality_choices(app);
-    let labels = ["render.quality_draft", "render.quality_balanced", "render.quality_high", "render.quality_custom"].map(|key| app.tr_by_id(key));
+    let labels = quality_labels(app);
     let mut quality = quality_selection(app);
     let choice = ui.scope(|ui| {
         ui_kit::segmented(
@@ -1387,14 +1391,73 @@ pub(super) fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     });
     crate::scenario::publish_target("render:stage:size", dropdown.rect);
-    studio::format_choices(app, ui);
-    quality_choices(app, ui);
     let summary = check_summary(app);
+    let check_width = ui_kit::ContentWidth::button(ui, &summary);
+    stage_output_choices(app, ui, check_width);
     let response = ui_kit::button(ui, &summary, ui_kit::Button::Normal).backing_on_hover_text(tr!(app, "render.output_check_help"));
     crate::scenario::publish_target("render:stage:check", response.rect);
     if response.clicked() {
         let _ = app.run("view.render_select", json!({"kind":"check"}));
     }
+}
+
+// Intrinsic text segments with availability reasons cannot collapse to the
+// generic dropdown. Measure both groups together, before either claims space.
+fn stage_output_widths(app: &SolveApp, ui: &egui::Ui) -> [f32; 2] {
+    let t = solidcraft_theme::Tokens::get();
+    let width = |labels: &[&str]| {
+        labels
+            .iter()
+            .map(|label| {
+                let text = solidcraft_ui_text::tr_label(label);
+                ui.painter().layout_no_wrap(text.into(), ui_kit::type_face::semibold(t.font_label), t.text).size().x.ceil() + t.space_16
+            })
+            .sum::<f32>()
+    };
+    [width(&["PNG", "EXR", tr!(app, "render.denoise_format_mask")]), width(&quality_labels(app))]
+}
+
+// Both compact triggers use the kit's proportional label and arrow. Also
+// leave room for the divider and the gaps on either side of it.
+pub(super) fn stage_output_reserve(app: &SolveApp, ui: &egui::Ui) -> f32 {
+    let t = solidcraft_theme::Tokens::get();
+    let (size, _) = super::output_summary(app);
+    let controls: f32 = [size.as_str(), tr!(app, "render.stage_output")]
+        .iter()
+        .map(|label| {
+            ui.painter().layout_no_wrap((*label).into(), egui::FontId::proportional(t.font_label), t.text).size().x.ceil() + t.space_24 + t.space_8
+        })
+        .sum();
+    controls + ui_kit::ContentWidth::button(ui, &check_summary(app)) + 4.0 * ui.spacing().item_spacing.x + t.space_2
+}
+
+fn stage_output_choices(app: &mut SolveApp, ui: &mut egui::Ui, check_width: f32) {
+    let t = solidcraft_theme::Tokens::get();
+    let [format, quality] = stage_output_widths(app, ui);
+    // Leave the existing Check action on the bar in both layouts.
+    let room = ui.available_width() - check_width - ui.spacing().item_spacing.x;
+    let id = "render_stage_output_choices";
+    // A live progress update must not close a menu under the pointer.
+    if format + quality + ui.spacing().item_spacing.x + t.space_2 <= room && !ui_kit::dropdown_is_open(ui, id) {
+        studio::format_choices(app, ui);
+        quality_choices(app, ui);
+        return;
+    }
+    prepare_quality_choices(app);
+    let selected = quality_labels(app)[quality_selection(app)];
+    let summary = format!("{} · {selected}", studio::export_format_label(app));
+    let full = ui.painter().layout_no_wrap(summary.clone(), egui::FontId::proportional(t.font_label), t.text).size().x;
+    let label = if full + t.space_24 + t.space_8 <= room { summary.as_str() } else { tr!(app, "render.stage_output") };
+    let menu = ui_kit::compact_dropdown_menu(ui, id, label, |ui| {
+        ui.set_width(format.max(quality) + t.space_8);
+        ui.strong(tr!(app, "render.output_format"));
+        studio::format_choices(app, ui);
+        ui.separator();
+        ui.strong(tr!(app, "render.output_quality"));
+        quality_choices(app, ui);
+    });
+    crate::scenario::publish_target("render:stage:output-choices", menu.rect);
+    menu.backing_on_hover_text(summary);
 }
 
 struct CheckLine {
