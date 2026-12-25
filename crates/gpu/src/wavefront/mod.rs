@@ -865,6 +865,12 @@ struct Executor {
     brush: Vec<BrushedAppearance>,
 }
 
+impl Executor {
+    fn rt_plan(&self, scene: &ProductScene, triangles: u64) -> core::RtPlan {
+        core::RtPlan::for_scene(&self.gpu, scene, triangles, self.caustic.is_some())
+    }
+}
+
 fn glass_has_straight_shadow(scene: &ProductScene) -> bool {
     scene.meshes.iter().any(|b| {
         b.transmission.is_some_and(|t| t.shadow_transmission()) || b.faces.iter().any(|f| f.transmission.is_some_and(|t| t.shadow_transmission()))
@@ -2624,7 +2630,7 @@ impl ImageExecutor for Executor {
             + texture_bytes
             + hdr_bytes
             + proposal_bytes
-            + self.gpu.rt_reserve_bytes(triangles)
+            + self.rt_plan(scene, triangles).reserve()
             + self.gpu.threaded_reserve_bytes(triangles)
             + self.gpu.timestamp_reserve_bytes()
             + self.gpu.sparse_tail_reserve_bytes();
@@ -2727,12 +2733,13 @@ impl ImageExecutor for Executor {
             .transpose()?
             .flatten();
         let hdr = request.environment.as_deref().map(|source| hdr_environment::pack(source, &cancel)).transpose()?;
+        let rt_plan = self.rt_plan(&scene, limits.triangle_count());
         drop(scene);
         cancel.check()?;
         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
         let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
         let adaptive = self.caustic.as_ref().and_then(|f| f.adaptive());
-        let run = Run::new(
+        let run = Run::new_with_cancel(
             self.gpu.clone(),
             camera,
             lights,
@@ -2745,6 +2752,8 @@ impl ImageExecutor for Executor {
             adaptive,
             o.aging.active(),
             hdr,
+            rt_plan,
+            None,
         )
         .map_err(core_setup_error)?;
         cancel.check()?;

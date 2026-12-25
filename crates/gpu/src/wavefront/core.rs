@@ -548,8 +548,9 @@ mod rt_bounds;
 mod rt_host;
 #[path = "rt_shader.rs"]
 mod rt_shader;
-pub use rt_host::enable_experimental_rt;
 use pipeline_cache::{PipelineCache, Pipelines};
+pub(super) use rt_host::Plan as RtPlan;
+pub use rt_host::enable_experimental_rt;
 #[path = "atlas_delta.rs"]
 mod atlas_delta;
 #[path = "scanline_atlas.rs"]
@@ -578,6 +579,7 @@ pub(super) struct Device {
     scanline_geometry: Option<ScanlineGeometry>,
     tiled_final: bool,
     threaded_bvh: bool,
+    rt_leaves: bool,
     sparse_tail: bool,
     threaded_conversions: AtomicU64,
     device: wgpu::Device,
@@ -600,6 +602,7 @@ impl Device {
             sparse_tail: self.sparse_tail,
             tiled_final: self.tiled_final,
             threaded_bvh: self.threaded_bvh,
+            rt_leaves: self.rt_leaves,
             importance_lights: self.importance_lights,
             occlusion_hint: self.occlusion_hint,
             light_tree: self.light_tree,
@@ -731,6 +734,7 @@ impl Device {
             threaded_conversions: AtomicU64::new(0),
             sparse_tail,
             tiled_final,
+            rt_leaves: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES").is_some_and(|v| v == "1"),
             threaded_bvh: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").is_some_and(|v| v == "1"),
             importance_lights: false,
             occlusion_hint: false,
@@ -757,9 +761,6 @@ impl Device {
     }
     pub(super) fn sparse_tail_reserve_bytes(&self) -> u64 {
         if self.sparse_tail { sparse_tail::RESERVE_BYTES } else { 0 }
-    }
-    pub(super) fn rt_reserve_bytes(&self, triangles: u64) -> u64 {
-        rt_host::reserve(self, triangles)
     }
     pub(super) fn timestamp_reserve_bytes(&self) -> u64 {
         if self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) { gpu_timestamps::RESERVE_BYTES } else { 0 }
@@ -1223,7 +1224,22 @@ impl Run {
         aging: bool,
         hdr_data: Option<Vec<u8>>,
     ) -> Result<Self> {
-        Self::new_with_cancel(gpu, camera, light_data, caustic_data, geometry, pixels, depth, layout, texture_data, adaptive, aging, hdr_data, None)
+        Self::new_with_cancel(
+            gpu,
+            camera,
+            light_data,
+            caustic_data,
+            geometry,
+            pixels,
+            depth,
+            layout,
+            texture_data,
+            adaptive,
+            aging,
+            hdr_data,
+            RtPlan::Disabled,
+            None,
+        )
     }
 
     pub(super) fn new_with_cancel(
@@ -1239,6 +1255,7 @@ impl Run {
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
+        rt_plan: RtPlan,
         cancel: Option<&super::CancelToken>,
     ) -> Result<Self> {
         let check = |stage: &'static str| -> Result<()> {
@@ -1459,26 +1476,16 @@ impl Run {
         // Retention is diagnostic-only; a cache hit requires exact generated
         // shader source and layout, on this same healthy Device.
         let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
-        let leaves = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES").is_some_and(|v| v == "1");
         check("route")?;
-        let rt = if !rt_host::enabled(&gpu) {
-            None
-        } else if threaded_active || caustic_data.is_some() || adaptive.is_some() {
-            rt_host::fallback(&"incompatible traversal or fixture");
-            None
-        } else if leaves && !traversal_specialization::rt_leaf_camera_eligible(&camera) {
-            rt_host::fallback(&"leaf queries require a camera without optical volumes");
-            None
-        } else if !leaves && !traversal_specialization::rt_camera_eligible(&camera) {
-            rt_host::fallback(&"requires optical mesh volumes and a known camera layout");
-            None
-        } else {
+        let rt = if let Some(leaves) = rt_plan.route(triangle_count, &camera) {
             let attempt = rt_host::prepare(&gpu, &geo, leaves.then_some(node.as_slice()), &source, binding_count, retain, check);
             resolve_rt_setup(attempt, cancel, |error| {
                 gpu.ensure_available()?;
                 rt_host::fallback(error);
                 Ok(())
             })?
+        } else {
+            None
         };
         let source = rt.as_ref().map_or(source.as_ref(), |p| p.source.as_str());
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);

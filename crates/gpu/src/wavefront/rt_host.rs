@@ -106,14 +106,85 @@ pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Fea
     }
 }
 
-pub(super) fn enabled(gpu: &Device) -> bool {
+fn enabled(gpu: &Device) -> bool {
     gpu.tiled_final && gpu.device.features().contains(w::Features::EXPERIMENTAL_RAY_QUERY)
 }
 
-pub(super) fn reserve(gpu: &Device, triangles: u64) -> u64 {
-    // Estimate for packed vertices, upload, build scratch and both ASes.
-    // The backend owns their actual allocation sizes.
-    if enabled(gpu) { (2 << 20) + 256 * triangles.min(u64::from(MAX_TRIANGLES)) } else { 0 }
+const LEAF_CAMERA: &str = "leaf queries require a camera without optical volumes";
+const MESH_CAMERA: &str = "requires optical mesh volumes and a known camera layout";
+
+// Admission and setup use the same immutable device policy and source scene.
+// Recovery can discard triangles or turn every volume into a sheet. The
+// packed camera may veto a reservation, never upgrade an unbudgeted run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Plan {
+    Disabled,
+    Skip(&'static str),
+    Candidate { leaves: bool, bound: u64 },
+}
+
+impl Plan {
+    pub(in super::super) fn for_scene(gpu: &Device, scene: &solidcraft_render::ProductScene, triangles: u64, fixture: bool) -> Self {
+        if !enabled(gpu) {
+            return Self::Disabled;
+        }
+        let optics = scene.meshes.iter().filter(|body| body.transmission.is_some()).map(|body| body.mesh.triangle_count());
+        Self::select(
+            gpu.rt_leaves,
+            gpu.recovers_scene(),
+            gpu.threaded_bvh || fixture,
+            triangles,
+            gpu.device.limits().max_blas_primitive_count,
+            optics,
+        )
+    }
+
+    fn select(leaves: bool, recover: bool, incompatible: bool, triangles: u64, limit: u32, optics: impl Iterator<Item = usize>) -> Self {
+        if incompatible {
+            return Self::Skip("incompatible traversal or fixture");
+        }
+        let cap = if leaves { MAX_TRIANGLES } else { MAX_TRIANGLES.min(limit / 3) };
+        if triangles == 0 || (!recover && triangles > u64::from(cap)) {
+            return Self::Skip("unsupported RT triangle count");
+        }
+        let mut mesh = false;
+        for faces in optics {
+            if leaves && !recover {
+                return Self::Skip(LEAF_CAMERA);
+            }
+            if (13..=super::super::closed_mesh::AUDIT_MAX_FACES).contains(&faces) {
+                mesh = true;
+            } else if !recover {
+                return Self::Skip(MESH_CAMERA);
+            }
+        }
+        if !leaves && !mesh {
+            return Self::Skip(MESH_CAMERA);
+        }
+        Self::Candidate { leaves, bound: triangles.min(u64::from(cap)) }
+    }
+
+    pub(in super::super) fn reserve(self) -> u64 {
+        // Packed vertices, upload, build scratch and both acceleration structures.
+        match self {
+            Self::Candidate { bound, .. } => (2 << 20) + 256 * bound,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn route(self, packed: usize, camera: &[u8]) -> Option<bool> {
+        use super::traversal_specialization::{rt_camera_eligible, rt_leaf_camera_eligible};
+        let reason = match self {
+            Self::Disabled => return None,
+            Self::Skip(reason) => reason,
+            Self::Candidate { bound, .. } if packed == 0 || packed as u64 > bound => "unsupported RT triangle count",
+            Self::Candidate { leaves: true, .. } if !rt_leaf_camera_eligible(camera) => LEAF_CAMERA,
+            Self::Candidate { leaves: false, .. } if !rt_camera_eligible(camera) => MESH_CAMERA,
+            Self::Candidate { leaves, .. } => return Some(leaves),
+        };
+        fallback(&reason);
+        None
+    }
 }
 
 fn vertices(geometry: &[u8], limit: u32) -> Result<Vec<u8>> {
@@ -335,6 +406,46 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_admission_never_charges_or_upgrades_a_known_fallback() {
+        let camera = [0; 8256]; // packed opaque camera
+        for plan in [
+            Plan::Disabled,
+            Plan::select(false, false, false, 98_304, u32::MAX, [].into_iter()),
+            Plan::select(true, false, false, 1722, u32::MAX, [1722].into_iter()),
+            Plan::select(true, true, true, 98_304, u32::MAX, [].into_iter()),
+            Plan::select(false, false, false, 48, u32::MAX, [12, 36].into_iter()),
+            Plan::select(false, true, false, 12, u32::MAX, [12].into_iter()),
+            Plan::select(false, false, false, 36, 107, [36].into_iter()),
+            Plan::select(true, false, false, u64::from(MAX_TRIANGLES) + 1, u32::MAX, [].into_iter()),
+        ] {
+            assert_eq!(plan.reserve(), 0);
+            assert_eq!(plan.route(1, &camera), None);
+        }
+    }
+
+    #[test]
+    fn rt_admission_covers_every_accepted_packed_triangle() {
+        let mut camera = [0; 8256];
+        let leaves = Plan::select(true, false, false, 98_304, u32::MAX, [].into_iter());
+        assert_eq!(leaves.reserve(), 27_262_976);
+        assert_eq!(leaves.route(98_304, &camera), Some(true));
+        assert_eq!(leaves.route(98_305, &camera), None);
+        // Desktop recovery can drop invalid triangles and all optical volumes.
+        let recovered = Plan::select(true, true, false, u64::MAX, u32::MAX, [1722].into_iter());
+        assert_eq!(recovered.reserve(), (2 << 20) + 256 * u64::from(MAX_TRIANGLES));
+        assert_eq!(recovered.route(1722, &camera), Some(true));
+        let shells = Plan::select(false, true, false, 1734, 3 * 1722, [12, 1722].into_iter());
+        assert_eq!(shells.reserve(), 2_537_984);
+        assert_eq!(shells.route(1722, &camera), None);
+        camera[128] = 1;
+        camera[136] = 1;
+        assert_eq!(recovered.route(1722, &camera), None);
+        assert_eq!(shells.route(1722, &camera), Some(false));
+        assert_eq!(shells.route(1723, &camera), None);
+        assert_eq!(shells.route(1722, &camera[..8255]), None);
+    }
 
     #[test]
     fn rt_dedicated_request_leaves_the_selected_handle_unused_on_error() {

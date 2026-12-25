@@ -342,6 +342,7 @@ fn prepare_run(
         None,
         options.aging.active(),
         request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
+        executor.rt_plan(scene, limits.triangle_count()),
         Some(cancel),
     )
     .map_err(run_setup_error)?;
