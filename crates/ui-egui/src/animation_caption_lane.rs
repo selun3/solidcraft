@@ -200,11 +200,12 @@ mod tests {
         let axis = TimeAxis { last: 24., range: Default::default() };
         let keys = [(2.5, 0.), (4., 0.), (12., 0.)];
         let mut text = String::new();
-        let mut frame = |cursor: f64, events: Vec<Event>, modifiers: Modifiers, edit: bool| {
+        let mut frame = |cursor: f64, mut events: Vec<Event>, modifiers: Modifiers, edit: bool| {
             let mut action = None;
             let mut row = Rect::NOTHING;
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 160.));
-            let input = egui::RawInput { screen_rect: Some(screen), events, modifiers, focused: true, ..Default::default() };
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            let input = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
             let _ = ctx.run_ui(input, |ui| {
                 ui.horizontal(|ui| {
                     action = key_lane(ui, 600., axis, cursor, &[&keys], "Markers", Lane::Marker(Some(2.5), track), Some(&mut row)).or(action);
