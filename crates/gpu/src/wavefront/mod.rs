@@ -2602,7 +2602,7 @@ impl ImageExecutor for Executor {
         })?;
         let geometry_bytes = geometry_admission::retained_bytes(triangles, vertices, faces)
             .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra geometry memory estimate overflow"))?;
-        let pixel_scratch_bytes = pixels * (240 + if self.gpu.recovers_scene() { 32 } else { 0 });
+        let pixel_scratch_bytes = pixels * shadow_catcher::scratch_stride(self.gpu.recovers_scene(), o.shadow_catcher.is_some(), o.linear_exr);
         let adaptive_bytes = if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() { pixels * 5 } else { 0 };
         let optical_bytes = if self.caustic.is_some() {
             2 * (16 + 128 * 128 * 4)
@@ -2785,11 +2785,26 @@ impl ImageExecutor for Executor {
         )
         .map_err(core_setup_error)?;
         cancel.check()?;
-        Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
+        let coverage = shadow_catcher::coverage(o.shadow_catcher.is_some(), (request.width * request.height) as usize)?;
+        Ok(Box::new(Work {
+            coverage,
+            complete: false,
+            run: Some(run),
+            request,
+            options: o,
+            cancel,
+            exr: None,
+            exr_bytes: None,
+            png: None,
+            checkpoint: None,
+            preview: None,
+        }))
     }
 }
 
 struct Work {
+    coverage: Option<Vec<f32>>,
+    complete: bool,
     run: Option<Run>,
     request: ImageRequest,
     options: JobOptions,
@@ -2800,7 +2815,7 @@ struct Work {
     checkpoint: Option<(u32, PngTask)>,
     preview: Option<ImageWorkPreview>,
 }
-fn encode_png(request: &ImageRequest, options: JobOptions, linear: &[[f32; 4]], cancel: &CancelToken) -> Result<PngTask> {
+fn encode_png(request: &ImageRequest, options: JobOptions, linear: &[[f32; 4]], coverage: Option<&[f32]>, cancel: &CancelToken) -> Result<PngTask> {
     let presentation = Presentation {
         exposure_ev: options.exposure_ev,
         tone_map: options.tone_map,
@@ -2811,7 +2826,7 @@ fn encode_png(request: &ImageRequest, options: JobOptions, linear: &[[f32; 4]], 
     let mut rgba = Vec::new();
     rgba.try_reserve_exact(linear.len() * 4).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
     rgba.resize(linear.len() * 4, 0);
-    presentation.display(request.width, request.height)?.encode(linear, &mut rgba, cancel)?;
+    presentation.display(request.width, request.height)?.encode_coverage_at(linear, &mut rgba, cancel, 0, coverage)?;
     PngTask::new(request, rgba, cancel.clone())
 }
 impl ImageWork for Work {
@@ -2821,6 +2836,9 @@ impl ImageWork for Work {
 
     fn take_preview(&mut self) -> Option<ImageWorkPreview> {
         self.preview.take()
+    }
+    fn take_product_coverage(&mut self) -> Option<Vec<f32>> {
+        if self.complete && self.options.linear_exr { self.coverage.take() } else { None }
     }
     fn take_linear_exr(&mut self) -> Option<Vec<u8>> {
         self.exr_bytes.take()
@@ -2836,7 +2854,9 @@ impl ImageWork for Work {
             return Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: u64::from(sample), total: u64::from(self.options.samples) }));
         }
         if let Some(png) = &mut self.png {
-            return png.step(units);
+            let poll = png.step(units)?;
+            self.complete = matches!(&poll, TaskPoll::Complete(_));
+            return Ok(poll);
         }
         let total = u64::from(self.request.height);
         if let Some(mut exr) = self.exr.take() {
@@ -2847,7 +2867,7 @@ impl ImageWork for Work {
             }
             let (bytes, linear) = exr.finish()?;
             self.exr_bytes = Some(bytes);
-            self.png = Some(encode_png(&self.request, self.options, &linear, &self.cancel)?);
+            self.png = Some(encode_png(&self.request, self.options, &linear, self.coverage.as_deref(), &self.cancel)?);
             return Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: 0, total }));
         }
         let run = self.run.as_mut().ok_or_else(|| device_error("experimental Render v2 has no work"))?;
@@ -2858,17 +2878,17 @@ impl ImageWork for Work {
             // bounded to at most two non-final passes. The host prepays PNG
             // slots, and the renderer never writes provisional data to EXR.
             if run.sample < self.options.samples && matches!(run.sample, 3 | 12) {
-                let linear = run.snapshot().map_err(device_error)?;
-                self.checkpoint = Some((run.sample, encode_png(&self.request, self.options, &linear, &self.cancel)?));
+                let linear = run.snapshot(self.coverage.as_deref_mut()).map_err(device_error)?;
+                self.checkpoint = Some((run.sample, encode_png(&self.request, self.options, &linear, self.coverage.as_deref(), &self.cancel)?));
             }
             return Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: u64::from(run.sample), total: u64::from(self.options.samples) }));
         }
-        let linear = run.snapshot().map_err(device_error)?;
+        let linear = run.snapshot(self.coverage.as_deref_mut()).map_err(device_error)?;
         self.run.take();
         if self.options.linear_exr {
             self.exr = Some(ExrTask::new(self.request.width, self.request.height, linear, self.cancel.clone())?);
         } else {
-            self.png = Some(encode_png(&self.request, self.options, &linear, &self.cancel)?);
+            self.png = Some(encode_png(&self.request, self.options, &linear, self.coverage.as_deref(), &self.cancel)?);
         }
         Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: 0, total }))
     }

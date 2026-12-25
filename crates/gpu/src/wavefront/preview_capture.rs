@@ -124,7 +124,7 @@ fn capture_matte(
         cancel.check()?;
         run.pass().map_err(device_error)?;
     }
-    let master = run.snapshot().map_err(device_error)?;
+    let master = run.snapshot(None).map_err(device_error)?;
     cancel.check()?;
     if master.len() != pixels as usize || guide.len() != master.len() {
         return Err(invalid("matched capture produced invalid shape"));

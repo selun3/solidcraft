@@ -1037,8 +1037,35 @@ pub(super) struct Run {
 /// A 1× tile can be decoded into its final rows. Other snapshots (including
 /// the 2× reconstruction input) still need contiguous, owned samples.
 enum ReadTarget<'a> {
-    Image(&'a mut Vec<[f32; 4]>),
-    Band { rows: &'a mut [[f32; 4]], stride: usize },
+    Image(&'a mut Vec<[f32; 4]>, Option<&'a mut [f32]>),
+    Band { rows: &'a mut [[f32; 4]], stride: usize, coverage: Option<&'a mut [f32]> },
+}
+
+// Only fixed-sample opaque receiver renders reach this plane. The region
+// starts on a band row, not necessarily at x=0 on the last tile.
+fn decode_product(aux: &[u8], sample: u32, out: &mut [f32], stride: usize, x: usize, width: usize) -> bool {
+    let (records, tail) = aux.as_chunks::<16>();
+    if sample == 0
+        || !tail.is_empty()
+        || records.is_empty()
+        || width == 0
+        || x > stride
+        || width > stride - x
+        || !records.len().is_multiple_of(width)
+        || records.len() / width > out.len() / stride
+    {
+        return false;
+    }
+    for (row, dst) in records.chunks_exact(width).zip(out.chunks_exact_mut(stride)) {
+        for (record, value) in row.iter().zip(&mut dst[x..x + width]) {
+            let count = f32::from_le_bytes(record.as_chunks::<4>().0[1]);
+            if !(0.0..=sample as f32).contains(&count) || count.fract() != 0.0 {
+                return false;
+            }
+            *value = count / sample as f32;
+        }
+    }
+    true
 }
 
 fn decode_band(
@@ -1243,7 +1270,6 @@ impl Run {
             }
             irradiance.extend(budgets.iter().flat_map(|&b| f32::from(b).to_le_bytes()));
         }
-        let selected = 0;
         let source = if caustic_data.is_some() {
             std::borrow::Cow::Owned(
                 SHADER
@@ -1493,7 +1519,7 @@ impl Run {
         let queue_usage = B::STORAGE | B::COPY_DST | if occupancy { B::COPY_SRC } else { B::empty() };
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, queue_usage);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, queue_usage);
-        let film_bytes = u64::from(pixels) * if selected == 0 && !gpu.recovers_scene() { 16 } else { 32 };
+        let film_bytes = u64::from(pixels) * super::shadow_catcher::film_stride(gpu.recovers_scene(), shadow_catcher);
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
@@ -1610,7 +1636,7 @@ impl Run {
         self.gpu.ensure_available()?;
         if self.adaptive.is_some()
             || pixels == 0
-            || u64::from(pixels) * if self.gpu.recovers_scene() { 32 } else { 16 } > self.film_bytes
+            || u64::from(pixels) * self.film_stride() > self.film_bytes
             || camera.len() as u64 != self.params.size()
             || self.shadow_catcher != super::shadow_catcher::active(camera)
         {
@@ -1672,7 +1698,14 @@ impl Run {
             if let Some(t) = timing.as_deref_mut() {
                 t.previous_ready(std::time::Instant::now());
             }
-            run.decode_read(&read.buffer, read.pixels, read.sample, Some(read.region), ReadTarget::Band { rows: band, stride }, timing)?;
+            run.decode_read(
+                &read.buffer,
+                read.pixels,
+                read.sample,
+                Some(read.region),
+                ReadTarget::Band { rows: band, stride, coverage: None },
+                timing,
+            )?;
             Ok(())
         })
     }
@@ -1778,26 +1811,36 @@ impl Run {
             profile.emit();
         }
     }
-    pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
+    fn film_stride(&self) -> u64 {
+        super::shadow_catcher::film_stride(self.gpu.recovers_scene(), self.shadow_catcher)
+    }
+    pub(super) fn snapshot(&self, coverage: Option<&mut [f32]>) -> Result<Vec<[f32; 4]>> {
         let mut image = Vec::new();
-        self.snapshot_into(None, ReadTarget::Image(&mut image))?;
+        self.snapshot_into(None, ReadTarget::Image(&mut image, coverage))?;
         Ok(image)
     }
     pub(super) fn snapshot_in_tile(&self, x: u32, y: u32, width: u32, scale: u32) -> Result<Vec<[f32; 4]>> {
         let mut image = Vec::new();
-        self.snapshot_into(Some([x, y, width * scale, scale]), ReadTarget::Image(&mut image))?;
+        self.snapshot_into(Some([x, y, width * scale, scale]), ReadTarget::Image(&mut image, None))?;
         Ok(image)
     }
-    pub(super) fn snapshot_to_band(&self, x: u32, y: u32, width: u32, rows: &mut [[f32; 4]], stride: usize) -> Result<()> {
-        self.snapshot_into(Some([x, y, width, 1]), ReadTarget::Band { rows, stride })
+    pub(super) fn snapshot_to_band(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        rows: &mut [[f32; 4]],
+        stride: usize,
+        coverage: Option<&mut [f32]>,
+    ) -> Result<()> {
+        self.snapshot_into(Some([x, y, width, 1]), ReadTarget::Band { rows, stride, coverage })
     }
     fn snapshot_into(&self, region: Option<[u32; 4]>, target: ReadTarget<'_>) -> Result<()> {
         if self.sample == 0 {
             return Err("wavefront film contains no completed pass".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let image_bytes = self.pixels as usize * 16;
-        let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
+        let read_bytes = u64::from(self.pixels) * self.film_stride();
         encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, read_bytes);
         let index = self.gpu.queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..read_bytes);
@@ -1810,7 +1853,7 @@ impl Run {
         self.decode_read(&self.readback, self.pixels, self.sample, region, target, None)
     }
     pub(super) fn begin_read(&mut self, region: [u32; 4], mode: u8) -> Result<TileRead> {
-        if self.sample == 0 || self.adaptive.is_some() || self.gpu.recovers_scene() {
+        if self.sample == 0 || self.adaptive.is_some() || self.gpu.recovers_scene() || self.shadow_catcher {
             return Err("invalid deferred tile".into());
         }
         if mode == 2 {
@@ -1846,13 +1889,13 @@ impl Run {
         mut timing: Option<&mut super::batch_timing::Batch>,
     ) -> Result<()> {
         let image_bytes = pixel_count as usize * 16;
-        let read_bytes = image_bytes as u64 * if self.gpu.recovers_scene() { 2 } else { 1 };
+        let read_bytes = u64::from(pixel_count) * self.film_stride();
         let slice = buffer.slice(..read_bytes);
         let mapped = slice.get_mapped_range()?;
         let mut scratch = Vec::new();
-        let (image, mut band) = match target {
-            ReadTarget::Image(v) => (v, None),
-            ReadTarget::Band { rows, stride } => {
+        let (image, mut band, coverage) = match target {
+            ReadTarget::Image(v, coverage) => (v, None, coverage),
+            ReadTarget::Band { rows, stride, coverage } => {
                 let Some([x, _, width, 1]) = region else {
                     drop(mapped);
                     buffer.unmap();
@@ -1869,7 +1912,7 @@ impl Run {
                     buffer.unmap();
                     return Err("tile exceeds its output band".into());
                 }
-                (&mut scratch, Some((rows, stride, x, width)))
+                (&mut scratch, Some((rows, stride, x, width)), coverage)
             }
         };
         let pixels = mapped[..image_bytes].as_chunks::<16>().0;
@@ -1918,6 +1961,14 @@ impl Run {
             drop(mapped);
             buffer.unmap();
             return Err(error.into());
+        }
+        if let Some(out) = coverage {
+            let (stride, x, width) = band.as_ref().map_or((pixels.len(), 0, pixels.len()), |(_, stride, x, width)| (*stride, *x, *width));
+            if !self.shadow_catcher || !decode_product(&mapped[image_bytes..], sample, out, stride, x, width) {
+                drop(mapped);
+                buffer.unmap();
+                return Err("invalid product coverage plane".into());
+            }
         }
         if self.gpu.recovers_scene() {
             // Only inspect the existing diagnostic plane. No extra GPU
@@ -2144,6 +2195,25 @@ mod layout_tests {
 mod tiled_diagnostic_tests {
     use super::*;
     #[test]
+    fn receiver_coverage_preserves_recovery_and_fills_partial_tiles() {
+        let records = |counts: &[f32]| counts.iter().flat_map(|&p| [7.0_f32, p, 0.0, 0.0]).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let mut band = [-1.0; 6];
+        assert!(decode_product(&records(&[0., 8., 4., 16.]), 16, &mut band, 3, 0, 2));
+        assert!(decode_product(&records(&[1., 2.]), 16, &mut band, 3, 2, 1));
+        assert_eq!(band, [0., 0.5, 0.0625, 0.25, 1., 0.125]);
+        // A clipped final band reuses the allocation and the current sample count.
+        assert!(decode_product(&records(&[1., 2., 3.]), 3, &mut band, 3, 0, 3));
+        assert_eq!(&band[..3], &[1. / 3., 2. / 3., 1.]);
+        for invalid in [f32::NAN, -1., 1.5, 17.] {
+            assert!(!decode_product(&records(&[invalid]), 16, &mut band, 1, 0, 1));
+        }
+        assert!(!decode_product(&records(&[0.]), 0, &mut band, 1, 0, 1));
+        assert!(!decode_product(&records(&[0.]), 1, &mut band, 3, 3, 1));
+        assert!(!decode_product(&records(&[0.]), 1, &mut band[..2], 3, 0, 1));
+        assert!(!decode_product(&records(&[0.])[..15], 1, &mut band, 1, 0, 1));
+    }
+
+    #[test]
     fn addresses_match_nonzero_tiles_and_supersampling() {
         let p = tiled_failure_pixel(2 * 64 + 13, [256, 128, 64, 2]);
         assert!(p.contains("full-frame sample (525, 258)"));
@@ -2161,7 +2231,13 @@ fn penumbra_final_shader_variants_validate_without_a_device() {
     let catcher = super::shadow_catcher::shader(SHADER).unwrap();
     assert!(super::shadow_catcher::shader(&catcher).is_none());
     assert!(super::shadow_catcher::shader(&[SHADER, SHADER].concat()).is_none());
-    let mut variants = vec![SHADER.to_owned(), textured.clone(), catcher];
+    let counter = "film[camera.dims.x*camera.dims.y+i].y+=1.0;";
+    assert!(!SHADER.contains(counter));
+    assert_eq!(catcher.matches(counter).count(), 1);
+    assert!(catcher.contains("ray.state.z!=2u && ray.value.w>0.0"));
+    let recovered = catcher.replace("const RECOVER_OPTICAL_PATHS: bool = false;", "const RECOVER_OPTICAL_PATHS: bool = true;");
+    assert_ne!(catcher, recovered);
+    let mut variants = vec![SHADER.to_owned(), textured.clone(), catcher, recovered];
     for mode in [StudioStrata::Both, StudioStrata::Panels, StudioStrata::Split] {
         assert!(stratified_studio_shader(&[SHADER, SHADER].concat(), mode).is_none());
         for base in [SHADER, textured.as_str()] {

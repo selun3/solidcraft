@@ -110,9 +110,21 @@ impl LinearScanlineSession {
         options: JobOptions,
         plan: FilmPlan,
         cancel: &CancelToken,
-        row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
+        mut row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
     ) -> Result<()> {
-        let result = self.render_inner(scene, request, options, plan, cancel, row);
+        self.render_rows::<false>(scene, request, options, plan, cancel, |y, pixels, _| row(y, pixels))
+    }
+
+    fn render_rows<const DISPLAY: bool>(
+        &mut self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        plan: FilmPlan,
+        cancel: &CancelToken,
+        row: impl FnMut(u32, &[[f32; 4]], Option<&[f32]>) -> Result<()>,
+    ) -> Result<()> {
+        let result = self.render_inner::<DISPLAY>(scene, request, options, plan, cancel, row);
         if result.is_err() {
             self.gpu = None;
             self.layout = None;
@@ -120,20 +132,23 @@ impl LinearScanlineSession {
         result
     }
 
-    fn render_inner(
+    fn render_inner<const DISPLAY: bool>(
         &mut self,
         scene: &ProductScene,
         request: &ImageRequest,
         mut options: JobOptions,
         plan: FilmPlan,
         cancel: &CancelToken,
-        mut row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
+        mut row: impl FnMut(u32, &[[f32; 4]], Option<&[f32]>) -> Result<()>,
     ) -> Result<()> {
         let diagnostic = std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
         let start = std::time::Instant::now();
         cancel.check()?;
         if [request.width, request.height] != plan.output || options.supersampling != plan.scale {
             return Err(invalid("Penumbra film plan differs from output or supersampling request"));
+        }
+        if options.shadow_catcher.is_some() {
+            options.validate()?;
         }
         // Supersampling is addressed by the global sampled raster, not applied again to individual tiles.
         options.supersampling = 1;
@@ -178,6 +193,7 @@ impl LinearScanlineSession {
         let capacity = (width * tile_h) as usize;
         band.try_reserve_exact(capacity).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
         band.resize(capacity, [0.0; 4]);
+        let mut coverage = shadow_catcher::coverage(DISPLAY && options.shadow_catcher.is_some(), capacity)?;
 
         let preparation = prep_start.elapsed();
         let mut trace = std::time::Duration::ZERO;
@@ -206,8 +222,12 @@ impl LinearScanlineSession {
                     trace += trace_start.elapsed();
                 }
                 let read_start = std::time::Instant::now();
-                let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
-                merge_tile(plan, x, w, h, &raw, &mut band);
+                if coverage.is_some() {
+                    run.snapshot_to_band(x, y, w, &mut band, width as usize, coverage.as_deref_mut()).map_err(device_error)?;
+                } else {
+                    let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
+                    merge_tile(plan, x, w, h, &raw, &mut band);
+                }
                 if diagnostic {
                     readback += read_start.elapsed();
                 }
@@ -216,7 +236,7 @@ impl LinearScanlineSession {
             for j in 0..h {
                 cancel.check()?;
                 let start = (j * width) as usize;
-                row(y + j, &band[start..start + width as usize])?;
+                row(y + j, &band[start..start + width as usize], coverage.as_deref().map(|p| &p[start..start + width as usize]))?;
             }
             if diagnostic {
                 sink += sink_start.elapsed();
@@ -266,8 +286,8 @@ impl LinearScanlineSession {
         let mut bytes = Vec::new();
         reserve(&mut bytes, len)?;
         bytes.resize(len, 0);
-        self.render(scene, request, options, plan, cancel, |y, pixels| {
-            display.encode_at(pixels, &mut bytes, cancel, y as usize * request.width as usize)?;
+        self.render_rows::<true>(scene, request, options, plan, cancel, |y, pixels, coverage| {
+            display.encode_coverage_at(pixels, &mut bytes, cancel, y as usize * request.width as usize, coverage)?;
             cancel.check()?;
             row(y, &bytes)
         })
@@ -425,7 +445,13 @@ impl TiledExecutor {
             }
             a.encoded_limit = pixels * 8 + 65536;
             a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
-            if read_mode() == Some(2) {
+            // The base charges one tile of product coverage without EXR.
+            // Extend that to a single reusable band. With EXR the host pays
+            // for the whole output plane, including during provisional use.
+            if options.shadow_catcher.is_some() && !options.linear_exr {
+                a.pixel_scratch_bytes += u64::from(request.width - tile.width) * u64::from(tile.height) * 4;
+            }
+            if options.shadow_catcher.is_none() && read_mode() == Some(2) {
                 a.pixel_scratch_bytes += u64::from(tile.width) * u64::from(tile.height) * 32;
             }
             a.preparation_bytes += u64::from(request.width) * 16 + 4096;
@@ -438,7 +464,9 @@ impl TiledExecutor {
             }
             // Reserve a second band only if it cannot displace the selected tile plan.
             let extra = plan.scanline_band_bytes();
+            // A receiver band cannot be reused until display consumes its P values.
             let pipeline = !denoise
+                && options.shadow_catcher.is_none()
                 && overlap(plan, options.samples)
                 && a.estimated_total_bytes.saturating_add(extra) <= self.memory_limit_bytes().saturating_mul(3) / 4;
             if pipeline {
@@ -637,7 +665,12 @@ impl TiledExecutor {
         if diagnostic && empty_rgba.is_some() {
             eprintln!("PERF_ROUTE,empty_margins");
         }
+        let coverage = shadow_catcher::coverage(
+            options.shadow_catcher.is_some(),
+            if options.linear_exr { (request.width * request.height) as usize } else { band.len() },
+        )?;
         Ok(Box::new(TiledWork {
+            complete: false,
             filter,
             run: Some(run),
             studio,
@@ -662,7 +695,7 @@ impl TiledExecutor {
                 0
             },
             band,
-            output: BandOutput { rgba, exr, png, empty_rgba },
+            output: BandOutput { rgba, exr, png, empty_rgba, coverage },
             exr_bytes: None,
             png: None,
             x: 0,
@@ -781,6 +814,7 @@ type CompletedBand = (BandOutput, Vec<[f32; 4]>, std::time::Duration);
 
 #[derive(Default)]
 struct BandOutput {
+    coverage: Option<Vec<f32>>,
     empty_rgba: Option<[u8; 4]>,
     png: Option<PngTask>,
     rgba: Vec<u8>,
@@ -853,7 +887,16 @@ impl BandOutput {
         // Keep the host step and EXR stream at one row. Prepare up to
         // 32 display rows ahead, writing only disjoint output slices.
         let source = &band_pixels[i as usize * w..(i as usize + 1) * w];
-        if w >= 1920
+        if let Some(coverage) = &self.coverage {
+            let start = if self.exr.is_some() { row } else { i as usize } * w;
+            display.encode_coverage_at(
+                source,
+                &mut self.rgba[slot * w * 4..(slot + 1) * w * 4],
+                cancel_token,
+                row * w,
+                Some(&coverage[start..start + w]),
+            )?;
+        } else if w >= 1920
             && let Some(pool) = display_pool()
         {
             if i % 32 == 0 {
@@ -896,6 +939,7 @@ struct FilterState {
     row: u32,
 }
 struct TiledWork {
+    complete: bool,
     filter: Option<FilterState>,
     run: Option<Run>,
     studio: Studio,
@@ -968,8 +1012,13 @@ impl TiledWork {
             run.pass().map_err(device_error)?;
             if matches!(run.sample, 3 | 12) {
                 let request = state.request.as_ref().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional checkpoint raster"))?;
-                let raw = run.snapshot().map_err(device_error)?;
-                state.checkpoint = Some((run.sample, encode_png(request, self.options, &raw, &self.cancel)?));
+                // Provisional size is at most one tile. All rows are overwritten
+                // by the final pass after reset, including the P plane.
+                let count = (request.width * request.height) as usize;
+                let coverage = self.output.coverage.as_deref_mut().map(|p| &mut p[..count]);
+                let raw = run.snapshot(coverage).map_err(device_error)?;
+                let coverage = self.output.coverage.as_deref().map(|p| &p[..count]);
+                state.checkpoint = Some((run.sample, encode_png(request, self.options, &raw, coverage, &self.cancel)?));
             }
         }
         let last = if self.options.samples > 12 { 12 } else { 3 };
@@ -1016,6 +1065,9 @@ impl ImageWork for TiledWork {
     fn take_preview(&mut self) -> Option<ImageWorkPreview> {
         self.preview.take()
     }
+    fn take_product_coverage(&mut self) -> Option<Vec<f32>> {
+        if self.complete && self.options.linear_exr { self.output.coverage.take() } else { None }
+    }
     fn take_linear_exr(&mut self) -> Option<Vec<u8>> {
         self.exr_bytes.take()
     }
@@ -1031,7 +1083,8 @@ impl ImageWork for TiledWork {
             if let (Some(perf), Some(start)) = (&mut self.perf, start) {
                 perf.encoding += start.elapsed();
             }
-            if matches!(&result, TaskPoll::Complete(_))
+            self.complete = matches!(&result, TaskPoll::Complete(_));
+            if self.complete
                 && let Some(perf) = self.perf.take()
             {
                 perf.emit();
@@ -1138,7 +1191,9 @@ impl ImageWork for TiledWork {
             }
             self.deferred = Some(run.begin_read([self.x, self.y, w, 1], self.read_mode).map_err(device_error)?);
         } else if self.plan.scale == 1 {
-            run.snapshot_to_band(self.x, self.y, w, &mut self.band, width as usize).map_err(device_error)?;
+            let start = if self.options.linear_exr { (self.y * width) as usize } else { 0 };
+            let coverage = self.output.coverage.as_deref_mut().map(|p| &mut p[start..]);
+            run.snapshot_to_band(self.x, self.y, w, &mut self.band, width as usize, coverage).map_err(device_error)?;
         } else {
             let raw = run.snapshot_in_tile(self.x, self.y, w, self.plan.scale).map_err(device_error)?;
             merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);
@@ -1193,6 +1248,37 @@ impl ImageWork for TiledWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receiver_coverage_is_band_local_or_retained_without_changing_linear_rows() {
+        use solidcraft_render::job::linear_exr::ExrScanlineWriter;
+        let cancel = CancelToken::default();
+        let display = Presentation { transparent_background: true, ..Default::default() }.display(1, 2).unwrap();
+        let writer = || ExrScanlineWriter::new(Vec::new(), 1, 2, cancel.clone()).unwrap();
+        let mut reference = writer();
+        let linear = [[0.5, 0.5, 0.5, 1.0]];
+        for y in 0..2 {
+            reference.write_row(y, &linear).unwrap();
+        }
+        let bytes = reference.finish().unwrap();
+        for retain in [false, true] {
+            let mut out = BandOutput {
+                coverage: Some(if retain { vec![1.0, 0.5] } else { vec![1.0] }),
+                rgba: vec![0; 8],
+                exr: retain.then(writer),
+                ..Default::default()
+            };
+            out.row(&linear, 0, 0, 1, 1, display, &cancel, false).unwrap();
+            if !retain {
+                out.coverage.as_mut().unwrap()[0] = 0.5;
+            }
+            out.row(&linear, 1, 0, 1, 1, display, &cancel, false).unwrap();
+            assert_eq!(out.rgba, [156, 156, 156, 255, 137, 137, 137, 255]);
+            if let Some(exr) = out.exr {
+                assert_eq!(exr.finish().unwrap(), bytes);
+            }
+        }
+    }
+
     #[test]
     fn empty_margins_match_full_presentation_with_partial_coverage_and_nonzero_offset() {
         let cancel = CancelToken::default();
