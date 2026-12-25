@@ -172,6 +172,54 @@ fn render_workspace_scene_overview_selection_order_links_and_readiness_are_read_
 }
 
 #[test]
+fn output_check_reveals_the_temporarily_hidden_inspector_and_keeps_it_open() {
+    let mut h = fixture();
+    h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+    let resize = |h: &mut Harness, width, height| {
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.frames(5);
+    };
+    let click = |h: &mut Harness, handle: &str| {
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.frames(4);
+    };
+    resize(&mut h, 900, 560);
+    let doc = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let prefs = h.app.prefs();
+    let fit = &h.app.shell.small_window;
+    assert!(fit.hides("render-inspector"));
+    assert!(crate::scenario::rect_of("small_window:render-inspector").is_some());
+    let tools = crate::scenario::rect_of("render:stage_tools").unwrap();
+    assert!(tools.contains_rect(crate::scenario::rect_of("render:stage:check").unwrap()));
+    for _ in 0..2 {
+        click(&mut h, "render:stage:check");
+        assert_eq!(h.app.render_workspace.view.selection, super::super::RenderSelection::Check);
+        let action = crate::scenario::rect_of("render:check").expect("Check selected but its inspector is still hidden");
+        let body = super::super::test_panel(&h.app, "render-inspector").unwrap().body.unwrap();
+        assert!(crate::panel_runtime::egui_rect(body).contains(action.center()));
+    }
+    // The existing button can hide the inspector again. Only another explicit
+    // click on Check should reveal it, even with the same editor selected.
+    click(&mut h, "small_window:render-inspector");
+    assert!(h.app.shell.small_window.hides("render-inspector"));
+    assert!(crate::scenario::rect_of("render:check").is_none());
+    click(&mut h, "render:stage:check");
+    assert!(crate::scenario::rect_of("render:check").is_some());
+    resize(&mut h, 1280, 720);
+    click(&mut h, "render:stage:check");
+    assert!(crate::scenario::rect_of("render:check").is_some());
+    assert!(!h.app.shell.small_window.revealed.contains("render-inspector"));
+    resize(&mut h, 900, 560);
+    assert!(h.app.shell.small_window.hides("render-inspector"), "the reveal is temporary");
+    assert!(h.app.render_workspace.view.inspector.checked.is_none());
+    assert!(h.app.render_workspace.view.job.is_none());
+    assert_eq!(h.app.prefs(), prefs);
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+#[test]
 fn render_workspace_shot_e7_order_disabled_reasons_output_link_and_confirm_remove() {
     let mut h = fixture();
     super::super::select_image_method(&mut h.app, ImageMethod::Raster);
