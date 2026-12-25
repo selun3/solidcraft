@@ -21,8 +21,10 @@ probe = Path(sys.argv[0]).name == "probe"
 assert probe == (os.environ.get("SOLIDCRAFT_EXPERIMENTAL_RT") == "1")
 assert os.environ["PENUMBRA_BENCH_DIAGNOSTICS"] == "1"
 scene = Path(sys.argv[2]).read_text()
+assert os.environ.get("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES") == ("1" if probe and scene == "leaves" else None)
 if probe:
-    print("PERF_ROUTE,rt_query,triangles=42,pack_build_fence_us=2,setup_us=4", file=sys.stderr)
+    suffix = ",traversal=" + scene if scene in ("leaves", "triangles") else ""
+    print("PERF_ROUTE,rt_query,triangles=42,pack_build_fence_us=2,setup_us=4" + suffix, file=sys.stderr)
 png = b"\x89PNG\r\n\x1a\n" + (b"x" if probe and scene == "changed" else b"")
 Path(sys.argv[6]).write_bytes(png)
 frame = dict(executor="wavefront-v2-experimental", png_sha256=hashlib.sha256(png).hexdigest())
@@ -44,7 +46,8 @@ class Pilot(unittest.TestCase):
         self.addCleanup(lock.close)
         self.fd = lock.fileno()
         fcntl.flock(self.fd, fcntl.LOCK_EX)
-        env = patch.dict(os.environ, RT_WITNESS_EXCLUSIVE="1", SOLIDCRAFT_EXPERIMENTAL_RT="1")
+        env = patch.dict(os.environ, RT_WITNESS_EXCLUSIVE="1", SOLIDCRAFT_EXPERIMENTAL_RT="1",
+                         SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES="1")
         env.start()
         self.addCleanup(env.stop)
         self.shaders = root / "crates/gpu/src/wavefront"
@@ -55,7 +58,7 @@ class Pilot(unittest.TestCase):
             text = f"# shader: {name}\n# end of {name}\n"
             (self.shaders / name).write_text(text)
             embedded += text
-        self.args = SimpleNamespace(source=root, baseline=root/"baseline", probe=root/"probe",
+        self.args = SimpleNamespace(source=root, traversal="triangle", baseline=root/"baseline", probe=root/"probe",
                                     setup="test setup", scene=root/"scene", output=root/"out",
                                     gpu_busy=root/"load", lock_fd=[self.fd], max_busy=10,
                                     idle_timeout=0, rounds=1, timeout=5)
@@ -74,6 +77,58 @@ class Pilot(unittest.TestCase):
             self.assertEqual(result["wall_ms"][arm]["n"], 4)
         self.assertEqual(result["rt_setup_total_us"]["median"], 4)
         self.assertTrue(all(row["exact"] for row in rows))
+
+    def leaf_build(self):
+        (self.shaders / "rt_shader.rs").write_text('include_str!("rt_leaves.wgsl")')
+        leaves = "# fn rt_leaf_stack() {}\n"
+        (self.shaders / "rt_leaves.wgsl").write_text(leaves)
+        for binary in (self.args.baseline, self.args.probe):
+            binary.write_text(binary.read_text() + leaves)
+
+    def test_leaves_pilot(self):
+        self.leaf_build()
+        self.args.traversal = "leaves"
+        self.args.scene.write_text("leaves")
+        result = bench.run(self.args)
+        self.assertEqual(result["traversal"], "leaves")
+        self.assertIn("rt_leaves.wgsl", result["shader_sha256"])
+        self.assertEqual(result["wall_ms"]["B"]["n"], 4)
+        self.assertEqual(json.loads((self.args.output/"inputs.json").read_text())["traversal"], "leaves")
+
+    def test_triangle_on_leaf_capable_build(self):
+        self.leaf_build()
+        self.args.scene.write_text("triangles")
+        self.assertEqual(bench.run(self.args)["traversal"], "triangle")
+
+    def test_leaves_require_matching_checkout_and_both_binaries(self):
+        self.args.traversal = "leaves"
+        with self.assertRaisesRegex(ValueError, "rt_leaves.wgsl.*--source"):
+            bench.run(self.args)
+        self.leaf_build()
+        for binary in (self.args.baseline, self.args.probe):
+            original = binary.read_text()
+            binary.write_text(original.replace("rt_leaf_stack", "stale"))
+            with self.assertRaisesRegex(ValueError, "complete rt_leaves.wgsl.*--source"):
+                bench.run(self.args)
+            binary.write_text(original)
+        (self.shaders / "rt_leaves.wgsl").unlink()
+        with self.assertRaisesRegex(ValueError, "--source"):
+            bench.run(self.args)
+        self.assertFalse(self.args.output.exists())
+
+    def test_traversal_must_match_every_query(self):
+        legacy = "PERF_ROUTE,rt_query,triangles=42,pack_build_fence_us=2,setup_us=4"
+        leaf = legacy + ",traversal=leaves"
+        triangles = legacy + ",traversal=triangles"
+        fallback = "PERF_ROUTE,rt_fallback,unsupported"
+        for log in (legacy, triangles, leaf + "\n" + triangles, leaf + "\n" + fallback, leaf + ",extra"):
+            with self.assertRaises(RuntimeError):
+                bench.route("B", log, "leaves")
+        for log in (legacy, leaf):
+            with self.assertRaises(RuntimeError):
+                bench.route("B", log, "triangle", tagged=True)
+        with self.assertRaises(RuntimeError):
+            bench.route("A", leaf, "leaves")
 
     def test_stale_shader_rejected_before_launch(self):
         for binary in (self.args.baseline, self.args.probe):

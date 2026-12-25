@@ -51,6 +51,29 @@ python3 -B "$tools/benchmark_final.py" --baseline "$OUT/standard" \
   --output "$OUT/comparison" --gpu-busy "$GPU_BUSY" --lock-fd "$LOCK_FD"
 ~~~
 
+The default `--traversal triangle` keeps the triangle probe. To measure
+AABB leaf queries instead, use an opaque scene and a checkout whose
+`crates/gpu/src/wavefront/rt_shader.rs` includes `rt_leaves.wgsl`.
+Set LEAF_SOURCE to that checkout and LEAF_OUT to the output of the build
+step above with `--source "$LEAF_SOURCE"`. Both binaries must come from
+the same build. The harness can live in another checkout.
+
+~~~bash
+python3 -B "$tools/benchmark_final.py" --source "$LEAF_SOURCE" --traversal leaves \
+  --baseline "$LEAF_OUT/standard" --probe "$LEAF_OUT/probe" \
+  --scene "$SCENE" --setup "$SHOT" --output "$LEAF_OUT/comparison" \
+  --gpu-busy "$GPU_BUSY" --lock-fd "$LOCK_FD"
+~~~
+
+The baseline uses ordinary traversal. Only probe B receives the RT flag,
+and only a leaf run sets `SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES=1`. Leaf-capable
+builds must report `traversal=leaves` or `traversal=triangles` as requested
+on every RT setup line. Older triangle-only builds use the original untagged
+diagnostic. Missing shaders stop the run before launch. A setup fallback
+stops measurement and leaves the CLI log in the comparison directory.
+The requested traversal is recorded in `inputs.json` and `summary.json`.
+A successful leaf setup still permits per-ray retries on the ordinary BVH.
+
 The first run of each arm has a fresh profile. Driver caches outside the
 profile may already be populated. Include those first runs separately.
 Each subsequent round uses ABBA followed by BAAB. Wall time includes process
