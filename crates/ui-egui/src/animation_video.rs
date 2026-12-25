@@ -623,6 +623,14 @@ fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraf
     }
     setup.job = Some(RenderJob::GpuPath { options: job, transparent_background: coverage });
     if let Some(environment) = options.environment.as_deref() {
+        // This is the worker's private scratch session. The source shot
+        // has already been copied. Make room only here, retaining resources.
+        // Never patch an existing name: omitted fields could leak into the video.
+        if s.doc.render.setups.len() == solidcraft_engine::doc::render_settings::MAX_RENDER_SETUPS {
+            let slot = s.doc.render.setups.keys().next().ok_or("Missing scratch shot.")?;
+            let remove = json!({"name":slot,"expected_revision":s.revision});
+            command(s, "render.shot.remove", &remove)?;
+        }
         let name = (0..=s.doc.render.setups.len())
             .map(|i| format!("Animation export {i}"))
             .find(|name| !s.doc.render.setups.contains_key(name))
@@ -1425,6 +1433,36 @@ mod tests {
         (source, json!({"study":"Swing"}), camera, options)
     }
 
+    fn fill_shots(source: &mut solidcraft_engine::Session, limit: usize) {
+        for i in source.doc.render.setups.len()..limit {
+            let name = format!("Animation export {i}");
+            let job = json!({"method":"gpu_path","options":{"samples":37,"clamp_indirect":8.0}});
+            command(source, "render.settings.set", &json!({"name":name,"set":{"mode":"final","job":job}})).unwrap();
+        }
+        assert_eq!(source.doc.render.setups.len(), limit);
+    }
+
+    #[test]
+    fn video_studio_at_shot_limit_matches_a_spare_slot_without_editing_the_original() {
+        use solidcraft_engine::doc::render_settings::MAX_RENDER_SETUPS;
+        let (mut source, _, camera, mut options) = swinging_studio_fixture();
+        fill_shots(&mut source, MAX_RENDER_SETUPS - 1);
+        let reference = |s: &solidcraft_engine::Session, opts: &Options| plan(&mut s.scratch(), opts, camera, VideoProfile::SceneMp4).unwrap();
+        let from_view = reference(&source, &options);
+        options.shot = Some("Animation export 0".into());
+        let from_shot = reference(&source, &options);
+        assert_ne!(from_view["settings"]["job"]["options"]["clamp_indirect"], from_shot["settings"]["job"]["options"]["clamp_indirect"]);
+        fill_shots(&mut source, MAX_RENDER_SETUPS);
+        let doc = source.doc.clone();
+        let revision = source.revision;
+        assert_eq!(reference(&source, &options), from_shot);
+        options.shot = None;
+        assert_eq!(reference(&source, &options), from_view);
+        assert_eq!(source.revision, revision);
+        assert!(Arc::ptr_eq(&source.doc, &doc));
+        assert_eq!(source.doc.render.setups.len(), MAX_RENDER_SETUPS);
+    }
+
     #[test]
     fn studio_ground_spans_every_exported_hinge_pose_without_moving_the_rig() {
         use solidcraft_engine::render::job::CancelToken;
@@ -1493,6 +1531,7 @@ mod tests {
     #[ignore = "native Penumbra and FFmpeg integration"]
     fn native_studio_ground_mp4_renders_the_previously_intersecting_hinge() {
         let (mut source, motion, camera, options) = swinging_studio_fixture();
+        fill_shots(&mut source, solidcraft_engine::doc::render_settings::MAX_RENDER_SETUPS);
         source.register_render_job_host(crate::render_workspace::animation_video_new_host().unwrap()).unwrap();
         let doc = source.doc.clone();
         for (span, expected) in [(ExportSpan::new(16, None).unwrap(), 16), (ExportSpan::new(16, Some(4..16)).unwrap(), 12)] {
@@ -2068,6 +2107,7 @@ mod tests {
         let horizontal = solidcraft_viewport::Camera { pitch: 0.0, ..camera };
         let shot = json!({"name":"Horizontal","set":{"mode":"final","camera":horizontal,"job":mapped}});
         command(&mut source, "render.settings.set", &shot).unwrap();
+        fill_shots(&mut source, solidcraft_engine::doc::render_settings::MAX_RENDER_SETUPS);
         options.shot = Some("Hero".into());
         options.environment = None;
         let mut h = crate::scenario::Harness::new();
