@@ -49,7 +49,7 @@ def idle(path, limit, timeout):
         time.sleep(1)
 
 
-def environment(profile, arm):
+def environment(profile, arm, traversal="triangle"):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SOLIDCRAFT_", "PENUMBRA_", "PAIR_CAPTURE", "MESA_SHADER_CACHE"))}
     env.update(SOLIDCRAFT_GPU="hardware", SOLIDCRAFT_REQUIRE_GPU="1",
@@ -57,6 +57,8 @@ def environment(profile, arm):
                SOLIDCRAFT_UPDATE_CHECK="0", PENUMBRA_BENCH_DIAGNOSTICS="1")
     if arm == "B":
         env["SOLIDCRAFT_EXPERIMENTAL_RT"] = "1"
+        if traversal == "leaves":
+            env["SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"] = "1"
     for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
                 "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
         folder = profile / key
@@ -65,7 +67,12 @@ def environment(profile, arm):
     return env
 
 
-def route(arm, log):
+def route(arm, log, traversal="triangle", *, tagged=False):
+    # Older triangle-only builds predate the traversal field. A leaf-capable
+    # build labels both paths, even when running its triangle experiment.
+    suffix = ",traversal=triangles" if tagged else ""
+    if traversal == "leaves":
+        suffix = ",traversal=leaves"
     lines = [line for line in log.splitlines() if "PERF_ROUTE,rt_" in line]
     if arm == "A":
         require(not lines, "baseline entered an RT route")
@@ -73,8 +80,9 @@ def route(arm, log):
         require(lines, "no RT diagnostic")
     setup = []
     for line in lines:
-        match = re.fullmatch(r"PERF_ROUTE,rt_query,triangles=(\d+),pack_build_fence_us=(\d+),setup_us=(\d+)", line)
-        require(match, f"fallback or unknown RT diagnostic: {line}")
+        match = re.fullmatch(r"PERF_ROUTE,rt_query,triangles=(\d+),pack_build_fence_us=(\d+),setup_us=(\d+)"
+                             + suffix, line)
+        require(match, f"fallback or wrong RT diagnostic for {traversal}: {line}")
         triangles, build, total = map(int, match.groups())
         require(triangles > 0 and total >= build, "invalid setup diagnostic")
         setup.append(dict(triangles=triangles, pack_build_fence_us=build, setup_us=total))
@@ -102,12 +110,20 @@ def run(args):
     scene = args.scene.resolve(strict=True)
     inputs = {**binaries, "scene": scene}
     hashes = {key: sha(path) for key, path in inputs.items()}
-    shaders = verify_shaders(binaries.values(), shader_sources(args.source))
+    try:
+        sources = shader_sources(args.source)
+        tagged = "rt_leaves.wgsl" in sources
+        if args.traversal == "leaves" and not tagged:
+            raise ValueError("the selected composer does not include rt_leaves.wgsl")
+        shaders = verify_shaders(binaries.values(), sources)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{error}. Set --source to the exact checkout used to build both CLIs") from error
     work = args.output.resolve()
     work.mkdir(mode=0o700)
-    envs = {arm: environment(work / ("profile-" + arm), arm) for arm in "AB"}
+    envs = {arm: environment(work / ("profile-" + arm), arm, args.traversal) for arm in "AB"}
     order = "ABBABAAB"*args.rounds
-    meta = dict(sha256=hashes, shader_sha256=shaders, setup=args.setup, cold_order="AB", measured_order=order,
+    meta = dict(sha256=hashes, shader_sha256=shaders, setup=args.setup, traversal=args.traversal,
+                cold_order="AB", measured_order=order,
                 max_busy=args.max_busy, timeout=args.timeout, idle_timeout=args.idle_timeout,
                 device={k: os.environ.get(k) for k in ("MESA_VK_DEVICE_SELECT", "VK_DRIVER_FILES")})
     (work / "inputs.json").write_text(json.dumps(meta, indent=2))
@@ -135,7 +151,7 @@ def run(args):
         frame = data["export"]["frame"]
         require(data["preflight"]["resolved"]["profile"]["mode"] == "final"
                 and frame["executor"] == "wavefront-v2-experimental", "wrong Final executor")
-        setup = route(arm, result.stderr.decode(errors="replace"))
+        setup = route(arm, result.stderr.decode(errors="replace"), args.traversal, tagged=tagged)
         png = out.read_bytes()
         digest = hashlib.sha256(png).hexdigest()
         require(png.startswith(b"\x89PNG\r\n\x1a\n") and digest == frame["png_sha256"],
@@ -160,6 +176,8 @@ def main():
     parser.add_argument("--lock-fd", type=int, action="append", required=True)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[2],
                         help="checkout supplying the expected shaders (default: this script's checkout)")
+    parser.add_argument("--traversal", choices=("triangle", "leaves"), default="triangle",
+                        help="RT probe geometry (leaves requires an AABB-capable --source and both matching CLIs)")
     parser.add_argument("--setup", required=True)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--max-busy", type=int, default=12)
