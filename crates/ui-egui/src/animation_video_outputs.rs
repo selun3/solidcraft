@@ -12,6 +12,19 @@ pub(crate) struct Output {
     pub(crate) profile: VideoProfile,
 }
 
+/// The camera, clip, studio, quality and seed come from a single request.
+/// Only the extent and profile vary per destination.
+pub(super) fn validate_pair(rows: &[Output]) -> Result<()> {
+    use VideoProfile::{CoverageMov, CoverageWebm};
+    if let [a, b] = rows
+        && a.size == b.size
+        && matches!((a.profile, b.profile), (CoverageMov, CoverageWebm) | (CoverageWebm, CoverageMov))
+    {
+        return Ok(());
+    }
+    Err("Paired video requires one WebM and one MOV of identical size.".into())
+}
+
 #[cfg(unix)]
 type Directory = (u64, u64);
 #[cfg(not(unix))]
@@ -81,6 +94,23 @@ mod tests {
 
     fn row(dir: &Path, file: &str, profile: VideoProfile) -> Output {
         Output { path: dir.join(file).to_str().unwrap().into(), size: (320, 180), profile }
+    }
+
+    #[test]
+    fn coverage_pair_needs_both_containers_and_one_extent() {
+        let d = Path::new("out");
+        let mut rows = [row(d, "a.webm", CoverageWebm), row(d, "b.mov", CoverageMov), row(d, "c.mp4", SceneMp4)];
+        assert!(validate_pair(&rows[..2]).is_ok());
+        assert!(validate_pair(&rows[1..]).is_err());
+        assert!(validate_pair(&rows).is_err());
+        assert!(validate_pair(&rows[..1]).is_err());
+        assert!(validate_pair(&[]).is_err());
+        rows.swap(0, 1);
+        assert!(validate_pair(&rows[..2]).is_ok());
+        rows[0].size = (180, 320);
+        assert!(validate_pair(&rows[..2]).is_err());
+        rows[0] = row(d, "another.webm", CoverageWebm);
+        assert!(validate_pair(&rows[..2]).is_err());
     }
 
     #[test]

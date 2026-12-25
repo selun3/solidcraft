@@ -403,7 +403,7 @@ fn open_picker_with(
             return;
         }
         let row = outputs::Output { path, size: options.size, profile };
-        let request = VideoRequest { selection, frames, output, options, camera };
+        let request = VideoRequest { selection, frames, output, options, camera, pair_coverage: false };
         if let Err(e) = start_outputs(app, request, &[row], request_host) {
             app.set_status(e, true);
         }
@@ -417,6 +417,10 @@ pub(crate) struct VideoRequest {
     pub(crate) output: Option<Range<usize>>,
     pub(crate) options: Options,
     pub(crate) camera: solidcraft_viewport::Camera,
+    /// Opt in to a single render and encoder for equal-size WebM + MOV.
+    /// Both encodings must finish before publication. Progress counts the
+    /// shared input frames once. Publication receipts still count files.
+    pub(crate) pair_coverage: bool,
 }
 
 /// Run through the app's existing task and pending-host lifecycle. Each event
@@ -431,11 +435,17 @@ pub(crate) fn start_outputs(
     if app.animation_workspace_state.video.is_some() {
         return Err("Video export already active.".into());
     }
-    let VideoRequest { selection, frames, output, options, camera } = request;
+    let VideoRequest { selection, frames, output, options, camera, pair_coverage } = request;
     let span = ExportSpan::new(frames, output)?;
     let per_output = span.output_frames();
-    let prepared = outputs::preflight(rows, per_output, &options)?;
-    let total = per_output.checked_mul(prepared.len()).ok_or("Video frame count overflow.")?;
+    let mut prepared = outputs::preflight(rows, per_output, &options)?;
+    let group_size = if pair_coverage {
+        outputs::validate_pair(rows)?;
+        2
+    } else {
+        1
+    };
+    let total = per_output.checked_mul(prepared.len() / group_size).ok_or("Video frame count overflow.")?;
     let shared = match request_host(app) {
         Ok(host) => Some(host),
         Err("render.gpu_path_preparing") => {
@@ -480,19 +490,24 @@ pub(crate) fn start_outputs(
                         }
                     }
                 }
-                let mut last = None;
-                for (index, (path, opts, _)) in prepared.into_iter().enumerate() {
+                for (index, group) in prepared.chunks(group_size).enumerate() {
+                    let (path, opts, _) = group.first().ok_or("Missing video destination.")?;
+                    let targets = Targets {
+                        first: Path::new(path),
+                        companion: group.get(1).map(|row| Path::new(&row.0)),
+                        published: &|offset| {
+                            let _ = published.send(index * group_size + offset);
+                        },
+                    };
                     worker.begin_output(index * per_output);
                     worker.wait_at_boundary()?;
-                    if total == per_output {
-                        encode(&mut source, &selection, Path::new(&path), span, &opts, camera, &worker)?;
+                    if prepared.len() == 1 {
+                        encode_group(&mut source, &selection, targets, span, opts, camera, &worker)?;
                     } else {
-                        encode(&mut source.scratch(), &selection, Path::new(&path), span, &opts, camera, &worker)?;
+                        encode_group(&mut source.scratch(), &selection, targets, span, opts, camera, &worker)?;
                     }
-                    let _ = published.send(index);
-                    last = Some(path);
                 }
-                last.ok_or_else(|| "Video export has no outputs.".to_owned())
+                prepared.pop().map(|row| row.0).ok_or_else(|| "Video export has no outputs.".to_owned())
             });
             let _ = tx.send(outcome);
         })
@@ -873,6 +888,38 @@ fn frame_lighting(base: &GpuJob, key: solidcraft_engine::doc::study_light::Light
     serde_json::to_value(rig).map_err(|e| e.to_string())
 }
 
+struct Targets<'a> {
+    first: &'a Path,
+    companion: Option<&'a Path>,
+    published: &'a dyn Fn(usize),
+}
+
+struct StagedVideo<'a> {
+    path: &'a Path,
+    profile: VideoProfile,
+    workspace: Workspace,
+    staged: PathBuf,
+}
+
+impl<'a> StagedVideo<'a> {
+    fn new(path: &'a Path, profile: VideoProfile) -> Result<Self> {
+        let workspace = Workspace::new(path.parent().ok_or("Missing video destination directory.")?)?;
+        let staged = workspace.0.join(profile.filename());
+        Ok(Self { path, profile, workspace, staged })
+    }
+
+    fn append(&self, encoder: &mut Command, captions: bool) {
+        // FFmpeg output options, including the subtitle codec and stream
+        // maps, apply only to the next output file.
+        encoder.args(["-map", "0:v:0"]);
+        if captions {
+            encoder.args(["-map", "1:s:0", "-c:s", self.profile.subtitles(), "-disposition:s:0", "default"]);
+        }
+        encoder.args(self.profile.encoder_args()).arg(&self.staged);
+    }
+}
+
+#[cfg(test)]
 fn encode(
     source: &mut solidcraft_engine::Session,
     motion: &Value,
@@ -882,10 +929,22 @@ fn encode(
     camera: solidcraft_viewport::Camera,
     control: &JobControl,
 ) -> Result<()> {
+    encode_group(source, motion, Targets { first: path, companion: None, published: &|_| {} }, span, options, camera, control)
+}
+
+fn encode_group(
+    source: &mut solidcraft_engine::Session,
+    motion: &Value,
+    targets: Targets<'_>,
+    span: ExportSpan,
+    options: &Options,
+    camera: solidcraft_viewport::Camera,
+    control: &JobControl,
+) -> Result<()> {
     let started = Instant::now();
     let trace = std::env::var_os("SOLIDCRAFT_VIDEO_TIMING").is_some_and(|v| v == "1");
     let frames = span.output_frames();
-    let profile = validate(path, options.size, frames)?;
+    let profile = validate(targets.first, options.size, frames)?;
     let mut request = plan(source, options, camera, profile)?;
     let camera_study = source.animation_study(motion).map_err(|e| e.to_string())?.cloned();
     let fixed_camera = request["settings"]["camera"].clone();
@@ -900,32 +959,26 @@ fn encode(
     } else {
         None
     };
-    let workspace = Workspace::new(path.parent().ok_or("Missing video destination directory.")?)?;
-    let output = workspace.0.join(profile.filename());
-    let log_path = workspace.0.join("encoder.log");
+    let first = StagedVideo::new(targets.first, profile)?;
+    let companion = targets.companion.map(|path| StagedVideo::new(path, validate(path, options.size, frames)?)).transpose()?;
+    let files = || std::iter::once(&first).chain(companion.iter());
+    let log_path = first.workspace.0.join("encoder.log");
     let log = std::fs::File::create_new(&log_path).map_err(|e| e.to_string())?;
     let mut encoder = Command::new("ffmpeg");
     encoder
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-f", "image2pipe", "-framerate"])
         .arg(FPS.to_string())
         .args(["-c:v", "png", "-i", "pipe:0"]);
-    if let Some(track) = camera_study.as_ref().and_then(|study| caption_track(study, span)) {
-        let captions = workspace.0.join("captions.vtt");
+    let track = camera_study.as_ref().and_then(|study| caption_track(study, span));
+    if let Some(track) = &track {
+        let captions = first.workspace.0.join("captions.vtt");
         std::fs::File::create_new(&captions).and_then(|mut file| file.write_all(track.as_bytes())).map_err(|e| e.to_string())?;
-        encoder.args(["-f", "webvtt", "-i"]).arg(captions).args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:s:0",
-            "-c:s",
-            profile.subtitles(),
-            "-disposition:s:0",
-            "default",
-        ]);
+        encoder.args(["-f", "webvtt", "-i"]).arg(captions);
+    }
+    for file in files() {
+        file.append(&mut encoder, track.is_some());
     }
     let ffmpeg = encoder
-        .args(profile.encoder_args())
-        .arg(&output)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(log)
@@ -991,7 +1044,11 @@ fn encode(
             if trace {
                 eprintln!(
                     "solidcraft.video frame={} output={} render_us={:.0} pipe_us={} bytes={}",
-                    i, output_index, elapsed * 1e6, write_time.as_micros(), picture.len()
+                    i,
+                    output_index,
+                    elapsed * 1e6,
+                    write_time.as_micros(),
+                    picture.len()
                 );
             }
             // Park only after the current frame has reached the encoder.
@@ -1024,19 +1081,29 @@ fn encode(
         }
         return Err(format!("FFmpeg did not encode the video: {}", detail.trim()));
     }
-    if std::fs::metadata(&output).map_err(|e| e.to_string())?.len() == 0 || control.snapshot().done != frames {
-        return Err("The video is incomplete.".into());
+    for file in files() {
+        if std::fs::metadata(&file.staged).map_err(|e| e.to_string())?.len() == 0 || control.snapshot().done != frames {
+            return Err("The video is incomplete.".into());
+        }
     }
-    check(&control.cancelled)?;
-    // Hard link on the same filesystem: publish atomically, never overwrite a file
-    // created since the picker opened. Drop then removes only the staging link.
-    std::fs::hard_link(&output, path).map_err(|e| format!("Could not publish the video: {e}"))?;
+    // Validate the entire encoder result first. Publication is atomic per
+    // file. A late collision cannot revoke a receipt or replace a new file.
+    for (index, file) in files().enumerate() {
+        check(&control.cancelled)?;
+        std::fs::hard_link(&file.staged, file.path).map_err(|e| format!("Could not publish the video: {e}"))?;
+        (targets.published)(index);
+    }
     if trace {
         // Total includes pose evaluation, pauses and publication. Drain includes
         // the polling interval and is independent of per-frame input writes.
         eprintln!(
             "solidcraft.video frames={} setup_us={} render_us={:.0} pipe_us={} drain_us={} wall_us={}",
-            frames, prepared.as_micros(), render_time * 1e6, pipe_wait.as_micros(), drain.as_micros(), started.elapsed().as_micros()
+            frames,
+            prepared.as_micros(),
+            render_time * 1e6,
+            pipe_wait.as_micros(),
+            drain.as_micros(),
+            started.elapsed().as_micros()
         );
     }
     Ok(())
@@ -1798,10 +1865,114 @@ mod tests {
         let folder = Workspace::new(&std::env::temp_dir()).unwrap();
         let path = folder.0.join("movie.mp4").to_string_lossy().into_owned();
         let row = || outputs::Output { path: path.clone(), size: options.size, profile: VideoProfile::SceneMp4 };
-        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options: options.clone(), camera };
+        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options: options.clone(), camera, pair_coverage: false };
         assert!(start_outputs(&mut h.app, request, &[row(), row()], |_| panic!("unexpected host")).is_err());
         assert!(h.app.animation_workspace_state.video.is_none());
         assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    #[ignore = "native Penumbra, one RGBA pipe with two coverage outputs"]
+    fn native_paired_coverage_shares_frames_and_publishes_files_in_order() {
+        let (mut source, motion, camera, options) = shadow_video_fixture();
+        let id = source.doc.assembly.studies[0].id;
+        command(&mut source, "motion.study", &json!({"study":id,"markers":[{"step":5,"name":"Swing","caption_duration":3}]})).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.session = source;
+        let document = h.app.session.doc.clone();
+        let revision = h.app.session.revision;
+        let temp = Workspace::new(&std::env::temp_dir()).unwrap();
+        let evidence = std::env::var_os("SOLIDCRAFT_VIDEO_PAIR_EVIDENCE").map(PathBuf::from);
+        let root = evidence.as_deref().unwrap_or(&temp.0);
+        let mut cases = vec!["baseline", "paired", "reversed", "partial", "cancelled"];
+        // Optional interleaved repetitions exercise the same live host.
+        // No assertion relies on the machine's speed.
+        if std::env::var_os("SOLIDCRAFT_VIDEO_TIMING").is_some_and(|v| v == "1") {
+            cases.extend(["1-A", "2-B", "3-B", "4-A", "5-B", "6-A", "7-A", "8-B"]);
+        }
+        for name in cases {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let mut rows = [VideoProfile::CoverageWebm, VideoProfile::CoverageMov].map(|profile| outputs::Output {
+                path: folder.join(format!("clip.{}", profile.extension())).to_string_lossy().into_owned(),
+                size: (160, 90),
+                profile,
+            });
+            if name == "reversed" {
+                rows.reverse();
+            }
+            let pair_coverage = name != "baseline" && !name.ends_with("-A");
+            let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: options.clone(), camera, pair_coverage };
+            let started = Instant::now();
+            let receipts = start_outputs(&mut h.app, request, &rows, crate::render_workspace::request_animation_video_host).unwrap();
+            let interrupt = matches!(name, "partial" | "cancelled");
+            let mut interrupted = false;
+            let mut done = 0;
+            loop {
+                poll_host(&mut h.app, &h.ctx);
+                let task = h.app.animation_workspace_state.video.as_ref().unwrap();
+                let progress = task.progress();
+                assert_eq!(progress.total, if pair_coverage { 4 } else { 8 });
+                assert!((done..=progress.total).contains(&progress.done));
+                done = progress.done;
+                if interrupt && !interrupted && done > 0 {
+                    task.set_paused(true);
+                    if task.progress().paused {
+                        assert!(task.control.encoder.lock().unwrap().is_some());
+                        assert!(receipts.try_recv().is_err());
+                        assert!(rows.iter().all(|row| !Path::new(&row.path).exists()));
+                        if name == "partial" {
+                            std::fs::File::create_new(&rows[1].path).unwrap().write_all(b"occupied").unwrap();
+                            task.set_paused(false);
+                        } else {
+                            task.cancel();
+                        }
+                        interrupted = true;
+                    }
+                }
+                if let Some(result) = task.poll() {
+                    let elapsed = started.elapsed();
+                    let published = receipts.try_iter().collect::<Vec<_>>();
+                    assert_eq!(interrupted, interrupt);
+                    assert!(task.control.encoder.lock().unwrap().is_none());
+                    match name {
+                        "cancelled" => {
+                            assert!(result.unwrap_err().contains("cancelled"));
+                            assert!(published.is_empty());
+                        }
+                        "partial" => {
+                            assert!(result.unwrap_err().contains("publish"));
+                            assert_eq!(published, [0]);
+                            assert_eq!(std::fs::read(&rows[1].path).unwrap(), b"occupied");
+                        }
+                        _ => {
+                            assert_eq!(result.unwrap(), rows[1].path);
+                            assert_eq!(published, [0, 1]);
+                            assert_eq!(task.progress().done, progress.total);
+                        }
+                    }
+                    eprintln!("coverage_pair case={name} wall_us={} receipts={published:?}", elapsed.as_micros());
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(240));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            h.app.animation_workspace_state.video = None;
+            assert_eq!(h.app.session.revision, revision);
+            assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), if name == "cancelled" { 0 } else { 2 });
+            if name != "cancelled" {
+                for row in rows {
+                    assert!(std::fs::metadata(&row.path).unwrap().len() > 0);
+                    if evidence.is_none() {
+                        std::fs::remove_file(row.path).unwrap();
+                    }
+                }
+            }
+            if evidence.is_none() {
+                std::fs::remove_dir(&folder).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1846,7 +2017,7 @@ mod tests {
                 } else if name == "mapped" {
                     opts.shot = Some("Mapped".into());
                 }
-                let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera };
+                let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera, pair_coverage: false };
                 let receipts = start_outputs(&mut h.app, request, group, crate::render_workspace::request_animation_video_host).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(240);
                 let first_file = || {
