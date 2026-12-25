@@ -1909,6 +1909,7 @@ mod tests {
             let mut interrupted = false;
             let mut done = 0;
             loop {
+                crate::render_workspace::sync_backend(&mut h.app);
                 poll_host(&mut h.app, &h.ctx);
                 let task = h.app.animation_workspace_state.video.as_ref().unwrap();
                 let progress = task.progress();
