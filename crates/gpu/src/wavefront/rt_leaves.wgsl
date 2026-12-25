@@ -19,11 +19,27 @@ fn rt_leaf_stack(o:vec3<f32>, d:vec3<f32>, end:f32, stack:ptr<function,array<u32
         // The host verified increasing triangle offsets in leaf index
         // order. Pop right children first without fetching prior nodes.
         var pos=total;
-        while pos>0u && (*stack)[pos-1u]>index {pos--;}
-        // A procedural primitive may produce more than one candidate.
-        if pos>0u && (*stack)[pos-1u]==index {continue;}
-        if total>=32u {return MISS;}
-        for (var k=total;k>pos;k--) {(*stack)[k]=(*stack)[k-1u];}
+        // A full stack may still receive a duplicate. Search without
+        // shifting: only a new leaf requires the software traversal.
+        if total>=32u {
+            while pos>0u && (*stack)[pos-1u]>index {pos--;}
+            if pos>0u && (*stack)[pos-1u]==index {continue;}
+            return MISS;
+        }
+        // Move each larger index as we read it instead of searching and
+        // then reading the entire suffix again to make room.
+        while pos>0u {
+            let previous=(*stack)[pos-1u];
+            if previous<=index {break;}
+            (*stack)[pos]=previous;
+            pos--;
+        }
+        if pos>0u && (*stack)[pos-1u]==index {
+            // Procedural primitives may repeat. Undo only the shifted
+            // suffix, including its last value in the spare slot.
+            for (var k=pos;k<total;k++) {(*stack)[k]=(*stack)[k+1u];}
+            continue;
+        }
         (*stack)[pos]=index;
         total++;
     }
