@@ -53,3 +53,32 @@ same shot, seed and output mode on both sides. Check both the PNG and
 the linear master before reporting timings. Separate instrumented
 controls from timed launches and run both orders (ABBA and BAAB).
 Neither profile changes application defaults or starts a render.
+
+## Output aspect and coverage
+
+Run the following with the leaf-query version of the Final benchmark.
+The four archives use the same mosaic and camera. Each keeps a scene-linear
+master. Only output dimensions and the PNG background vary across the set.
+Portrait and square deliberately crop the outer rings. This checks a fixed
+camera without implicit reframing.
+
+```bash
+python3 -B "$tools/dense.py" "$OUT/scenes" --profile outputs
+python3 -B -m unittest discover -s "$tools"
+```
+
+For each of `landscape`, `portrait`, `square`, `opaque` use the matching
+`$OUT/scenes/NAME.sc` with `--traversal leaves` and a fresh output directory
+`$OUT/runs/NAME`. Keep the same two binaries. Use the same exclusive device
+locks for all trials. Then, with Pillow available, run
+
+```bash
+python3 -B "$tools/check_outputs.py" "$OUT/runs"
+```
+
+The check reads the ten receipts per view (cold AB followed by ABBA and
+BAAB), route logs, PNG bytes, alpha histogram and recorded EXR identities.
+The linear master retains associated coverage even with a solid PNG backdrop.
+The report gives wall-clock medians excluding the cold pair. This checks
+separate Final invocations, without exercising a batch scheduler or decoding
+the EXR files.

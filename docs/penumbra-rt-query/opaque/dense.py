@@ -9,6 +9,12 @@ from zipfile import ZipFile, ZipInfo
 SHOT = "Optics | Penumbra"
 LAYOUTS = {"mosaic": (6, 4, 1, 64, 62), "overlap": (4, 3, 2, 91, 82)}
 PROFILES = {"standard": LAYOUTS, "large": LAYOUTS, "uhd": {"dense": (5, 3, 2, 91, 82)}}
+OUTPUTS = {
+    "landscape": (960, 540, True),
+    "portrait": (540, 960, False),
+    "square": (540, 540, True),
+    "opaque": (960, 540, False),
+}
 COLORS = [(211, 79, 44), (31, 104, 181), (229, 173, 42),
           (30, 147, 128), (139, 76, 164), (105, 127, 148)]
 PENDING = [
@@ -18,6 +24,14 @@ PENDING = [
 
 
 def document(name, profile="standard"):
+    if profile == "outputs":
+        scene = document("mosaic")
+        width, height, transparent = OUTPUTS[name]
+        shot = scene["render"]["setups"][SHOT]
+        shot.update(width=width, height=height)
+        shot["job"]["transparent_background"] = transparent
+        shot["job"]["options"]["linear_exr"] = True
+        return scene
     cols, rows, layers, dx, dy = PROFILES[profile][name]
     features, bodies = [], {}
     for layer, row, col in itertools.product(range(layers), range(rows), range(cols)):
@@ -54,7 +68,7 @@ def document(name, profile="standard"):
 
 
 def generate(directory, profile="standard"):
-    layouts = PROFILES[profile]
+    layouts = OUTPUTS if profile == "outputs" else PROFILES[profile]
     directory.mkdir(mode=0o700)
     hashes = {}
     for name in layouts:
@@ -73,7 +87,7 @@ def generate(directory, profile="standard"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="new directory for generated files")
-    parser.add_argument("--profile", choices=PROFILES, default="standard")
+    parser.add_argument("--profile", choices=[*PROFILES, "outputs"], default="standard")
     args = parser.parse_args()
     for filename, digest in generate(args.directory, args.profile).items():
         print(f"{digest}  {filename}")
