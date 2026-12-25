@@ -120,3 +120,47 @@ A flat image or a clipped contour is inconclusive. The CPU tests describe
 ideal geometry before tessellation and jitter. A matching PNG does not
 prove that a hardware query skipped the foreground or that every ray took
 the intended path.
+
+## Quarter-pixel pan across the glass edge
+
+Move the target X of the distant view by −0.5, −0.25, 0, +0.25 and +0.5
+pixels at the target plane. At 4,096 mm and the fixed field of view, each
+step moves the camera by about 0.00125 mm. The centre input is byte-identical
+to `backstop-far.sc`. Every view keeps the seed and both optical bodies fixed.
+This probes changes in which surface is visible as the silhouette moves
+across a pixel. These are independent Final images without video encoding.
+
+Generation and unit tests need only Python 3.11+. PNG comparison uses Pillow.
+Use a fresh output directory and the [Final pilot](../FINAL.md) fixtures
+and lock. Use a runner compatible with the renderer's triangle diagnostics.
+A renderer with labelled triangle and leaf routes needs the corresponding
+version of `benchmark_final.py`.
+
+```bash
+python3 -B -m unittest discover -s "$tools/optical" -p test_silhouette.py
+python3 -B "$tools/optical/pan.py" generate "$OUT/pan"
+mkdir "$OUT/check-pan" || exit 1
+export RT_WITNESS_EXCLUSIVE=1
+for step in step0 step1 step2 step3 step4; do
+  python3 -B "$tools/benchmark_final.py" --source "$SOURCE" \
+    --baseline "$OUT/standard" --probe "$OUT/probe" \
+    --scene "$OUT/pan/$step.sc" --setup 'Optics | Penumbra' \
+    --output "$OUT/check-pan/$step" --gpu-busy "$GPU_BUSY" \
+    --lock-fd "$LOCK_FD" --rounds 1 || exit 1
+done
+python3 -B "$tools/optical/pan.py" compare "$OUT/check-pan"
+```
+
+The comparator checks the five scene hashes, matching binaries and shaders,
+recorded routes, full run order and exact PNGs. The five software references
+must differ and show both absorption colours. It measures the cold A/B pairs
+as RGBA8 before compression. Each frame reports changed pixels and the peak
+absolute channel error. Each transition reports the same metrics for the
+change in signed error, `(B[i] − A[i]) − (B[i−1] − A[i−1])`. A constant bias
+can have zero temporal error. A one-frame error inside the sequence affects
+two transitions. Require zero for both metrics.
+
+An aborted run cannot pass. If cold pairs exist for all five steps,
+`compare` can still report their errors when measurement stopped at a PNG
+difference. Check the original benchmark failure separately. Agreement in
+RGBA8 does not establish linear radiance equality or which rays used RT.
