@@ -864,6 +864,17 @@ mod displayed_result_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_batch_saved_settings_oversized_second_shot_retires_plan_and_keeps_first_result() {
+        check_limited_native_batch(false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_batch_outputs_count_repeated_names_and_retain_first_result_on_later_host_limit() {
+        check_limited_native_batch(true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_limited_native_batch(outputs: bool) {
         use crate::render_preparation::batch;
         use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, ProductScene, RenderFeature, RenderMode, job};
         use std::time::{Duration, Instant};
@@ -902,6 +913,9 @@ mod displayed_result_tests {
         s.register_render_job_host(host.clone()).unwrap();
         let limit = host.descriptor().unwrap().limits.max_dimension;
         for (name, width) in [("A", 8), ("B", limit + 1)] {
+            if outputs && name == "B" {
+                continue;
+            }
             s.execute(
                 "render.settings.set",
                 &json!({"name":name,"set":{"mode":"final","width":width,"height":8,
@@ -911,7 +925,18 @@ mod displayed_result_tests {
         }
         let doc = s.doc.clone();
         let history = (s.revision, s.undo.len(), s.redo.len(), s.is_dirty());
-        let (plan, first) = first_native_plan(&mut s, json!({"saved_settings":true}));
+        let input = if outputs {
+            for invalid in [json!(null), json!([]), json!(vec![json!({}); 9])] {
+                let mut params = Some(json!({"outputs":invalid}));
+                assert!(batch::claim(&mut s, &mut params, &mut None, job::CancelToken::default()).is_err());
+                assert!(params.is_some());
+                s.render_batch_ready().unwrap();
+            }
+            json!({"outputs":[{"shot":"A","width":8,"height":8},{"shot":"A","width":limit+1,"height":8}]})
+        } else {
+            json!({"saved_settings":true})
+        };
+        let (plan, first) = first_native_plan(&mut s, input);
         let handle = s.render_job_handle(first).unwrap();
         let timeout = Duration::from_secs(30);
         assert_eq!(handle.wait_timeout(timeout).unwrap().progress.phase, Phase::Completed);

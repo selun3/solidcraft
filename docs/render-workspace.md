@@ -75,7 +75,7 @@ Dragging the divider cannot navigate either camera. Copy, export and regrade use
 the compared result on the right (or the left when the right is Live). That selection
 remains stable while new results arrive; evicting a source ends its comparison.
 
-The `render.batch` command snapshots one row per saved shot in name order
+By default, the `render.batch` command snapshots one row per saved shot in name order
 (up to 32). It returns `{"queued":n}` and submits one job at a time through
 `render.start`. It refuses an empty shot list, an active render or queue, or stale
 geometry. It does not edit the design or history.
@@ -89,9 +89,30 @@ geometry. It does not edit the design or history.
   legacy jobs are converted on copies. A missing job or unsupported conversion
   identifies the shot and stops the batch before the first enqueue.
 
-Admission and resource checks still run per job. A later failure stops the queue
-without removing prior completed results. Neither mode repeats a saved shot
-with different overrides in the same queue.
+- Pass `outputs` alone to request 1–8 Penumbra stills in a particular order.
+  Each entry selects a saved setup by exact name and supplies pixel dimensions.
+  The camera and studio come from that setup. Repeating a name is intentional.
+  Omit `background` or `linear_exr` to inherit that setting. For example, to
+  render three views of the same shot without editing the saved setup, call
+  `render.batch` with this object.
+
+  ```json
+  {"outputs":[
+    {"shot":"Hero","width":1920,"height":1080,"background":"transparent","linear_exr":true},
+    {"shot":"Hero","width":1080,"height":1920,"background":"scene","linear_exr":false},
+    {"shot":"Hero","width":1080,"height":1080}
+  ]}
+  ```
+
+  `transparent` requests geometry coverage. A modeled floor remains visible.
+  Physical transmission requires a scene background. A linear master is an
+  additional retained EXR alongside the PNG. The command does not encode a
+  video, pick a destination, or write files. Use the job ID to read each
+  result. The ordinary retention and memory limits still apply.
+
+Invalid sizes, missing settings or unknown shot names stop explicit outputs
+before the first enqueue. Admission and resource checks still run per job.
+A later failure stops the queue without removing prior completed results.
 
 `render.status {}` advances an explicitly started queue and returns
 `{queue:{running,waiting,job,shot,error}}`; a status call with a job also includes
