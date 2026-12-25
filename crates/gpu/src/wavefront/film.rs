@@ -274,6 +274,15 @@ impl LinearScanlineSession {
     }
 }
 
+fn run_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError {
+    if let Some(job) = error.downcast_ref::<JobError>()
+        && job.code == ErrorCode::Cancelled
+    {
+        return job.clone();
+    }
+    device_error(error)
+}
+
 fn prepare_run(
     executor: &Executor,
     scene: &ProductScene,
@@ -320,7 +329,7 @@ fn prepare_run(
         .flatten();
     let camera = camera_window(tile_request, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
     cancel.check()?;
-    let run = Run::new(
+    let run = Run::new_with_cancel(
         executor.gpu.clone(),
         camera,
         lights,
@@ -333,8 +342,9 @@ fn prepare_run(
         None,
         options.aging.active(),
         request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
+        Some(cancel),
     )
-    .map_err(device_error)?;
+    .map_err(run_setup_error)?;
     Ok((run, studio, sun, rgb, glass))
 }
 
@@ -1189,6 +1199,16 @@ impl ImageWork for TiledWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_tile_setup_preserves_the_job_error() {
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let error = cancel.check().unwrap_err();
+        assert_eq!(run_setup_error(error.clone().into()), error);
+        assert_eq!(run_setup_error("render cancelled".into()).code, ErrorCode::HostUnavailable);
+    }
+
     #[test]
     fn empty_margins_match_full_presentation_with_partial_coverage_and_nonzero_offset() {
         let cancel = CancelToken::default();

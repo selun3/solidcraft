@@ -194,7 +194,20 @@ fn submit_and_fence<T>(healthy: &AtomicBool, submit: impl FnOnce() -> Result<T>,
     Ok(())
 }
 
-fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
+fn submit_build<T>(
+    healthy: &AtomicBool,
+    check: impl Fn(&'static str) -> Result<()>,
+    submit: impl FnOnce() -> Result<T>,
+    wait: impl FnOnce(T) -> Result<w::PollStatus>,
+) -> Result<()> {
+    // Check outside the pending guard. Once submitted we must wait, even
+    // when the user has cancelled. Cancelling by itself never retires a device.
+    check("rt_submit")?;
+    submit_and_fence(healthy, submit, wait)?;
+    check("rt_pipelines")
+}
+
+fn build(gpu: &Device, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) -> Result<()>) -> Result<w::Tlas> {
     let device = &gpu.device;
     let boxes = w::BlasAABBGeometrySizeDescriptor {
         primitive_count: u32::try_from(bytes.len() / 24)?,
@@ -207,6 +220,7 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
         index_count: None,
         flags: w::AccelerationStructureGeometryFlags::empty(),
     };
+    check("rt_buffers")?;
     let (verts, blas, mut tlas) = checked_setup(gpu, || {
         let verts = device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: Some("Penumbra packed query geometry"),
@@ -234,6 +248,7 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
         (verts, blas, tlas)
     })?;
     tlas[0] = Some(w::TlasInstance::new(&blas, [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.], 0, 255));
+    check("rt_commands")?;
     let commands = checked_setup(gpu, || {
         let mut encoder = device.create_command_encoder(&Default::default());
         let entry = w::BlasBuildEntry {
@@ -256,7 +271,7 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
         encoder.build_acceleration_structures([&entry], [&tlas]);
         encoder.finish()
     })?;
-    submit_and_fence(&gpu.healthy, || checked(device, || gpu.queue.submit([commands])), |submitted| wait_for_build(device, submitted))?;
+    submit_build(&gpu.healthy, check, || checked(device, || gpu.queue.submit([commands])), |submitted| wait_for_build(device, submitted))?;
     Ok(tlas)
 }
 
@@ -271,7 +286,15 @@ pub(super) struct Prepared {
     pub(super) miss: bool,
 }
 
-pub(super) fn prepare(gpu: &Device, geometry: &[u8], nodes: Option<&[u8]>, source: &str, bindings: u32, retain: bool) -> Result<Prepared> {
+pub(super) fn prepare(
+    gpu: &Device,
+    geometry: &[u8],
+    nodes: Option<&[u8]>,
+    source: &str,
+    bindings: u32,
+    retain: bool,
+    check: impl Fn(&'static str) -> Result<()> + Copy,
+) -> Result<Prepared> {
     gpu.ensure_available()?;
     let start = Instant::now();
     let limit = gpu.device.limits().max_blas_primitive_count;
@@ -284,15 +307,21 @@ pub(super) fn prepare(gpu: &Device, geometry: &[u8], nodes: Option<&[u8]>, sourc
         None => (rt_shader::compose(source, bindings), vertices(geometry, limit)?),
     };
     let source = source.ok_or("unsupported shader variant")?;
-    let scene = build(gpu, &bytes, nodes.is_some())?;
+    let scene = build(gpu, &bytes, nodes.is_some(), check)?;
     let build_us = start.elapsed().as_micros();
     let cached = if retain { gpu.pipelines.lookup(&source, bindings) } else { None };
     let miss = cached.is_none();
     let pipelines = match cached {
         Some(pipeline) => pipeline,
-        None => checked_setup(gpu, || Arc::new(Pipelines::new(&gpu.device, &source, bindings, true)))?,
+        None => Arc::new(checked_setup(gpu, || {
+            Pipelines::new(&gpu.device, &source, bindings, true, |stage| {
+                check(stage)?;
+                gpu.ensure_available()
+            })
+        })??),
     };
     gpu.ensure_available()?;
+    check("rt_ready")?;
     if diagnostics() {
         let traversal = if nodes.is_some() { "leaves" } else { "triangles" };
         eprintln!(
@@ -336,6 +365,53 @@ mod tests {
         let mut other = info.clone();
         other.device_pci_bus_id = "0000:08:00.0".into();
         assert!(dedicated(&info, ordinary, || Some(((), other)), no_open).is_err());
+    }
+
+    #[test]
+    fn rt_cancelled_build_never_abandons_a_submitted_fence() {
+        use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
+        for before in [true, false] {
+            let token = CancelToken::default();
+            let healthy = AtomicBool::new(true);
+            let mut waited = None;
+            if before {
+                token.cancel();
+            }
+            let error = submit_build(
+                &healthy,
+                |_| token.check().map_err(Into::into),
+                || {
+                    assert!(!before);
+                    token.cancel();
+                    Ok(42)
+                },
+                |index| {
+                    waited = Some(index);
+                    Ok(w::PollStatus::WaitSucceeded)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<JobError>().unwrap().code, ErrorCode::Cancelled);
+            assert_eq!(waited, (!before).then_some(42));
+            assert!(healthy.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn rt_cancellation_cannot_hide_a_failed_fence_from_the_device() {
+        let token = solidcraft_render::job::CancelToken::default();
+        let healthy = AtomicBool::new(true);
+        let result = submit_build(
+            &healthy,
+            |_| token.check().map_err(Into::into),
+            || Ok(()),
+            |()| {
+                token.cancel();
+                Err("fence lost".into())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "fence lost");
+        assert!(!healthy.load(Ordering::Acquire));
     }
 
     #[test]
