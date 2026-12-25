@@ -1041,6 +1041,9 @@ pub(super) struct Run {
     batch_limit: u32,
     timestamp_profile: Option<gpu_timestamps::Profile>,
     sparse_tail: Option<sparse_tail::SparseTail>,
+    // The device flag only requests conversion. Every reader of this
+    // buffer must use the node layout that was actually uploaded.
+    threaded_active: bool,
     opaque_trace: bool,
     analytic_trace: bool,
     pub(super) sample: u32,
@@ -1561,6 +1564,7 @@ impl Run {
             batch_limit,
             timestamp_profile,
             sparse_tail,
+            threaded_active,
             opaque_trace,
             analytic_trace,
             sample: 0,
