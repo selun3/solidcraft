@@ -3,8 +3,15 @@
 use super::*;
 const FILTER: &str = include_str!("../../path/denoise.wgsl");
 
-fn guide_shader() -> Result<String> {
-    Ok([SHADER, "\n", include_str!("../display_guides.wgsl"), "\n", aging_program()?, include_str!("../aging_wavefront.wgsl")].concat())
+fn guide_shader(threaded_active: bool) -> Result<String> {
+    let source = [SHADER, "\n", include_str!("../display_guides.wgsl"), "\n", aging_program()?, include_str!("../aging_wavefront.wgsl")].concat();
+    if threaded_active {
+        // The guide pass binds the beauty BVH. A stack walker would read
+        // the root escape index (one past the buffer) as its first child.
+        threaded_bvh::shader(&source).ok_or_else(|| "incompatible threaded BVH display guide".into())
+    } else {
+        Ok(source)
+    }
 }
 
 pub(in crate::wavefront) struct DisplayFilter {
@@ -14,7 +21,7 @@ pub(in crate::wavefront) struct DisplayFilter {
 impl Run {
     pub(in crate::wavefront) fn display_filter(&self) -> Result<DisplayFilter> {
         let d = &self.gpu.device;
-        let guide = guide_shader()?;
+        let guide = guide_shader(self.threaded_active)?;
         let allocation = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
         let make = |src: &str, name: &str| {
@@ -102,8 +109,22 @@ impl Run {
 }
 #[test]
 fn penumbra_final_shader_variants_display() {
-    for source in [guide_shader().unwrap().as_str(), FILTER] {
+    let stack = guide_shader(false).unwrap();
+    let threaded = guide_shader(true).unwrap();
+    for source in [stack.as_str(), threaded.as_str(), FILTER] {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
     }
+}
+
+#[test]
+fn display_guides_match_the_uploaded_bvh_layout() {
+    let stack = guide_shader(false).unwrap();
+    let threaded = guide_shader(true).unwrap();
+    let suffix = stack.strip_prefix(SHADER).unwrap();
+    assert!(suffix.contains("fn display_primary("));
+    assert_eq!(threaded, threaded_bvh::shader(SHADER).unwrap() + suffix);
+    assert_eq!(stack.matches("nodes[stack[count]]").count(), 2);
+    assert!(!threaded.contains("nodes[stack[count]]"));
+    assert_eq!(threaded.matches("nodes[cursor]").count(), 2);
 }
