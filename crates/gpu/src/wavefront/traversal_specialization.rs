@@ -112,6 +112,25 @@ pub(super) fn unrolled_slabs(source: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
+    fn rt_leaf_camera_eligible_pins_both_counts_independently_for_replay() {
+        let mut camera = vec![0; CAMERA_BYTES];
+        // Flags and masks stay dynamic, including the recovery sheet case.
+        camera[OPTICAL_START + 4..OPTICAL_START + 8].fill(0xff);
+        camera[OPTICAL_START + 12..OPTICAL_START + 16].fill(0xff);
+        assert!(rt_leaf_camera_eligible(&camera));
+        for offset in [0, 8] {
+            for byte in 0..4 {
+                let index = OPTICAL_START + offset + byte;
+                camera[index] = 1;
+                assert!(!rt_leaf_camera_eligible(&camera));
+                camera[index] = 0;
+            }
+        }
+        camera.push(0);
+        assert!(!rt_leaf_camera_eligible(&camera));
+    }
+
+    #[test]
     fn rt_camera_eligible_only_for_nonempty_all_mesh_volumes() {
         let mut camera = vec![0; CAMERA_BYTES];
         assert!(!rt_camera_eligible(&camera)); // opaque scene

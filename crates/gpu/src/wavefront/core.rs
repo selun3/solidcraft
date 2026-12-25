@@ -1020,6 +1020,7 @@ pub(super) struct TileRead {
 
 pub(super) struct Run {
     _rt_scene: Option<wgpu::Tlas>,
+    fixed_leaf_meta: bool,
     primitive_buffer: wgpu::Buffer,
     bvh: wgpu::Buffer,
     gpu: Arc<Device>,
@@ -1610,6 +1611,7 @@ impl Run {
             gpu,
             params,
             ordinals,
+            fixed_leaf_meta: rt.as_ref().is_some_and(|p| p.fixed_leaf_meta),
             _rt_scene: rt.map(|p| p.scene),
             primitive_buffer: triangles,
             bvh,
@@ -1675,6 +1677,9 @@ impl Run {
         }
         if self.analytic_trace && !traversal_specialization::analytic_camera(camera) {
             return Err("incompatible camera for analytic traversal".into());
+        }
+        if self.fixed_leaf_meta && !traversal_specialization::rt_leaf_camera_eligible(camera) {
+            return Err("incompatible camera for fixed leaf traversal".into());
         }
         if self.opaque_trace && !traversal_specialization::opaque_camera(camera) {
             return Err("optical camera cannot reuse an opaque-specialized pipeline".into());
