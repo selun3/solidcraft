@@ -78,7 +78,16 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
     );
     let summary_galley =
         ui.painter().layout(choice.summary.to_owned(), FontId::proportional(t.font_small), t.form_dim, (width - t.space_12 * 2.0).max(1.0));
-    let height = if row {
+    // A translated profile requirement can be wider than the whole preset.
+    // Keep the row accent, but use the stacked card layout when the radio,
+    // title, gap and summary cannot share a line.
+    let title_start = t.space_16 + t.space_12;
+    let summary_width = summary_galley.size().x.ceil();
+    let inline = row
+        && title_galley.rows.len() <= 1
+        && summary_galley.rows.len() <= 1
+        && title_start + title_galley.size().x.ceil() + t.space_8 + summary_width + t.space_8 <= width;
+    let height = if inline {
         t.space_24 + t.space_16
     } else {
         (t.space_10 + title_galley.size().y + t.space_6 + summary_galley.size().y + t.space_10).max(t.space_24 * 2.0 + t.space_16 + 1.0)
@@ -97,7 +106,7 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
         if selected { Stroke::new(if row { 1.0 } else { 2.0 }, primary) } else { t.control_border_stroke(t.control_border) },
         egui::StrokeKind::Inside,
     );
-    let radio = pos2(rect.left() + t.space_16, if row { rect.center().y } else { rect.top() + t.space_16 });
+    let radio = pos2(rect.left() + t.space_16, if inline { rect.center().y } else { rect.top() + t.space_16 });
     ui.painter().circle(
         radio,
         t.space_6,
@@ -107,9 +116,8 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
     if selected {
         ui.painter().circle_filled(radio, t.space_3, primary);
     }
-    if row {
-        let title = Rect::from_min_max(pos2(radio.x + t.space_12, rect.top()), pos2(rect.right() - t.space_8, rect.bottom()));
-        let summary_width = ui.painter().layout_no_wrap(choice.summary.into(), FontId::proportional(t.font_small), t.form_dim).size().x;
+    if inline {
+        let title = Rect::from_min_max(pos2(rect.left() + title_start, rect.top()), pos2(rect.right() - t.space_8, rect.bottom()));
         let title = Rect::from_min_max(title.min, title.max - vec2(summary_width + t.space_8, 0.0));
         paint_text(ui, title, choice.title, crate::type_face::semibold(t.font_label), if selected { selected_ink } else { t.form_ink }, false);
         let body = Rect::from_min_max(pos2(rect.right() - t.space_8 - summary_width, rect.top()), rect.max - vec2(t.space_8, 0.0));
