@@ -4362,6 +4362,7 @@ fn clicked_setup_save_reload_and_switch_keep_gpu_numeric_intent_without_a_host()
                 transmission_samples: 4,
                 finishing: Default::default(),
                 backdrop: None,
+                shadow_catcher: None,
                 linear_exr: false,
                 samples: 37,
                 max_depth: 11,
