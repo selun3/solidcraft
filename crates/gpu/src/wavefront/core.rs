@@ -1204,6 +1204,12 @@ impl Run {
         check("setup")?;
         gpu.ensure_available()?;
         let device = &gpu.device;
+        // Report host work on the fresh-buffer path only. Scanline sessions
+        // can update a subrange and already count their own logical writes.
+        let timed = gpu.scanline_geometry.is_none() && std::env::var_os("SOLIDCRAFT_PENUMBRA_SETUP_TIMING").is_some_and(|v| v == "1");
+        let clock = || timed.then(std::time::Instant::now);
+        let micros = |start: Option<std::time::Instant>| start.map_or(0, |t| t.elapsed().as_micros());
+        let setup_start = clock();
         let triangle_count = geometry.len();
         let recovery_sheets = gpu.recovers_scene() && geometry.iter().any(|t| t.optics_or_coat[3] < 0.0);
         let analytic_requested = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_ANALYTIC_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -1216,10 +1222,12 @@ impl Run {
             && !gpu.recovers_scene()
             && traversal_specialization::opaque_camera(&camera)
             && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0);
+        let pack_start = clock();
         let (geo, mut node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
         };
+        let pack_us = micros(pack_start);
         let binding_limit = gpu.geometry_binding_limit();
         if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
             return Err("Penumbra geometry buffers exceed the device binding envelope".into());
@@ -1428,6 +1436,7 @@ impl Run {
         // Retention is diagnostic-only; a cache hit requires exact generated
         // shader source and layout, on this same healthy Device.
         let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let pipeline_start = clock();
         let cached = if retain { gpu.pipelines.lookup(&source, binding_count) } else { None };
         let miss = cached.is_none();
         if retain && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
@@ -1445,6 +1454,7 @@ impl Run {
                 }
             },
         };
+        let pipeline_us = micros(pipeline_start);
         use wgpu::BufferUsages as B;
         let init = |label: &str, contents: &[u8], usage: B| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
@@ -1461,11 +1471,14 @@ impl Run {
             }
             init("sample ordinals", &bytes, B::COPY_SRC)
         });
+        let (triangle_bytes, bvh_bytes) = (geo.len(), node.len());
+        let init_start = clock();
         let ((triangles, triangle_lease), (bvh, bvh_lease)) = if let Some(cache) = &gpu.scanline_geometry {
             (cache.triangles.prepare(device, &gpu.queue, geo), cache.bvh.prepare(device, &gpu.queue, node))
         } else {
             ((init("triangles", &geo, B::STORAGE), None), (init("nodes", &node, B::STORAGE), None))
         };
+        let init_us = micros(init_start);
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
         // The opt-in occupancy probe copies the existing queue header.
         let occupancy = gpu.timestamp_reserve_bytes() != 0
@@ -1517,6 +1530,13 @@ impl Run {
         check("publish")?;
         if retain && miss {
             gpu.pipelines.publish(&source, binding_count, &pipelines);
+        }
+        if timed {
+            eprintln!(
+                "penumbra.setup triangles={triangle_count} triangle_bytes={triangle_bytes} bvh_bytes={bvh_bytes} pack_us={pack_us} pipeline_us={pipeline_us} pipeline_hit={} init_us={init_us} setup_us={}",
+                u8::from(!miss),
+                micros(setup_start),
+            );
         }
         // Long paths remain cancellable at each complete sample, including
         // when an experimental multi-sample submission was requested.
