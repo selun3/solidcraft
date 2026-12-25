@@ -1504,6 +1504,58 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native profile picker, Penumbra motion and FFmpeg integration"]
+    fn native_profile_picker_exports_one_saved_hinge_range_in_all_three_formats() {
+        let (mut source, motion, camera, mut options) = swinging_studio_fixture();
+        let id = source.doc.assembly.studies[0].id;
+        command(&mut source, "motion.study", &json!({"study":id,"markers":[{"step":5,"name":"Swing","caption_duration":3}]})).unwrap();
+        let job = json!({"method":"gpu_path","options":{"samples":37,"linear_exr":true}});
+        command(&mut source, "render.settings.set", &json!({"name":"Hero","set":{"mode":"final","camera":camera,"job":job}})).unwrap();
+        options.shot = Some("Hero".into());
+        // Keep the moving silhouette visible without a studio floor.
+        options.environment = None;
+        let mut h = crate::scenario::Harness::new();
+        h.app.session = source;
+        let document = h.app.session.doc.clone();
+        let revision = h.app.session.revision;
+        let temporary = Workspace::new(&std::env::temp_dir()).unwrap();
+        let output = std::env::var_os("SOLIDCRAFT_VIDEO_PROFILE_EVIDENCE").map(PathBuf::from).unwrap_or_else(|| temporary.0.clone());
+        for (profile, extension) in [(VideoProfile::SceneMp4, "mp4"), (VideoProfile::CoverageWebm, "webm"), (VideoProfile::CoverageMov, "mov")] {
+            let path = output.join(format!("movie.{extension}"));
+            assert!(!path.exists());
+            let chosen = output.join("movie").to_string_lossy().into_owned();
+            let picked = std::rc::Rc::new(std::cell::Cell::new(0));
+            let calls = picked.clone();
+            h.app.services.pick_save = Some(Box::new(move |name, ext| {
+                assert_eq!(name, format!("Swing.{extension}"));
+                assert_eq!(ext, &[extension]);
+                calls.set(calls.get() + 1);
+                Box::pin(std::future::ready(Some(chosen.clone())))
+            }));
+            open_picker_for_profile(&mut h.app, motion.clone(), "Swing", 16, Some(5..9), options.clone(), profile);
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            let deadline = Instant::now() + Duration::from_secs(240);
+            loop {
+                crate::render_workspace::sync_backend(&mut h.app);
+                poll_host(&mut h.app, &h.ctx);
+                let task = h.app.animation_workspace_state.video.as_ref().expect("picker must start one video task");
+                if let Some(result) = task.poll() {
+                    assert_eq!(result.unwrap(), path.to_string_lossy());
+                    assert_eq!(task.progress().done, 4);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{extension} export timed out");
+                std::thread::sleep(POLL);
+            }
+            h.app.animation_workspace_state.video = None;
+            assert_eq!(picked.get(), 1);
+            assert!(path.is_file());
+            assert_eq!(h.app.session.revision, revision);
+            assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+        }
+    }
+
+    #[test]
     #[ignore = "native cold Penumbra, save picker, and FFmpeg integration"]
     fn native_public_video_completes_the_first_cold_export() {
         let (source, selection, camera, options) = swinging_studio_fixture();
