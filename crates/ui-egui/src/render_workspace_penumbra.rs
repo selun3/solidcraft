@@ -358,7 +358,16 @@ fn request_video_with(
     // Export and Render share one host and the same crash-recovery marker.
     start_setup(&mut app.render_workspace, create);
     match &app.render_workspace.penumbra_host {
-        PathHost::Ready(host) if host.is_available() => Ok(host.clone()),
+        // A live worker can outlast its device. The descriptor checks both
+        // and keeps a retired host out of the video session without a restart.
+        PathHost::Ready(host)
+            if host.descriptor().is_ok_and(|d| {
+                d.id.as_str() == solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID
+                    && d.availability == solidcraft_engine::render::Availability::Available
+            }) =>
+        {
+            Ok(host.clone())
+        }
         PathHost::Preparing(..) => Err("render.gpu_path_preparing"),
         _ => Err("render.gpu_unavailable"),
     }
@@ -646,6 +655,52 @@ mod tests {
         assert_eq!(super::super::marker_adapter(&guard).as_deref(), Some("Test GPU"));
     }
 
+    #[derive(Default)]
+    struct VideoDevice(std::sync::atomic::AtomicBool);
+
+    impl job::ImageExecutor for VideoDevice {
+        fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
+            let mut descriptor = job::ImageExecutor::descriptor(&TestHost(true))?;
+            descriptor.id = ExecutorId::new(solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+            if self.0.load(std::sync::atomic::Ordering::Acquire) {
+                descriptor.availability = solidcraft_engine::render::Availability::Unavailable { reason: "device retired".into() };
+            }
+            Ok(descriptor)
+        }
+
+        fn admit(&self, _: &ProductScene, _: &job::ImageRequest, _: job::JobOptions) -> job::Result<job::Admission> {
+            panic!("checking availability must not admit a job")
+        }
+
+        fn begin(&self, _: ProductScene, _: job::ImageRequest, _: job::JobOptions, _: job::CancelToken) -> job::Result<Box<dyn job::ImageWork>> {
+            panic!("checking availability must not submit a job")
+        }
+    }
+
+    #[test]
+    fn video_rejects_a_retired_device_without_restarting_its_live_worker() {
+        let mut h = Harness::new();
+        let device = Arc::new(VideoDevice::default());
+        let host = job::ImageHost::with_executor(device.clone()).unwrap();
+        h.app.render_workspace.penumbra_host = PathHost::Ready(host.clone());
+        let never = || panic!("a registered host must not be reopened");
+        assert!(request_video_with(&mut h.app, true, never).unwrap().same_host(&host));
+        device.0.store(true, std::sync::atomic::Ordering::Release);
+        assert!(host.is_available());
+        for _ in 0..2 {
+            assert_eq!(request_video_with(&mut h.app, true, never).err(), Some("render.gpu_unavailable"));
+        }
+        assert!(matches!(&h.app.render_workspace.penumbra_host, PathHost::Ready(current) if current.same_host(&host)));
+        assert_eq!(host.admitted_bytes(), 0);
+    }
+
+    #[test]
+    fn video_rejects_an_unrelated_ready_executor() {
+        let mut h = Harness::new();
+        h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap());
+        assert_eq!(request_video_with(&mut h.app, true, || panic!("unexpected setup")).err(), Some("render.gpu_unavailable"));
+    }
+
     #[test]
     fn first_video_request_starts_the_shared_host_and_reuses_it_after_warmup() {
         let mut h = Harness::new();
@@ -653,7 +708,7 @@ mod tests {
         let never = || panic!("disabled or already-started host cannot open a device");
         assert_eq!(request_video_with(&mut h.app, false, never).err(), Some("render.gpu_unavailable"));
         let (release, blocked) = std::sync::mpsc::channel();
-        let host = job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap();
+        let host = job::ImageHost::with_executor(Arc::new(VideoDevice::default())).unwrap();
         let expected = host.clone();
         let first = request_video_with(&mut h.app, true, move || {
             blocked.recv().unwrap();
