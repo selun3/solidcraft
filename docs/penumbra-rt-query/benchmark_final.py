@@ -16,6 +16,8 @@ from statistics import median
 import subprocess
 import time
 
+from build_final import shader_sources, verify_shaders
+
 
 def require(condition, message):
     if not condition:
@@ -100,11 +102,12 @@ def run(args):
     scene = args.scene.resolve(strict=True)
     inputs = {**binaries, "scene": scene}
     hashes = {key: sha(path) for key, path in inputs.items()}
+    shaders = verify_shaders(binaries.values(), shader_sources(args.source))
     work = args.output.resolve()
     work.mkdir(mode=0o700)
     envs = {arm: environment(work / ("profile-" + arm), arm) for arm in "AB"}
     order = "ABBABAAB"*args.rounds
-    meta = dict(sha256=hashes, setup=args.setup, cold_order="AB", measured_order=order,
+    meta = dict(sha256=hashes, shader_sha256=shaders, setup=args.setup, cold_order="AB", measured_order=order,
                 max_busy=args.max_busy, timeout=args.timeout, idle_timeout=args.idle_timeout,
                 device={k: os.environ.get(k) for k in ("MESA_VK_DEVICE_SELECT", "VK_DRIVER_FILES")})
     (work / "inputs.json").write_text(json.dumps(meta, indent=2))
@@ -155,6 +158,8 @@ def main():
     for key in ("baseline", "probe", "scene", "output", "gpu-busy"):
         parser.add_argument("--"+key, type=Path, required=True)
     parser.add_argument("--lock-fd", type=int, action="append", required=True)
+    parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[2],
+                        help="checkout supplying the expected shaders (default: this script's checkout)")
     parser.add_argument("--setup", required=True)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--max-busy", type=int, default=12)

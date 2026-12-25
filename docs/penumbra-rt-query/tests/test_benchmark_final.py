@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import benchmark_final as bench
+import build_final
 
 
 FAKE = r'''#!/usr/bin/env python3
@@ -46,12 +47,20 @@ class Pilot(unittest.TestCase):
         env = patch.dict(os.environ, RT_WITNESS_EXCLUSIVE="1", SOLIDCRAFT_EXPERIMENTAL_RT="1")
         env.start()
         self.addCleanup(env.stop)
-        self.args = SimpleNamespace(baseline=root/"baseline", probe=root/"probe",
+        self.shaders = root / "crates/gpu/src/wavefront"
+        self.shaders.mkdir(parents=True)
+        (self.shaders / "rt_shader.rs").write_text('include_str!("rt_query.wgsl")')
+        embedded = ""
+        for name in ("wavefront.wgsl", "aging_wavefront.wgsl", "rt_query.wgsl"):
+            text = f"# shader: {name}\n# end of {name}\n"
+            (self.shaders / name).write_text(text)
+            embedded += text
+        self.args = SimpleNamespace(source=root, baseline=root/"baseline", probe=root/"probe",
                                     setup="test setup", scene=root/"scene", output=root/"out",
                                     gpu_busy=root/"load", lock_fd=[self.fd], max_busy=10,
                                     idle_timeout=0, rounds=1, timeout=5)
         for binary in (self.args.baseline, self.args.probe):
-            binary.write_text(FAKE)
+            binary.write_text(FAKE + embedded)
             binary.chmod(0o700)
         self.args.scene.write_text("test")
         self.args.gpu_busy.write_text("0")
@@ -65,6 +74,60 @@ class Pilot(unittest.TestCase):
             self.assertEqual(result["wall_ms"][arm]["n"], 4)
         self.assertEqual(result["rt_setup_total_us"]["median"], 4)
         self.assertTrue(all(row["exact"] for row in rows))
+
+    def test_stale_shader_rejected_before_launch(self):
+        for binary in (self.args.baseline, self.args.probe):
+            original = binary.read_text()
+            binary.write_text(original.replace("end of rt_query", "end of rt_stale"))
+            with self.assertRaisesRegex(ValueError, "complete rt_query.wgsl"):
+                bench.run(self.args)
+            self.assertFalse(self.args.output.exists())
+            binary.write_text(original)
+
+    def test_leaf_variant_checks_both_directions(self):
+        probe = self.args.probe
+        leaves = b"fn rt_leaf_stack() {}\n"
+        probe.write_bytes(probe.read_bytes() + leaves)
+        with self.assertRaisesRegex(ValueError, "unexpectedly contains"):
+            bench.run(self.args)
+        (self.shaders / "rt_shader.rs").write_text('include_str!("rt_leaves.wgsl")')
+        (self.shaders / "rt_leaves.wgsl").write_bytes(leaves)
+        shaders = bench.shader_sources(self.args.source)
+        with self.assertRaisesRegex(ValueError, "complete rt_leaves"):
+            bench.verify_shaders([self.args.baseline], shaders)
+        self.assertIn("rt_leaves.wgsl", bench.verify_shaders([probe], shaders))
+
+    def test_empty_shader_cannot_match_every_binary(self):
+        (self.shaders / "rt_query.wgsl").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "empty shader"):
+            bench.run(self.args)
+
+    def test_build_receipt_requires_all_three_images(self):
+        def fake_build(args, env, mode):
+            names = ["standard", "probe"] if mode == "cli" else ["native/desktop/solidcraft"]
+            images = []
+            for name in names:
+                binary = args.out / name
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(b"stale" if name == bad else self.args.probe.read_bytes())
+                images.append(binary)
+            return images
+
+        for i, bad in enumerate(("standard", "probe", "native/desktop/solidcraft", None)):
+            out = self.args.source / f"output-{i}"
+            argv = ["build_final.py", "--source", str(self.args.source), "--out", str(out)]
+            with self.subTest(bad=bad), patch("sys.argv", argv), patch("builtins.print"), \
+                    patch.object(build_final, "build", fake_build), \
+                    patch.object(build_final, "revision", return_value=("head", "tree")):
+                if bad:
+                    with self.assertRaisesRegex(ValueError, "lacks the complete"):
+                        build_final.main()
+                    self.assertFalse((out / "build.sha").exists())
+                else:
+                    build_final.main()
+                    manifest = out / "shaders.json"
+                    self.assertIn("rt_query.wgsl", json.loads(manifest.read_text()))
+                    self.assertIn(build_final.checksum(manifest) + "  shaders.json", (out / "build.sha").read_text())
 
     def test_lock(self):
         with patch.dict(os.environ, RT_WITNESS_EXCLUSIVE="0"):
