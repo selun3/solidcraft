@@ -572,6 +572,23 @@ fn wait_for_frame(
     }
 }
 
+// Penumbra PNGs carry straight alpha. Weight the display colours by
+// coverage before the dissolve, then return to straight alpha for FFmpeg.
+// The largest numerator including rounding is 255 * 255 * 65536 + 255 * 32768.
+fn blend_coverage(a: &mut [u8], b: &[u8], weight: u32) {
+    let x = u32::from(a[3]) * (65536 - weight);
+    let y = u32::from(b[3]) * weight;
+    let sum = x + y;
+    a[3] = ((sum + 32768) >> 16) as u8;
+    if a[3] == 0 {
+        a[..3].fill(0);
+    } else {
+        for c in 0..3 {
+            a[c] = ((u32::from(a[c]) * x + u32::from(b[c]) * y + sum / 2) / sum) as u8;
+        }
+    }
+}
+
 // A display-referred dissolve between the two finished Penumbra pictures.
 // Keep the original PNG channel layout throughout the FFmpeg image pipe.
 fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, stop: &AtomicBool) -> Result<Vec<u8>> {
@@ -584,12 +601,21 @@ fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, stop: &AtomicBool) -> Re
     if !matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgba8) || (w, h, color) != (b.width(), b.height(), b.color()) {
         return Err("Incompatible Penumbra crossfade pictures.".into());
     }
+    if !(0.0..=1.0).contains(&mix) {
+        return Err("Invalid Penumbra crossfade weight.".into());
+    }
     let mut pixels = a.into_bytes();
     let weight = (mix * 65536.0).round() as u32;
     for (lhs, rhs) in pixels.chunks_mut(65536).zip(b.as_bytes().chunks(65536)) {
         check(stop)?;
-        for (x, y) in lhs.iter_mut().zip(rhs) {
-            *x = ((u32::from(*x) * (65536 - weight) + u32::from(*y) * weight + 32768) >> 16) as u8;
+        if color == image::ColorType::Rgba8 {
+            for (x, y) in lhs.chunks_exact_mut(4).zip(rhs.chunks_exact(4)) {
+                blend_coverage(x, y, weight);
+            }
+        } else {
+            for (x, y) in lhs.iter_mut().zip(rhs) {
+                *x = ((u32::from(*x) * (65536 - weight) + u32::from(*y) * weight + 32768) >> 16) as u8;
+            }
         }
     }
     check(stop)?;
@@ -874,6 +900,29 @@ mod tests {
     }
 
     #[test]
+    fn crossfade_straight_alpha_preserves_colour_without_hidden_edge_tints() {
+        for (mut a, b, expected) in [
+            ([255, 0, 0, 255], [0, 0, 255, 0], [255, 0, 0, 128]),
+            ([255, 0, 0, 0], [0, 0, 255, 255], [0, 0, 255, 128]),
+            ([255, 0, 0, 128], [0, 0, 255, 64], [170, 0, 85, 96]),
+            ([255, 0, 0, 0], [0, 0, 255, 0], [0; 4]),
+            ([255; 4], [255; 4], [255; 4]),
+        ] {
+            blend_coverage(&mut a, &b, 32768);
+            assert_eq!(a, expected);
+        }
+        // Every opaque red/green pair must still use the original rounding.
+        for weight in [0, 1, 16384, 32768, 49152, 65535, 65536] {
+            for channel in 0..=255u8 {
+                let mut a = [channel, 255 - channel, 255, 255];
+                blend_coverage(&mut a, &[255 - channel, channel, 255, 255], weight);
+                let old = |x: u8| ((u32::from(x) * (65536 - weight) + u32::from(255 - x) * weight + 32768) >> 16) as u8;
+                assert_eq!(a, [old(channel), old(255 - channel), 255, 255]);
+            }
+        }
+    }
+
+    #[test]
     fn crossfade_blends_final_pixels_and_checks_cancellation_before_decoding() {
         use image::{ImageEncoder, codecs::png::PngEncoder};
         let encode_pixel = |pixel: [u8; 4]| {
@@ -885,6 +934,12 @@ mod tests {
         let b = encode_pixel([110, 200, 0, 255]);
         let png = dissolve(&a, &b, 0.25, &AtomicBool::new(false)).unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().as_bytes(), &[35, 50, 30, 255]);
+        let clear = encode_pixel([255, 0, 0, 0]);
+        let png = dissolve(&a, &clear, 0.5, &AtomicBool::new(false)).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().as_bytes(), &[10, 0, 40, 128]);
+        for bad in [f64::NAN, -0.01, 1.01] {
+            assert!(dissolve(&a, &b, bad, &AtomicBool::new(false)).is_err());
+        }
         assert!(dissolve(&[], &[], 0.5, &AtomicBool::new(true)).unwrap_err().contains("cancelled"));
     }
 
