@@ -63,12 +63,12 @@ fn choice_row(ui: &mut Ui, choices: &[SettingsChoice<'_>], selected: &mut usize,
 pub fn settings_choice_row(ui: &mut Ui, choice: &SettingsChoice<'_>, selected: bool) -> Response {
     choice_card(ui, dimension(ui.available_width()), choice, selected, true)
 }
-fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: bool, row: bool) -> Response {
+fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: bool, compact: bool) -> Response {
     let t = Tokens::get();
     let accent = solidcraft_theme::TabAccent::current(ui.ctx());
-    let selected_bg = if row { accent.soft } else { t.selected_bg };
-    let selected_ink = if row { accent.ink } else { t.selected_ink };
-    let primary = if row { accent.color } else { t.form_primary };
+    let selected_bg = if compact { accent.soft } else { t.selected_bg };
+    let selected_ink = if compact { accent.ink } else { t.selected_ink };
+    let primary = if compact { accent.color } else { t.form_primary };
     let icon_width = if choice.icon.is_some() { t.space_14 + t.space_6 } else { 0.0 };
     let title_galley = ui.painter().layout(
         choice.title.to_owned(),
@@ -78,6 +78,15 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
     );
     let summary_galley =
         ui.painter().layout(choice.summary.to_owned(), FontId::proportional(t.font_small), t.form_dim, (width - t.space_12 * 2.0).max(1.0));
+    // A translated profile requirement can be wider than the whole preset.
+    // Keep the row accent, but use the stacked card layout when the radio,
+    // title, gap and summary cannot share a line.
+    let title_start = t.space_16 + t.space_12;
+    let summary_width = summary_galley.size().x.ceil();
+    let row = compact
+        && title_galley.rows.len() <= 1
+        && summary_galley.rows.len() <= 1
+        && title_start + title_galley.size().x.ceil() + t.space_8 + summary_width + t.space_8 <= width;
     let height = if row {
         t.space_24 + t.space_16
     } else {
@@ -94,7 +103,7 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
         } else {
             t.control_fill
         },
-        if selected { Stroke::new(if row { 1.0 } else { 2.0 }, primary) } else { t.control_border_stroke(t.control_border) },
+        if selected { Stroke::new(if compact { 1.0 } else { 2.0 }, primary) } else { t.control_border_stroke(t.control_border) },
         egui::StrokeKind::Inside,
     );
     let radio = pos2(rect.left() + t.space_16, if row { rect.center().y } else { rect.top() + t.space_16 });
@@ -108,8 +117,7 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
         ui.painter().circle_filled(radio, t.space_3, primary);
     }
     if row {
-        let title = Rect::from_min_max(pos2(radio.x + t.space_12, rect.top()), pos2(rect.right() - t.space_8, rect.bottom()));
-        let summary_width = ui.painter().layout_no_wrap(choice.summary.into(), FontId::proportional(t.font_small), t.form_dim).size().x;
+        let title = Rect::from_min_max(pos2(rect.left() + title_start, rect.top()), pos2(rect.right() - t.space_8, rect.bottom()));
         let title = Rect::from_min_max(title.min, title.max - vec2(summary_width + t.space_8, 0.0));
         paint_text(ui, title, choice.title, crate::type_face::semibold(t.font_label), if selected { selected_ink } else { t.form_ink }, false);
         let body = Rect::from_min_max(pos2(rect.right() - t.space_8 - summary_width, rect.top()), rect.max - vec2(t.space_8, 0.0));

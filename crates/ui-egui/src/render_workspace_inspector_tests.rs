@@ -1931,6 +1931,71 @@ fn cpu_raster_refusing_a_size_names_the_method_and_profile_that_render_it() {
     assert!(super::super::image_request(&h.app).unwrap_err().contains("CPU-Ressourcenprofil Studio"));
 }
 
+#[test]
+fn output_size_presets_keep_translated_profile_hints_clear_of_titles_and_radios() {
+    let mut h = fixture();
+    h.app.preferences.render_legacy_image_defaults = true;
+    super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    let ctx = crate::fonts::test_context();
+    let before = h.app.render_workspace.view.draft.clone();
+    for language in ["en", "es", "ja"] {
+        h.app.preferences.language = language.into();
+        let _language = solidcraft_ui_text::scope(language);
+        for width in [180.0, 258.0, 640.0] {
+            let content = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(width, 900.0));
+            crate::scenario::clear_handles();
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(content.expand(8.0)), ..Default::default() }, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| size_presets(&mut h.app, ui));
+            });
+            for (key, label, size) in SIZE_PRESETS {
+                let card = crate::scenario::rect_of(&format!("render:preset:{key}")).unwrap();
+                assert!(content.expand(1.0).contains_rect(card), "{language} {width} {key}: {card:?}");
+                let title = h.app.tr_by_id(label);
+                let painted = |expected: &str| {
+                    let shape = output.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text() == expected && card.contains(text.pos) => {
+                            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(
+                                !text.galley.elided && s.clip_rect.intersect(card).expand(1.0).contains_rect(rect),
+                                "{language} {width}: clipped {expected} at {rect:?}"
+                            );
+                            Some(rect)
+                        }
+                        _ => None,
+                    });
+                    shape.unwrap_or_else(|| panic!("{language} {width}: missing {expected} in {card:?}"))
+                };
+                let radio = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Circle(c) if c.radius == Tokens::get().space_6 && card.contains(c.center) => {
+                            let rect = egui::Rect::from_center_size(c.center, egui::Vec2::splat(2.0 * c.radius));
+                            assert!(s.clip_rect.intersect(card).contains_rect(rect));
+                            Some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let name = painted(title);
+                assert!(radio.right() < name.left());
+                let Some((w, hgt)) = size else { continue };
+                let dimensions = format!("{w} × {hgt}");
+                let hint = size_mark(&h.app, &dimensions, Some((u64::from(w), u64::from(hgt))));
+                if key == "8k" {
+                    assert!(hint.is_some());
+                }
+                let description = painted(hint.as_deref().unwrap_or(&dimensions));
+                assert!(!description.intersects(name) && !description.intersects(radio), "{language} {width} {key}");
+                if width == 640.0 {
+                    assert!(name.right() < description.left() && description.y_range().contains(name.center().y));
+                }
+            }
+        }
+    }
+    assert_eq!(h.app.render_workspace.view.draft, before);
+}
+
 /// #8941: under the default Compact CPU profile 4K UHD is refused with a translated reason that
 /// names Studio, and the size lists mark only the presets the selected profile can't render.
 /// Nothing switches the profile or the size; GPU path tracing shows no CPU profile.
