@@ -25,6 +25,32 @@ pub(super) fn validate_pair(rows: &[Output]) -> Result<()> {
     Err("Paired video requires one WebM and one MOV of identical size.".into())
 }
 
+/// Map render passes back to consecutive file indices without reordering.
+/// A client opts in per pair. Adjacent compatible files otherwise stay separate.
+pub(super) fn groups(rows: &[Output], pair_starts: &[usize]) -> Result<Vec<std::ops::Range<usize>>> {
+    if !(1..=8).contains(&rows.len()) || pair_starts.len() > rows.len() / 2 {
+        return Err("Invalid video group count.".into());
+    }
+    let mut starts = pair_starts.iter().copied().peekable();
+    let mut groups = Vec::with_capacity(rows.len() - pair_starts.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let end = if starts.next_if_eq(&i).is_some() {
+            let pair = rows.get(i..i + 2).ok_or("Missing video companion.")?;
+            validate_pair(pair).map_err(|e| format!("Video output {}: {e}", i + 1))?;
+            i + 2
+        } else {
+            i + 1
+        };
+        groups.push(i..end);
+        i = end;
+    }
+    if starts.next().is_some() {
+        return Err("Video pairs must be ordered, disjoint and inside the output list.".into());
+    }
+    Ok(groups)
+}
+
 #[cfg(unix)]
 type Directory = (u64, u64);
 #[cfg(not(unix))]
@@ -94,6 +120,31 @@ mod tests {
 
     fn row(dir: &Path, file: &str, profile: VideoProfile) -> Output {
         Output { path: dir.join(file).to_str().unwrap().into(), size: (320, 180), profile }
+    }
+
+    #[test]
+    fn mixed_groups_share_only_requested_neighbors_in_output_order() {
+        let d = Path::new("out");
+        let mut rows = [
+            row(d, "hero.mp4", SceneMp4),
+            row(d, "tall.webm", CoverageWebm),
+            row(d, "tall.mov", CoverageMov),
+            row(d, "square.mov", CoverageMov),
+            row(d, "square.webm", CoverageWebm),
+            row(d, "tail.mov", CoverageMov),
+        ];
+        for item in &mut rows[3..] {
+            item.size = (108, 108);
+        }
+        assert_eq!(groups(&rows, &[1, 3]).unwrap(), [0..1, 1..3, 3..5, 5..6]);
+        assert_eq!(groups(&rows, &[4]).unwrap(), [0..1, 1..2, 2..3, 3..4, 4..6]);
+        assert_eq!(groups(&rows, &[]).unwrap(), [0..1, 1..2, 2..3, 3..4, 4..5, 5..6]);
+        for invalid in [vec![0], vec![1, 1], vec![3, 4], vec![3, 1], vec![2], vec![5], vec![6], vec![usize::MAX], vec![0, 1, 2, 3]] {
+            assert!(groups(&rows, &invalid).is_err());
+        }
+        rows[4].size = (108, 110);
+        assert!(groups(&rows, &[1, 3]).is_err());
+        assert!(groups(&[], &[]).is_err());
     }
 
     #[test]

@@ -403,7 +403,7 @@ fn open_picker_with(
             return;
         }
         let row = outputs::Output { path, size: options.size, profile };
-        let request = VideoRequest { selection, frames, output, options, camera, pair_coverage: false };
+        let request = VideoRequest { selection, frames, output, options, camera, pair_starts: vec![] };
         if let Err(e) = start_outputs(app, request, &[row], request_host) {
             app.set_status(e, true);
         }
@@ -417,10 +417,11 @@ pub(crate) struct VideoRequest {
     pub(crate) output: Option<Range<usize>>,
     pub(crate) options: Options,
     pub(crate) camera: solidcraft_viewport::Camera,
-    /// Opt in to a single render and encoder for equal-size WebM + MOV.
-    /// Both encodings must finish before publication. Progress counts the
-    /// shared input frames once. Publication receipts still count files.
-    pub(crate) pair_coverage: bool,
+    /// Sorted zero-based starts of disjoint equal-size WebM + MOV pairs.
+    /// Each pair shares one render pass and encoder. Both encodings must
+    /// finish before publication. Progress counts input frames once per
+    /// pass. Each file retains its own index and publication receipt.
+    pub(crate) pair_starts: Vec<usize>,
 }
 
 /// Run through the app's existing task and pending-host lifecycle. Each event
@@ -435,17 +436,12 @@ pub(crate) fn start_outputs(
     if app.animation_workspace_state.video.is_some() {
         return Err("Video export already active.".into());
     }
-    let VideoRequest { selection, frames, output, options, camera, pair_coverage } = request;
+    let VideoRequest { selection, frames, output, options, camera, pair_starts } = request;
     let span = ExportSpan::new(frames, output)?;
     let per_output = span.output_frames();
     let mut prepared = outputs::preflight(rows, per_output, &options)?;
-    let group_size = if pair_coverage {
-        outputs::validate_pair(rows)?;
-        2
-    } else {
-        1
-    };
-    let total = per_output.checked_mul(prepared.len() / group_size).ok_or("Video frame count overflow.")?;
+    let groups = outputs::groups(rows, &pair_starts)?;
+    let total = per_output.checked_mul(groups.len()).ok_or("Video frame count overflow.")?;
     let shared = match request_host(app) {
         Ok(host) => Some(host),
         Err("render.gpu_path_preparing") => {
@@ -490,13 +486,15 @@ pub(crate) fn start_outputs(
                         }
                     }
                 }
-                for (index, group) in prepared.chunks(group_size).enumerate() {
+                for (index, range) in groups.into_iter().enumerate() {
+                    let start = range.start;
+                    let group = prepared.get(range).ok_or("Missing video group.")?;
                     let (path, opts, _) = group.first().ok_or("Missing video destination.")?;
                     let targets = Targets {
                         first: Path::new(path),
                         companion: group.get(1).map(|row| Path::new(&row.0)),
                         published: &|offset| {
-                            let _ = published.send(index * group_size + offset);
+                            let _ = published.send(start + offset);
                         },
                     };
                     worker.begin_output(index * per_output);
@@ -1977,7 +1975,7 @@ mod tests {
         let folder = Workspace::new(&std::env::temp_dir()).unwrap();
         let path = folder.0.join("movie.mp4").to_string_lossy().into_owned();
         let row = || outputs::Output { path: path.clone(), size: options.size, profile: VideoProfile::SceneMp4 };
-        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options: options.clone(), camera, pair_coverage: false };
+        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options: options.clone(), camera, pair_starts: vec![] };
         assert!(start_outputs(&mut h.app, request, &[row(), row()], |_| panic!("unexpected host")).is_err());
         assert!(h.app.animation_workspace_state.video.is_none());
         assert!(!Path::new(&path).exists());
@@ -2014,7 +2012,8 @@ mod tests {
                 rows.reverse();
             }
             let pair_coverage = name != "baseline" && !name.ends_with("-A");
-            let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: options.clone(), camera, pair_coverage };
+            let pair_starts = if pair_coverage { vec![0] } else { vec![] };
+            let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: options.clone(), camera, pair_starts };
             let started = Instant::now();
             let receipts = start_outputs(&mut h.app, request, &rows, crate::render_workspace::request_animation_video_host).unwrap();
             let interrupt = matches!(name, "partial" | "cancelled");
@@ -2089,6 +2088,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native Penumbra and FFmpeg with independent and paired outputs"]
+    fn native_video_groups_preserve_row_order_across_pairs_and_cancellation() {
+        use VideoProfile::{CoverageMov, CoverageWebm, SceneMp4};
+        let (mut source, motion, camera, options) = shadow_video_fixture();
+        let id = source.doc.assembly.studies[0].id;
+        command(&mut source, "motion.study", &json!({"study":id,"markers":[{"step":5,"name":"Swing","caption_duration":3}]})).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.session = source;
+        let document = h.app.session.doc.clone();
+        let revision = h.app.session.revision;
+        let temp = Workspace::new(&std::env::temp_dir()).unwrap();
+        let evidence = std::env::var_os("SOLIDCRAFT_VIDEO_GROUP_EVIDENCE").map(PathBuf::from);
+        let root = evidence.as_deref().unwrap_or(&temp.0);
+        for name in ["independent", "interleaved", "cancelled"] {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let rows = [
+                ("hero.mp4", (160, 90), SceneMp4),
+                ("tall.webm", (90, 160), CoverageWebm),
+                ("tall.mov", (90, 160), CoverageMov),
+                ("square.mov", (108, 108), CoverageMov),
+                ("square.webm", (108, 108), CoverageWebm),
+                ("extra.mp4", (160, 90), SceneMp4),
+            ]
+            .map(|(file, size, profile)| outputs::Output { path: folder.join(file).to_string_lossy().into_owned(), size, profile });
+            let pair_starts = if name == "independent" { vec![] } else { vec![1, 3] };
+            let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: options.clone(), camera, pair_starts };
+            let receipts = start_outputs(&mut h.app, request, &rows, crate::render_workspace::request_animation_video_host).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(240);
+            let mut last = 0;
+            let mut published = Vec::new();
+            let mut cancelled = false;
+            loop {
+                crate::render_workspace::sync_backend(&mut h.app);
+                poll_host(&mut h.app, &h.ctx);
+                let task = h.app.animation_workspace_state.video.as_ref().unwrap();
+                let progress = task.progress();
+                assert_eq!(progress.total, if name == "independent" { 24 } else { 16 });
+                assert!((last..=progress.total).contains(&progress.done));
+                last = progress.done;
+                published.extend(receipts.try_iter());
+                if name == "cancelled" && !cancelled && last >= 9 {
+                    task.set_paused(true);
+                    if task.progress().paused {
+                        assert!(task.control.encoder.lock().unwrap().is_some());
+                        assert_eq!(published, [0, 1, 2]);
+                        task.cancel();
+                        cancelled = true;
+                    }
+                }
+                if let Some(result) = task.poll() {
+                    published.extend(receipts.try_iter());
+                    assert!(task.control.encoder.lock().unwrap().is_none());
+                    if name == "cancelled" {
+                        assert!(cancelled);
+                        assert!(result.unwrap_err().contains("cancelled"));
+                        assert_eq!(published, [0, 1, 2]);
+                    } else {
+                        assert_eq!(result.unwrap(), rows[5].path);
+                        assert_eq!(task.progress().done, progress.total);
+                        assert_eq!(published, [0, 1, 2, 3, 4, 5]);
+                    }
+                    eprintln!("video_groups case={name} receipts={published:?}");
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            h.app.animation_workspace_state.video = None;
+            assert_eq!(h.app.session.revision, revision);
+            assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), published.len());
+            for (i, row) in rows.iter().enumerate() {
+                let exists = Path::new(&row.path).is_file();
+                assert_eq!(exists, published.contains(&i));
+                if exists && evidence.is_none() {
+                    std::fs::remove_file(&row.path).unwrap();
+                }
+            }
+            if evidence.is_none() {
+                std::fs::remove_dir(&folder).unwrap();
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "native Penumbra, cancellation and three FFmpeg profiles"]
     fn native_video_series_rejects_bad_coverage_then_cancels_and_retries_in_order() {
         let (mut source, motion, camera, mut options) = swinging_studio_fixture();
@@ -2136,7 +2221,7 @@ mod tests {
                 } else if name == "horizontal" {
                     opts.shot = Some("Horizontal".into());
                 }
-                let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera, pair_coverage: false };
+                let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera, pair_starts: vec![] };
                 let receipts = start_outputs(&mut h.app, request, group, crate::render_workspace::request_animation_video_host).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(240);
                 let first_file = || {
