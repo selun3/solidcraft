@@ -229,3 +229,64 @@ scores and individual transitions. Smoothing may reduce temporal error
 while increasing spatial and edge error. Compression can mask or amplify
 differences. Inspect the pre-encode frames before attributing a change
 to the renderer.
+
+## Reproduce the six-frame orbit series
+
+Use Python 3.11+ in this directory. The generator prints a JSON array of
+`[command, params]` pairs for a trusted local client. It opens no windows,
+runs no commands and needs no GPU.
+
+~~~bash
+python3 -B orbit.py > "$PRIVATE/commands.json"
+python3 -B -m unittest discover -s tests -p test_orbit.py
+~~~
+
+For acquisition, use the same verified experimental desktop fixture and
+exclusive device reservation as above. Run one fresh process per export,
+keeping a separate warm shader cache per arm. Use the same driver, FFmpeg
+version, hardware device and thread counts. Set `RT_WITNESS_EXCLUSIVE=1`
+only under the reservation. Set `PENUMBRA_BENCH_DIAGNOSTICS=1`,
+`SOLIDCRAFT_VIDEO_TIMING=1`, `SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES=auto`
+and `SOLIDCRAFT_EXPERIMENTAL_PATH_GUIDING=0` throughout. Use
+`SOLIDCRAFT_EXPERIMENTAL_RT=0` for A and `1` for B. Enable
+`SOLIDCRAFT_PENUMBRA_INPUT_DIGESTS=1` only for the two warm exports.
+Run in this order, naming a private folder for each export.
+
+~~~
+warm-A warm-B 1-A 2-B 3-B 4-A 5-B 6-A 7-A 8-B
+~~~
+
+1. Begin with an empty document. Execute the first 48 pairs in order.
+   Save those pairs as `scene.json` and the result of `render.scene` as
+   `render-scene.json`. Expect 24 bodies of 4,096 triangles each.
+2. Start the view at target [0,0,0], distance 640, yaw −0.40 and pitch
+   0.55 radians. Execute the final pair and save the result of
+   `motion.list` as `study.json`. Use the full Orbit study, no shot or
+   environment override, Penumbra Standard (Q-002), 1280×720, 24 fps.
+3. Export once to `rt/smoke.mp4`, retaining stderr as `solidcraft.log`.
+   Confirm the live study and document revision are unchanged. Keep all
+   evidence private. Disable encoder taps in the eight timed runs.
+
+Audit the parent directory of the ten folders offline with FFmpeg and
+ffprobe on the CPU.
+
+~~~bash
+python3 -B orbit.py --audit "$PRIVATE/orbit" > "$PRIVATE/report.json"
+~~~
+
+The audit checks frame indices, per-frame routes, setup timings, the warm
+input and tile digests and the fixed preview/tile layout. It calls
+`compare_video.py` on five independent pairs. This fixture additionally
+requires identical MP4 bytes across all ten runs. A different encoder
+or metadata timestamp can therefore invalidate an otherwise exact decode.
+Any invalid evidence exits nonzero. No input media or logs are modified.
+
+The timing keys retain their log names ending in `_us`, but values in the
+report are **milliseconds**. Series exclude warm runs. Medians use four
+exports per arm. Means are [A, B] for ABBA then BAAB. Pack/build/fence
+totals cover the six queries of each timed B export. Wall time is the video
+worker interval, excluding application startup and human interaction.
+Folder labels declare acquisition order. Logs cannot prove that order,
+device exclusivity or build identity. Warm hashes cover render inputs.
+Decoded equality does not prove pre-encode equality or quality on other
+scenes.
