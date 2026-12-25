@@ -1,6 +1,8 @@
 //! Classifies every exact-vertex connected component after a separate surface-contact audit.
 #[path = "../src/wavefront/optical_components.rs"]
 mod optical_components;
+// Mirror wavefront::SCENE_MAX_CENTERED_MM for the shared closed_mesh module.
+const SCENE_MAX_CENTERED_MM: f64 = 10_000.0;
 mod core {
     pub(super) type V3 = [f32; 3];
 }

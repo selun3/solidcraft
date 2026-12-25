@@ -8,6 +8,8 @@ mod optical_components;
 #[path = "../src/wavefront/retained_separation.rs"]
 #[allow(dead_code)]
 mod retained_separation;
+// Mirror wavefront::SCENE_MAX_CENTERED_MM for the shared closed_mesh module.
+const SCENE_MAX_CENTERED_MM: f64 = 10_000.0;
 mod core {
     pub(super) type V3 = [f32; 3];
 }
@@ -15,6 +17,7 @@ mod core {
 use optical_components::Triangle as Retained;
 use retained_separation::{SeparationBudget, certify_pair, clearance_if_close};
 use solidcraft_kernel_api::Vec3;
+use solidcraft_render::ProductScene;
 use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
 use std::{
     error::Error,
