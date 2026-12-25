@@ -1,0 +1,172 @@
+//! Request-local video destinations. Nothing is stored in the design.
+//! Preflight never reserves a path. Publication must still use the worker's
+//! same-filesystem hard link, since a destination can appear after validation.
+use super::{Options, Result, VideoProfile, validate};
+use solidcraft_engine::{io::vfs, render::job::supersampled_dimensions};
+use std::path::Path;
+
+/// The profile determines both the container and the background.
+pub(crate) struct Output {
+    pub(crate) path: String,
+    pub(crate) size: (u32, u32),
+    pub(crate) profile: VideoProfile,
+}
+
+#[cfg(unix)]
+type Directory = (u64, u64);
+#[cfg(not(unix))]
+type Directory = std::path::PathBuf;
+
+fn destination(row: &Output, frames: usize) -> Result<(Directory, String)> {
+    // Check scope before probing even the existence of a client-supplied path.
+    vfs::check(&row.path).map_err(|e| e.to_string())?;
+    vfs::check_new(&row.path).map_err(|e| e.to_string())?;
+    let path = Path::new(&row.path);
+    if validate(path, row.size, frames)? != row.profile {
+        return Err("The video extension does not match the selected profile.".into());
+    }
+    supersampled_dimensions(row.size.0, row.size.1, 1).map_err(|e| e.to_string())?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or("Missing video filename.")?;
+    // Path::file_name strips trailing separators and /. even for missing files.
+    if !row.path.ends_with(name) {
+        return Err("Choose a video file, not a directory.".into());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Err("The video destination is already occupied.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let parent = path.parent().ok_or("Missing video folder.")?;
+    let metadata = parent.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.permissions().readonly() {
+        return Err("Choose a writable video folder.".into());
+    }
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let directory = parent.canonicalize().map_err(|e| e.to_string())?;
+    // Reject case-only variants conservatively, including on removable media.
+    Ok((directory, name.to_lowercase()))
+}
+
+/// Check every row before requesting a host. The common frame count is the
+/// selected export span, not the solver's inclusive endpoint.
+pub(crate) fn preflight(rows: &[Output], frames: usize, base: &Options) -> Result<Vec<(String, Options, VideoProfile)>> {
+    if !(1..=8).contains(&rows.len()) {
+        return Err("Choose 1–8 video outputs.".into());
+    }
+    let mut destinations = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let key = destination(row, frames).map_err(|e| format!("Video output {}: {e}", i + 1))?;
+        if let Some(first) = destinations.iter().position(|k| k == &key) {
+            return Err(format!("Video output {} repeats the destination of output {}.", i + 1, first + 1));
+        }
+        destinations.push(key);
+    }
+    Ok(rows.iter().map(|row| (row.path.clone(), Options { size: row.size, ..base.clone() }, row.profile)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{MAX_MP4_FRAMES, Workspace};
+    use super::*;
+    use VideoProfile::{CoverageMov, CoverageWebm, SceneMp4};
+
+    fn base() -> Options {
+        Options { size: (640, 480), quality: "draft", environment: Some("Studio".into()), shot: Some("A".into()) }
+    }
+
+    fn row(dir: &Path, file: &str, profile: VideoProfile) -> Output {
+        Output { path: dir.join(file).to_str().unwrap().into(), size: (320, 180), profile }
+    }
+
+    #[test]
+    fn video_outputs_keep_order_and_options_without_reserving_files() {
+        let dir = Workspace::new(&std::env::temp_dir()).unwrap();
+        let base = base();
+        let mut rows = [row(&dir.0, "A.mp4", SceneMp4), row(&dir.0, "B.WeBM", CoverageWebm), row(&dir.0, "C.mov", CoverageMov)];
+        rows[1].size = (180, 320);
+        rows[2].size = (16, 16);
+        let prepared = preflight(&rows, MAX_MP4_FRAMES, &base).unwrap();
+        assert_eq!(prepared.len(), 3);
+        for ((path, options, profile), row) in prepared.iter().zip(&rows) {
+            assert_eq!(path, &row.path);
+            assert_eq!(*profile, row.profile);
+            assert_eq!(options.size, row.size);
+            assert_eq!((options.quality, &options.environment, &options.shot), (base.quality, &base.environment, &base.shot));
+        }
+        assert_eq!(base.size, (640, 480));
+        assert_eq!(dir.0.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn video_outputs_reject_the_entire_request_at_bounds_or_bad_second_row() {
+        let dir = Workspace::new(&std::env::temp_dir()).unwrap();
+        let mut rows: Vec<_> = (0..9).map(|i| row(&dir.0, &format!("{i}.mp4"), SceneMp4)).collect();
+        assert!(preflight(&[], 1, &base()).is_err());
+        assert!(preflight(&rows, 1, &base()).is_err());
+        assert!(preflight(&rows[..8], 1, &base()).is_ok());
+        for frames in [0, MAX_MP4_FRAMES + 1] {
+            assert!(preflight(&rows[..2], frames, &base()).is_err());
+        }
+        for size in [(14, 16), (16, 17), (8194, 16), (8192, 8192), (u32::MAX - 1, u32::MAX - 1)] {
+            rows[1].size = size;
+            assert!(preflight(&rows[..2], 1, &base()).err().unwrap().contains("output 2"));
+        }
+        for bad in [
+            row(&dir.0, "A.webm", SceneMp4),
+            row(&dir.0, "A.mp4", CoverageMov),
+            row(&dir.0, "A.avi", SceneMp4),
+            row(Path::new("relative"), "A.mp4", SceneMp4),
+            row(&dir.0, "missing/A.mp4", SceneMp4),
+            row(&dir.0, "A.mp4/", SceneMp4),
+            row(&dir.0, "0.mp4", SceneMp4),
+            row(&dir.0, "./0.MP4", SceneMp4),
+        ] {
+            rows[1] = bad;
+            assert!(preflight(&rows[..2], 1, &base()).is_err());
+        }
+        assert_eq!(dir.0.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn video_outputs_respect_existing_files_and_read_only_scope() {
+        let dir = Workspace::new(&std::env::temp_dir()).unwrap();
+        let rows = [row(&dir.0, "first.mp4", SceneMp4), row(&dir.0, "second.mp4", SceneMp4)];
+        let scope = vfs::PathScope::new([dir.0.clone()]).with_read_only([dir.0.clone()]);
+        vfs::scoped(Some(scope), || {
+            assert!(vfs::check(&rows[0].path).is_ok());
+            assert!(preflight(&rows, 1, &base()).is_err());
+        });
+        std::fs::write(&rows[1].path, b"keep").unwrap();
+        assert!(preflight(&rows, 1, &base()).is_err());
+        assert_eq!(std::fs::read(&rows[1].path).unwrap(), b"keep");
+        assert!(!Path::new(&rows[0].path).exists());
+        std::fs::remove_file(&rows[1].path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_outputs_reject_aliases_and_dangling_links() {
+        use std::os::unix::fs::symlink;
+        let dir = Workspace::new(&std::env::temp_dir()).unwrap();
+        let child = Workspace::new(&dir.0).unwrap();
+        let alias = dir.0.join("alias");
+        symlink(&child.0, &alias).unwrap();
+        let first = row(&child.0, "movie.mp4", SceneMp4);
+        let mut rows = [first, row(&dir.0, "movie.mp4", SceneMp4)];
+        assert!(preflight(&rows, 1, &base()).is_ok());
+        rows[1] = row(&alias, "movie.mp4", SceneMp4);
+        assert!(preflight(&rows, 1, &base()).is_err());
+        rows[1] = row(&alias, "../movie.mp4", SceneMp4);
+        rows[0] = row(&dir.0, "movie.mp4", SceneMp4);
+        assert!(preflight(&rows, 1, &base()).is_err());
+        symlink("missing", &rows[0].path).unwrap();
+        assert!(preflight(&rows[..1], 1, &base()).is_err());
+        std::fs::remove_file(&rows[0].path).unwrap();
+        std::fs::remove_file(alias).unwrap();
+    }
+}
