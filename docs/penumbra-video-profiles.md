@@ -20,8 +20,33 @@ and in the worker. Use an absolute local path with even dimensions of at
 least 16 pixels per side. The output window can contain 1–3600 frames.
 
 Coverage uses straight alpha on PNG input. A modeled floor is geometry and
-will remain visible. There is no shadow-only pass here. Physical glass
-transmission and incompatible display effects require a scene background.
+will remain visible. A transparent Final shot can instead supply a virtual
+horizontal receiver in its saved GPU job options. For example, with a product
+entirely above Z = -30 mm and a camera looking down:
+
+```json
+{
+  "method": "gpu_path",
+  "transparent_background": true,
+  "options": {
+    "shadow_catcher": {
+      "center_mm": [4, 0, -30],
+      "half_extent_mm": [70, 70],
+      "opacity": 0.375
+    }
+  }
+}
+```
+
+With scene lighting, the coverage profiles retain this rectangle in world
+coordinates. Keep it below every exported pose. A blocked sample from the
+implicit sun adds alpha with the specified opacity (0 to 1, default 1).
+The receiver contributes no product illumination. Use opaque, untextured
+bodies without stage panels, an HDR environment, a studio preset or an active
+light track. Scene MP4 removes the receiver from its temporary job only.
+The saved shot keeps its receiver for subsequent transparent exports.
+
+Physical glass transmission and incompatible display effects require a scene background.
 A dissolve weights the two display colours by their coverage. Neither
 transparent video profile is a linear EXR master.
 
@@ -44,3 +69,9 @@ The ignored native test
 Penumbra GPU host and FFmpeg with libvpx-vp9, QTRLE and subtitle support.
 It decodes the trimmed motion, checks matching alpha in both containers,
 detects a static mask, and reads back the captions.
+
+The ignored native test
+`native_video_shadow_catcher_moves_in_both_coverage_profiles` exports the
+same four hinge poses with a zero-opacity control and a weighted receiver.
+It compares the decoded WebM and MOV alpha planes, checks that the extra
+coverage moves and verifies the opaque MP4 path using the same saved shot.

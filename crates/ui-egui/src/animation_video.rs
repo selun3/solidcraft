@@ -519,6 +519,11 @@ fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraf
     job.denoise_diagnostics = false;
     job.linear_exr = false;
     let coverage = profile != VideoProfile::SceneMp4;
+    if !coverage {
+        // This receiver contributes only to alpha. Drop it on the export
+        // copy before validating the opaque shot or applying a studio.
+        job.shadow_catcher = None;
+    }
     setup.job = Some(RenderJob::GpuPath { options: job, transparent_background: coverage });
     if let Some(environment) = options.environment.as_deref() {
         let name = (0..=s.doc.render.setups.len())
@@ -765,6 +770,9 @@ fn caption_track(study: &solidcraft_engine::doc::motion::MotionStudy, span: Expo
 // a second camera during a dissolve must not append the same light twice.
 fn frame_lighting(base: &GpuJob, key: solidcraft_engine::doc::study_light::LightKey) -> Result<Value> {
     use solidcraft_engine::render::job::{DirectionalLightOptions, DirectionalLights};
+    if base.shadow_catcher.is_some() {
+        return Err("A shadow catcher requires implicit sunlight. Mute the animated light track or use scene MP4.".into());
+    }
     let mut rig = base.lighting.unwrap_or_default();
     let mut lights: Vec<_> = rig.directional_lights.iter().copied().collect();
     if base.lighting.is_none() && base.environment.is_none() && base.hdr.is_none() {
@@ -1325,6 +1333,111 @@ mod tests {
         let error = plan(&mut source.scratch(), &options, camera, VideoProfile::CoverageWebm).unwrap_err();
         assert!(error.contains("backdrop"), "{error}");
         assert!(plan(&mut source.scratch(), &options, camera, VideoProfile::SceneMp4).is_ok());
+        assert!(Arc::ptr_eq(&source.doc, &doc));
+    }
+
+    fn shadow_video_fixture() -> (solidcraft_engine::Session, Value, solidcraft_viewport::Camera, Options) {
+        let (mut source, motion, _, mut options) = swinging_studio_fixture();
+        // Keep both the hinged leaf and its projected shadow in view.
+        let camera: solidcraft_viewport::Camera =
+            serde_json::from_value(json!({"target":[4,-8,-10],"yaw":0.5,"pitch":1.23,"distance":125.0,"fov":0.85})).unwrap();
+        for (name, opacity) in [("Shadow", 0.375), ("Control", 0.0)] {
+            let panel = json!({"center_mm":[4.0,0.0,-30.0],"half_extent_mm":[70.0,70.0],"opacity":opacity});
+            let job = json!({"method":"gpu_path","transparent_background":true,"options":{"shadow_catcher":panel}});
+            command(&mut source, "render.settings.set", &json!({"name":name,"set":{"mode":"final","camera":camera,"job":job}})).unwrap();
+        }
+        options.shot = Some("Shadow".into());
+        options.environment = None;
+        (source, motion, camera, options)
+    }
+
+    #[test]
+    fn video_shadow_catcher_is_only_removed_from_the_opaque_copy() {
+        use solidcraft_engine::doc::study_light::LightKey;
+        let (source, motion, camera, mut options) = shadow_video_fixture();
+        let doc = source.doc.clone();
+        let saved = doc.render.setups["Shadow"].clone();
+        let Some(RenderJob::GpuPath { options: authored, .. }) = &saved.job else { panic!() };
+        let receiver = authored.shadow_catcher.unwrap();
+        assert_eq!(receiver.opacity, 0.375);
+        let span = ExportSpan::new(16, Some(5..9)).unwrap();
+        let mut count = 0;
+        source
+            .visit_animation_poses(
+                &motion,
+                span.solver_pose_count(),
+                span.output(),
+                || false,
+                |_, pose| {
+                    let bounds = solidcraft_engine::product_scene::extract(pose)?.bounds;
+                    assert!(!bounds.is_empty() && bounds.min.z > receiver.center_mm[2]);
+                    count += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 4);
+        let light = LightKey { step: 4., intensity: 5., azimuth: 90., elevation: 0. };
+        for profile in [VideoProfile::SceneMp4, VideoProfile::CoverageWebm, VideoProfile::CoverageMov] {
+            let request = plan(&mut source.scratch(), &options, camera, profile).unwrap();
+            let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).unwrap();
+            setup.validate().unwrap();
+            let Some(RenderJob::GpuPath { transparent_background, options: job }) = setup.job else { panic!() };
+            let coverage = profile != VideoProfile::SceneMp4;
+            assert_eq!(transparent_background, coverage);
+            assert_eq!(job.shadow_catcher, if coverage { authored.shadow_catcher } else { None });
+            assert_eq!(frame_lighting(&job, light).is_err(), coverage);
+        }
+        options.environment = Some("NATIVE-STUDIO-006".into());
+        for profile in [VideoProfile::CoverageWebm, VideoProfile::CoverageMov] {
+            let error = plan(&mut source.scratch(), &options, camera, profile).unwrap_err();
+            assert!(error.contains("shadow catcher"), "{error}");
+        }
+        let mp4 = plan(&mut source.scratch(), &options, camera, VideoProfile::SceneMp4).unwrap();
+        assert!(mp4["settings"]["job"]["options"].get("shadow_catcher").is_none());
+        assert_eq!(source.doc.render.setups["Shadow"], saved);
+        assert!(Arc::ptr_eq(&source.doc, &doc));
+    }
+
+    #[test]
+    #[ignore = "native Penumbra and FFmpeg integration"]
+    fn native_video_shadow_catcher_moves_in_both_coverage_profiles() {
+        let (mut source, motion, camera, options) = shadow_video_fixture();
+        source.register_render_job_host(crate::render_workspace::animation_video_new_host().unwrap()).unwrap();
+        let doc = source.doc.clone();
+        let span = ExportSpan::new(16, Some(5..9)).unwrap();
+        let output = Workspace::new(&std::env::temp_dir()).unwrap();
+        let alpha = |shot: &str, filename: &str| {
+            let path = output.0.join(filename);
+            let opts = Options { shot: Some(shot.into()), ..options.clone() };
+            let control = JobControl::default();
+            encode(&mut source.scratch(), &motion, &path, span, &opts, camera, &control).unwrap();
+            assert_eq!(control.snapshot().done, 4);
+            let mut decoder = Command::new("ffmpeg");
+            decoder.args(["-v", "error", "-threads", "1"]);
+            if filename.ends_with(".webm") {
+                decoder.args(["-c:v", "libvpx-vp9"]);
+            }
+            let raw = decoder
+                .arg("-i")
+                .arg(path)
+                .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(raw.status.success(), "{}", String::from_utf8_lossy(&raw.stderr));
+            assert_eq!(raw.stdout.len(), 4 * 160 * 90 * 4);
+            raw.stdout.into_iter().skip(3).step_by(4).collect::<Vec<_>>()
+        };
+        let product = alpha("Control", "control.mov");
+        let shadow = alpha("Shadow", "shadow.mov");
+        assert_eq!(shadow, alpha("Shadow", "shadow.webm"));
+        let extra: Vec<_> = shadow.iter().zip(product).map(|(&s, p)| s.checked_sub(p).unwrap()).collect();
+        let pixels = 160 * 90;
+        for frame in extra.chunks_exact(pixels) {
+            assert!(frame.iter().any(|&a| a > 0) && frame.iter().all(|&a| a <= 96));
+        }
+        assert_ne!(&extra[..pixels], &extra[3 * pixels..]);
+        assert!(alpha("Shadow", "scene.mp4").iter().all(|&a| a == 255));
         assert!(Arc::ptr_eq(&source.doc, &doc));
     }
 
