@@ -1302,6 +1302,33 @@ mod tests {
     }
 
     #[test]
+    fn coverage_video_keeps_shot_camera_and_studio_and_rejects_a_baked_backdrop() {
+        let (mut source, _, camera, mut options) = swinging_studio_fixture();
+        let saved = solidcraft_viewport::Camera { yaw: camera.yaw + 0.4, ..camera };
+        let mut job = json!({"method":"gpu_path","options":{"samples":37,"linear_exr":true}});
+        command(&mut source, "render.settings.set", &json!({"name":"Hero","set":{"mode":"final","camera":saved,"job":job}})).unwrap();
+        options.shot = Some("Hero".into());
+        let doc = source.doc.clone();
+        for profile in [VideoProfile::CoverageWebm, VideoProfile::CoverageMov] {
+            let request = plan(&mut source.scratch(), &options, camera, profile).unwrap();
+            let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).unwrap();
+            assert_eq!(setup.camera, doc.render.setups["Hero"].camera);
+            assert!(setup.stage.iter().any(|panel| panel.id == "studio_ground"));
+            let Some(RenderJob::GpuPath { transparent_background, options }) = setup.job else { panic!() };
+            assert!(transparent_background && !options.linear_exr);
+            assert!(Arc::ptr_eq(&source.doc, &doc));
+        }
+        options.environment = None;
+        job["options"]["backdrop"] = json!({"mode":"radial","first_srgb":[230,220,200],"second_srgb":[25,35,45],"center":[0.4,0.3],"radius":0.8});
+        command(&mut source, "render.settings.set", &json!({"name":"Hero","set":{"job":job}})).unwrap();
+        let doc = source.doc.clone();
+        let error = plan(&mut source.scratch(), &options, camera, VideoProfile::CoverageWebm).unwrap_err();
+        assert!(error.contains("backdrop"), "{error}");
+        assert!(plan(&mut source.scratch(), &options, camera, VideoProfile::SceneMp4).is_ok());
+        assert!(Arc::ptr_eq(&source.doc, &doc));
+    }
+
+    #[test]
     fn coverage_video_paths_select_an_explicit_profile_and_keep_the_saved_design() {
         let (source, _, camera, mut options) = swinging_studio_fixture();
         options.environment = None;
