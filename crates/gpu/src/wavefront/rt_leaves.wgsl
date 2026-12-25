@@ -1,12 +1,16 @@
+fn rt_local_ray(o:vec3<f32>, d:vec3<f32>) -> bool {
+    let extent=max(abs(nodes[0].lo),abs(nodes[0].hi));
+    let limit=16.0*max(1.0,max(extent.x,max(extent.y,extent.z)));
+    return !any(abs(o)>vec3(limit)) && !any((d!=vec3(0.0)) & (abs(d)<vec3(1e-18)));
+}
+
 // The hardware query only proposes packed BVH leaves. Test the original
 // boxes and triangles below, in the same order as the software stack.
 // Unsupported rays or too many candidates restart from node zero.
 fn rt_leaf_stack(o:vec3<f32>, d:vec3<f32>, end:f32, stack:ptr<function,array<u32,32>>) -> u32 {
     if camera.optical_meta.x!=0u || camera.optical_meta.z!=0u || !(end>EPS) {return MISS;}
     if !box_hit(nodes[0],o,d,end,false,false) {return 0u;}
-    let extent=max(abs(nodes[0].lo),abs(nodes[0].hi));
-    let limit=16.0*max(1.0,max(extent.x,max(extent.y,extent.z)));
-    if any(abs(o)>vec3(limit)) || any((d!=vec3(0.0)) & (abs(d)<vec3(1e-18))) {return MISS;}
+    if !rt_local_ray(o,d) {return MISS;}
     var q:ray_query;
     rayQueryInitialize(&q,rt_scene,RayDesc(2u,255u,0.0,end,o,d));
     var total=0u;
@@ -44,4 +48,33 @@ fn rt_leaf_stack(o:vec3<f32>, d:vec3<f32>, end:f32, stack:ptr<function,array<u32
         total++;
     }
     return total;
+}
+
+// Opaque visibility probes only consume the presence of a blocker. A
+// procedural candidate is never proof of occlusion on its own. Recheck
+// the original box and bounded triangle test, including the source and
+// receiver exclusions. No sorting or 32-leaf limit for these probes.
+fn rt_blocker(o:vec3<f32>, d:vec3<f32>, end:f32, excluded:u32) -> Hit {
+    let retry=Hit(end,MISS,1u);
+    let clear=Hit(end,MISS,0u);
+    if camera.optical_meta.x!=0u || camera.optical_meta.z!=0u || !(end>EPS) {return retry;}
+    if !box_hit(nodes[0],o,d,end,false,false) {return clear;}
+    if !rt_local_ray(o,d) {return retry;}
+    var q:ray_query;
+    rayQueryInitialize(&q,rt_scene,RayDesc(2u,255u,0.0,end,o,d));
+    while rayQueryProceed(&q) {
+        let hit=rayQueryGetCandidateIntersection(&q);
+        if hit.kind!=RAY_QUERY_INTERSECTION_AABB || hit.primitive_index>=arrayLength(&nodes) {return retry;}
+        let leaf=nodes[hit.primitive_index];
+        if leaf.count==0u || !box_hit(leaf,o,d,end,false,false) {continue;}
+        for (var i=0u;i<leaf.count;i++) {
+            let index=leaf.start+i;
+            if index==excluded {continue;}
+            let t=triangles[index];
+            if t.color.w<0.0 && camera.optical[0].planes[4].w>0.0 {continue;}
+            let dist=triangle_hit(t,o,d,end);
+            if dist<end {return Hit(dist,index,0u);}
+        }
+    }
+    return clear;
 }
