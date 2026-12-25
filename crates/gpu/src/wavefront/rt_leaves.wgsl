@@ -16,10 +16,10 @@ fn rt_leaf_stack(o:vec3<f32>, d:vec3<f32>, end:f32, stack:ptr<function,array<u32
         if hit.kind!=RAY_QUERY_INTERSECTION_AABB || index>=arrayLength(&nodes) {return MISS;}
         let leaf=nodes[index];
         if leaf.count==0u || !box_hit(leaf,o,d,end,false,false) {continue;}
-        // Right children are popped first, so the stack must be sorted
-        // by triangle offset, not node index or intersection distance.
+        // The host verified increasing triangle offsets in leaf index
+        // order. Pop right children first without fetching prior nodes.
         var pos=total;
-        while pos>0u && nodes[(*stack)[pos-1u]].start>leaf.start {pos--;}
+        while pos>0u && (*stack)[pos-1u]>index {pos--;}
         // A procedural primitive may produce more than one candidate.
         if pos>0u && (*stack)[pos-1u]==index {continue;}
         if total>=32u {return MISS;}

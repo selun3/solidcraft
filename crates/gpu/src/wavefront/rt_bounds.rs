@@ -25,11 +25,21 @@ pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>
     let pad = (16.0 * extent) * 8.0e-6;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(nodes.len() * 24)?;
+    // The shader orders candidates by node index. Verify that leaves in
+    // this order partition the packed triangles from left to right, even
+    // when the tree came from the layout cache or a refit.
+    let mut next = 0;
     for node in nodes {
         let mut b = read_bounds(node)?;
-        if node[28..32] == [0; 4] {
+        let count = u32::from_le_bytes(node[28..32].try_into()?) as usize;
+        if count == 0 {
             b.copy_within(0..3, 3);
         } else {
+            let start = u32::from_le_bytes(node[12..16].try_into()?) as usize;
+            if start != next || count > 4 || count > triangles - next {
+                return Err("unsupported RT leaf range or order".into());
+            }
+            next += count;
             for k in 0..3 {
                 b[k] -= pad;
                 b[k + 3] += pad;
@@ -42,19 +52,57 @@ pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>
             bytes.extend_from_slice(&x.to_le_bytes());
         }
     }
+    if next != triangles {
+        return Err("incomplete RT leaf partition".into());
+    }
     Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{build_layout, parallel_layout::tests::fixture};
     use super::*;
+
+    fn tree_with_ranges(ranges: &[(u32, u32)]) -> Vec<u8> {
+        let mut tree = vec![0_u8; ranges.len() * 32];
+        for (node, &(start, count)) in tree.chunks_exact_mut(32).zip(ranges) {
+            node[12..16].copy_from_slice(&start.to_le_bytes());
+            node[28..32].copy_from_slice(&count.to_le_bytes());
+        }
+        tree
+    }
+
+    #[test]
+    fn rt_bounds_accept_median_layouts_and_reject_reversed_leaf_indices() {
+        for n in (1..=129).chain([1822, 9796]) {
+            let tree = build_layout(&mut fixture(n, 1)).unwrap();
+            assert!(boxes(&tree, n, u32::MAX).is_ok(), "triangle count {n}");
+        }
+        // Nine triangles normally split 4 + 5. Splitting 5 + 4 instead
+        // places the right leaf before both left descendants in storage.
+        let canonical = tree_with_ranges(&[(1, 0), (0, 4), (3, 0), (4, 2), (6, 3)]);
+        let reversed = tree_with_ranges(&[(1, 0), (3, 0), (5, 4), (0, 3), (3, 2)]);
+        assert!(boxes(&canonical, 9, 5).is_ok());
+        assert!(boxes(&reversed, 9, 5).is_err());
+    }
+
+    #[test]
+    fn rt_bounds_reject_invalid_leaf_partitions() {
+        for start in [0, 1, 3, u32::MAX] {
+            let tree = tree_with_ranges(&[(1, 0), (0, 2), (start, 3)]);
+            assert!(boxes(&tree, 5, 3).is_err(), "second leaf starts at {start}");
+        }
+        let tree = tree_with_ranges(&[(1, 0), (0, 2), (2, 3)]);
+        assert!(boxes(&tree, 4, 3).is_err());
+        assert!(boxes(&tree, 6, 3).is_err());
+        assert!(boxes(&tree_with_ranges(&[(0, 5)]), 5, 1).is_err());
+    }
+
     #[test]
     fn rt_bounds_preserve_indices_and_only_expand_leaves() {
-        let mut tree = vec![0_u8; 3 * 32];
+        let mut tree = tree_with_ranges(&[(1, 0), (0, 2), (2, 3)]);
         for (i, node) in tree.chunks_exact_mut(32).enumerate() {
-            node[12..16].copy_from_slice(&1u32.to_le_bytes());
             node[16..20].copy_from_slice(&(4.0 - i as f32).to_le_bytes());
-            node[28..32].copy_from_slice(&(i as u32).to_le_bytes());
         }
         let bytes = boxes(&tree, 5, 3).unwrap();
         assert_eq!(bytes.len(), 72);
