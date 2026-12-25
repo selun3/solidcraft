@@ -1,0 +1,82 @@
+# Penumbra Final optical boundaries
+
+Generate nine small synthetic SolidCraft documents from the checkout root.
+Python 3.11+ and its standard library suffice for generation and CPU tests.
+Use an existing output directory outside the checkout. The generator creates
+a **new** scenes directory and prints SHA-256 values pinned by the tests.
+The optional tenth file only enables retention of the axial linear master.
+
+```bash
+tools=docs/penumbra-rt-query
+python3 -B -m unittest discover -s "$tools/optical" -p test_optical.py
+python3 -B "$tools/optical/generate.py" "$OUT/scenes" --linear-axial
+```
+
+All shots use millimetres, 96 × 96 pixels, eight samples, depth 12, seed
+2026, white illumination and no denoising.
+
+| Case | What it exercises |
+| --- | --- |
+| axial | Both flat caps of a closed cylinder, IOR 1, absorption only |
+| refract | Same geometry, IOR 1.474, possible internal reflections |
+| inner, tangent, outer | Camera target X of 11.92, 12 and 12.08 across a radius 12 cylinder. Tangency is nominal due to tessellation and subpixel sampling. |
+| near, separated | Nested media of IOR 1.33 and 1.15. Front gaps 0.002 and 0.030 bracket the 0.006352 guard at nominal distance 794 (8e-6 × 794). |
+| touch, cross | Zero gap and 0.025 overlap. Both violate the strict clearance above 0.001. |
+
+## Positive comparisons
+
+Follow the [Final pilot](../FINAL.md) to build matching disposable fixtures
+and reserve the idle GPU. Keep the exclusive lock for the entire loop.
+Use the same source revision for shader verification and both binaries.
+
+```bash
+export RT_WITNESS_EXCLUSIVE=1
+for case in axial refract inner tangent outer near separated; do
+  python3 -B "$tools/benchmark_final.py" --baseline "$OUT/standard" \
+    --probe "$OUT/probe" --scene "$OUT/scenes/$case.sc" \
+    --setup 'Optics | Penumbra' --output "$OUT/check-$case" \
+    --gpu-busy "$GPU_BUSY" --lock-fd "$LOCK_FD" --rounds 1 || exit 1
+done
+```
+
+The harness separates first runs and measures ABBA followed by BAAB. Require
+the expected software and hardware route diagnostics and byte-identical PNGs.
+These checks cannot establish per-ray hardware coverage or physical accuracy.
+
+Keep **touch** and **cross** out of the benchmark. In separate strict CLI
+validation runs on each arm, request the same shot with a fresh output path.
+Require exit 1 with InvalidScene for touching or overlapping surfaces before
+RT setup, and no output image. A driver or parser error fails this control.
+
+## Independent axial reference
+
+Use the desktop Final path for axial-linear.sc because the CLI exports PNG.
+Open the saved Optics | Penumbra setup, keep its orthographic camera at
+distance 16 aimed at the origin with zero yaw, pitch and roll, and export
+the completed job's linear EXR on each arm under the same reservation.
+
+The footprint's corner radius is 6.4 × √2 mm, inside the 12 mm radius.
+At IOR 1 every axial path traverses 12 mm between caps. With a unit white
+environment, Beer–Lambert predicts linear RGB exp(−12 × σ), where
+σ = (0.01, 0.03, 0.025) per mm. Expect (0.88692044, 0.69767633, 0.74081822).
+Check all pixels before exposure, tone mapping or display conversion.
+For example, with optional OpenEXR 3.5 and NumPy:
+
+```python
+import OpenEXR
+import numpy as np
+
+def check(path):
+    with OpenEXR.File(path) as image:
+        pixels = image.channels()["RGBA"].pixels.copy()
+    assert pixels.shape == (96, 96, 4) and pixels.dtype == np.float32
+    assert np.isfinite(pixels).all() and (pixels[..., 3] == 1).all()
+    expected = np.exp(-12 * np.array([0.01, 0.03, 0.025]))
+    assert np.abs(pixels[..., :3] - expected).max() <= 2e-4
+    return pixels.tobytes()
+
+assert check("A.exr") == check("B.exr")
+```
+
+Decoded float equality excludes container metadata. This analytical check
+only applies to the axial IOR 1 control.
