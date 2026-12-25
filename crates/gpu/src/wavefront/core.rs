@@ -1045,7 +1045,7 @@ pub(super) struct Run {
     // The device flag only requests conversion. Every reader of this
     // buffer must use the node layout that was actually uploaded.
     threaded_active: bool,
-    opaque_trace: bool,
+    opaque_camera_only: bool,
     analytic_trace: bool,
     pub(super) sample: u32,
 }
@@ -1478,7 +1478,8 @@ impl Run {
         let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
         check("route")?;
         let rt = if let Some(leaves) = rt_plan.route(triangle_count, &camera) {
-            let attempt = rt_host::prepare(&gpu, &geo, leaves.then_some(node.as_slice()), &source, binding_count, retain, check);
+            let leaf_inputs = leaves.then_some((node.as_slice(), camera.as_slice()));
+            let attempt = rt_host::prepare(&gpu, &geo, leaf_inputs, &source, binding_count, retain, check);
             resolve_rt_setup(attempt, cancel, |error| {
                 gpu.ensure_available()?;
                 rt_host::fallback(error);
@@ -1610,6 +1611,7 @@ impl Run {
             gpu,
             params,
             ordinals,
+            opaque_camera_only: opaque_trace || rt.as_ref().is_some_and(|p| p.opaque_shadow),
             _rt_scene: rt.map(|p| p.scene),
             primitive_buffer: triangles,
             bvh,
@@ -1631,7 +1633,6 @@ impl Run {
             timestamp_profile,
             sparse_tail,
             threaded_active,
-            opaque_trace,
             analytic_trace,
             sample: 0,
         })
@@ -1676,7 +1677,7 @@ impl Run {
         if self.analytic_trace && !traversal_specialization::analytic_camera(camera) {
             return Err("incompatible camera for analytic traversal".into());
         }
-        if self.opaque_trace && !traversal_specialization::opaque_camera(camera) {
+        if self.opaque_camera_only && !traversal_specialization::opaque_camera(camera) {
             return Err("optical camera cannot reuse an opaque-specialized pipeline".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
