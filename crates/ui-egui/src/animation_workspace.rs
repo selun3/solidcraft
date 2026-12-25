@@ -1389,7 +1389,7 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                     return;
                 }
                 if state.marker_editor.open {
-                    if let Some(markers)=state.marker_editor.controls(app,ui,study,&mut state.cursor,editable){
+                    if let Some(markers)=state.marker_editor.controls(app,ui,study,&mut state.cursor,&mut state.time_range,editable){
                         state.metadata_request=Some((app.session.revision,study.id,json!({"study":study.id,"markers":markers})));
                     }
                     if ui_kit::text_button(ui,tr!(app,"Motion"),true).clicked(){state.marker_editor.reset();}
@@ -2511,8 +2511,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             state.clip_editor.reset();
                                             state.light_editor = None;
                                             state.visibility_editor = None;
-                                            state.marker_editor.select(mark);
-                                            state.cursor = step;
+                                            state.marker_editor.select(mark, &mut state.cursor, &mut state.time_range, study.steps);
                                             state.playing = false;
                                             state.properties_tab = true;
                                             state.selected_keys.clear();
