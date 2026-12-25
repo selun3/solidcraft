@@ -152,11 +152,19 @@ fn checked<T>(device: &w::Device, create: impl FnOnce() -> T) -> Result<T> {
     Ok(value)
 }
 
+fn checked_setup<T>(gpu: &Device, create: impl FnOnce() -> T) -> Result<T> {
+    gpu.ensure_available()?;
+    let value = checked(&gpu.device, create)?;
+    // A loss callback can run independently of the scoped API errors.
+    gpu.ensure_available()?;
+    Ok(value)
+}
+
 // Setup can retry on the ordinary pipeline before submission or after a
 // confirmed fence. Once submit starts, even an error from its scopes can
 // leave work in flight. Invalidate all Device clones before returning such
 // an error to the fallback gate in core.rs, including on unwind.
-fn submit_and_fence<T>(healthy: &AtomicBool, submit: impl FnOnce() -> Result<T>, wait: impl FnOnce(T) -> Result<()>) -> Result<()> {
+fn submit_and_fence<T>(healthy: &AtomicBool, submit: impl FnOnce() -> Result<T>, wait: impl FnOnce(T) -> Result<w::PollStatus>) -> Result<()> {
     struct Pending<'a> {
         healthy: &'a AtomicBool,
         confirmed: bool,
@@ -169,8 +177,18 @@ fn submit_and_fence<T>(healthy: &AtomicBool, submit: impl FnOnce() -> Result<T>,
         }
     }
 
+    if !healthy.load(Ordering::Acquire) {
+        return Err("RT device unavailable before submission".into());
+    }
     let mut pending = Pending { healthy, confirmed: false };
-    wait(submit()?)?;
+    // Even if device loss races submit, wait for the returned index before
+    // dropping the build inputs. A poll alone is not a completion receipt.
+    if !wait(submit()?)?.wait_finished() {
+        return Err("RT build fence not confirmed".into());
+    }
+    if !healthy.load(Ordering::Acquire) {
+        return Err("RT device lost during build".into());
+    }
     // Never set healthy to true: device loss may have raced the fence.
     pending.confirmed = true;
     Ok(())
@@ -189,7 +207,7 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
         index_count: None,
         flags: w::AccelerationStructureGeometryFlags::empty(),
     };
-    let (verts, blas, mut tlas) = checked(device, || {
+    let (verts, blas, mut tlas) = checked_setup(gpu, || {
         let verts = device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: Some("Penumbra packed query geometry"),
             contents: bytes,
@@ -216,7 +234,7 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
         (verts, blas, tlas)
     })?;
     tlas[0] = Some(w::TlasInstance::new(&blas, [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.], 0, 255));
-    let commands = checked(device, || {
+    let commands = checked_setup(gpu, || {
         let mut encoder = device.create_command_encoder(&Default::default());
         let entry = w::BlasBuildEntry {
             blas: &blas,
@@ -238,17 +256,12 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool) -> Result<w::Tlas> {
         encoder.build_acceleration_structures([&entry], [&tlas]);
         encoder.finish()
     })?;
-    gpu.ensure_available()?;
-    submit_and_fence(
-        &gpu.healthy,
-        || checked(device, || gpu.queue.submit([commands])),
-        |submitted| {
-            device.poll(w::PollType::Wait { submission_index: Some(submitted), timeout: Some(Duration::from_secs(8)) })?;
-            Ok(())
-        },
-    )?;
-    gpu.ensure_available()?;
+    submit_and_fence(&gpu.healthy, || checked(device, || gpu.queue.submit([commands])), |submitted| wait_for_build(device, submitted))?;
     Ok(tlas)
+}
+
+fn wait_for_build(device: &w::Device, submitted: w::SubmissionIndex) -> Result<w::PollStatus> {
+    Ok(device.poll(w::PollType::Wait { submission_index: Some(submitted), timeout: Some(Duration::from_secs(8)) })?)
 }
 
 pub(super) struct Prepared {
@@ -259,6 +272,7 @@ pub(super) struct Prepared {
 }
 
 pub(super) fn prepare(gpu: &Device, geometry: &[u8], nodes: Option<&[u8]>, source: &str, bindings: u32, retain: bool) -> Result<Prepared> {
+    gpu.ensure_available()?;
     let start = Instant::now();
     let limit = gpu.device.limits().max_blas_primitive_count;
     let triangles = geometry.len() / TRIANGLE_BYTES as usize;
@@ -276,8 +290,9 @@ pub(super) fn prepare(gpu: &Device, geometry: &[u8], nodes: Option<&[u8]>, sourc
     let miss = cached.is_none();
     let pipelines = match cached {
         Some(pipeline) => pipeline,
-        None => checked(&gpu.device, || Arc::new(Pipelines::new(&gpu.device, &source, bindings, true)))?,
+        None => checked_setup(gpu, || Arc::new(Pipelines::new(&gpu.device, &source, bindings, true)))?,
     };
+    gpu.ensure_available()?;
     if diagnostics() {
         let traversal = if nodes.is_some() { "leaves" } else { "triangles" };
         eprintln!(
@@ -347,18 +362,97 @@ mod tests {
     #[test]
     fn rt_completed_fence_preserves_device_health() {
         let healthy = AtomicBool::new(true);
-        submit_and_fence(&healthy, || Ok(()), |()| Ok(())).unwrap();
-        assert!(healthy.load(Ordering::Acquire));
-        submit_and_fence(
-            &healthy,
-            || Ok(()),
-            |()| {
-                healthy.store(false, Ordering::Release);
-                Ok(())
-            },
-        )
-        .unwrap();
+        for status in [w::PollStatus::QueueEmpty, w::PollStatus::WaitSucceeded] {
+            submit_and_fence(&healthy, || Ok(()), |()| Ok(status)).unwrap();
+            assert!(healthy.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn rt_poll_without_a_completion_receipt_retires_device() {
+        let healthy = AtomicBool::new(true);
+        assert!(submit_and_fence(&healthy, || Ok(()), |()| Ok(w::PollStatus::Poll)).is_err());
         assert!(!healthy.load(Ordering::Acquire));
+        assert!(submit_and_fence(&healthy, || -> Result<()> { panic!("submitted on retired device") }, |()| panic!("no wait")).is_err());
+    }
+
+    #[test]
+    fn rt_loss_during_submit_still_waits_and_refuses_the_result() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let callback = healthy.clone();
+        let mut waited = None;
+        let result = submit_and_fence(
+            &healthy,
+            || {
+                callback.store(false, Ordering::Release);
+                Ok(42)
+            },
+            |index| {
+                waited = Some(index);
+                Ok(w::PollStatus::WaitSucceeded)
+            },
+        );
+        assert_eq!(waited, Some(42));
+        assert!(result.is_err());
+        assert!(!healthy.load(Ordering::Acquire));
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn rt_unwind_before_completion_retires_all_views() {
+        for during_wait in [false, true] {
+            let healthy = Arc::new(AtomicBool::new(true));
+            let view = healthy.clone();
+            let result = std::panic::catch_unwind(|| {
+                submit_and_fence(
+                    &healthy,
+                    || {
+                        assert!(during_wait, "injected submit failure");
+                        Ok(())
+                    },
+                    |()| panic!("injected wait failure"),
+                )
+            });
+            assert!(result.is_err());
+            assert!(!view.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native GPU queue"]
+    fn rt_destroyed_device_rejects_build_and_both_views() -> Result<()> {
+        // Use the ordinary device and a marker submission. Exercise the
+        // actual loss callback and fence without requesting experimental
+        // features or inducing a fault in the graphics driver.
+        let gpu = Device::open_tiled_final()?;
+        let view = gpu.strict_view();
+        // An invalid descriptor is caught before submission. The scope must
+        // absorb it, leaving the shared device usable for the marker.
+        let rejected = checked_setup(&gpu, || {
+            gpu.device.create_buffer(&w::BufferDescriptor {
+                label: Some("invalid setup witness"),
+                size: 4,
+                usage: w::BufferUsages::empty(),
+                mapped_at_creation: false,
+            })
+        });
+        assert!(rejected.is_err());
+        assert!(gpu.available() && view.available());
+        let result = submit_and_fence(
+            &gpu.healthy,
+            || checked(&gpu.device, || gpu.queue.submit([])),
+            |index| {
+                view.device.destroy();
+                let status = wait_for_build(&gpu.device, index)?;
+                assert!(status.wait_finished());
+                assert!(!view.available());
+                Ok(status)
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "RT device lost during build");
+        assert!(!gpu.available());
+        assert!(checked_setup::<()>(&view, || panic!("setup on retired device")).is_err());
+        Ok(())
     }
 
     #[test]
