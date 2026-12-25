@@ -39,6 +39,36 @@ impl Drop for StopGuard {
     }
 }
 
+/// Only the worker owns the lease. Cancellation can signal its encoder while a
+/// full stdin pipe blocks the worker. Never hold the slot across a write or wait.
+struct EncoderLease<'a>(&'a JobControl);
+impl<'a> EncoderLease<'a> {
+    fn attach(control: &'a JobControl, child: Child) -> Result<(Self, std::process::ChildStdin)> {
+        let mut guard = StopGuard(child);
+        let input = guard.0.stdin.take().ok_or("FFmpeg input unavailable.")?;
+        let mut slot = control.encoder.lock().unwrap_or_else(|e| e.into_inner());
+        check(&control.cancelled)?;
+        if slot.is_some() {
+            return Err("Video encoder already active.".into());
+        }
+        *slot = Some(guard);
+        Ok((Self(control), input))
+    }
+
+    fn try_wait(&self) -> Result<Option<std::process::ExitStatus>> {
+        let mut slot = self.0.encoder.lock().unwrap_or_else(|e| e.into_inner());
+        let child = slot.as_mut().ok_or("Video encoder unavailable.")?;
+        child.0.try_wait().map_err(|e| e.to_string())
+    }
+}
+impl Drop for EncoderLease<'_> {
+    fn drop(&mut self) {
+        let guard = self.0.encoder.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Reap here, outside the lock, even on an early return or unwind.
+        drop(guard);
+    }
+}
+
 struct Workspace(PathBuf);
 impl Workspace {
     fn new(parent: &Path) -> Result<Self> {
@@ -81,6 +111,7 @@ struct JobControl {
     cancelled: AtomicBool,
     pause_requested: AtomicBool,
     status: Mutex<Telemetry>,
+    encoder: Mutex<Option<StopGuard>>,
 }
 
 impl JobControl {
@@ -154,6 +185,9 @@ impl Task {
 
     pub(crate) fn cancel(&self) {
         self.control.cancelled.store(true, Ordering::Release);
+        if let Some(guard) = self.control.encoder.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let _ = guard.0.kill();
+        }
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
@@ -844,8 +878,7 @@ fn encode(
         .stderr(log)
         .spawn()
         .map_err(|e| format!("Could not start FFmpeg (required for video): {e}"))?;
-    let mut child = StopGuard(ffmpeg);
-    let mut input = child.0.stdin.take().ok_or("FFmpeg input unavailable.")?;
+    let (child, mut input) = EncoderLease::attach(control, ffmpeg)?;
     // The editor timeline has an inclusive endpoint; the video's exact duration uses [0, frames).
     let prepared = started.elapsed();
     let mut pipe_wait = Duration::ZERO;
@@ -923,12 +956,13 @@ fn encode(
     control.record(|s| s.encoding = true);
     let result = loop {
         check(&control.cancelled)?;
-        match child.0.try_wait().map_err(|e| e.to_string())? {
+        match child.try_wait()? {
             Some(result) => break result,
             None => std::thread::sleep(POLL),
         }
     };
     let drain = closing.elapsed();
+    check(&control.cancelled)?;
     if !result.success() {
         use std::io::Read;
         let mut detail = String::new();
@@ -958,6 +992,48 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    fn idle_encoder() -> Child {
+        // Keep the read end open without consuming a frame. Bound failures
+        // independently of the cancellation path under test.
+        Command::new("sleep").arg("8").stdin(Stdio::piped()).spawn().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encoder_cancel_breaks_backpressure_and_releases_the_worker_slot() {
+        let control = Arc::new(JobControl::default());
+        let task = Task { control: control.clone(), total: 1, rx: mpsc::channel().1, pending_host: None };
+        let (lease, mut input) = EncoderLease::attach(&control, idle_encoder()).unwrap();
+        assert!(lease.try_wait().unwrap().is_none());
+        let (started, writing) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let frame = vec![0; 8 * 1024 * 1024];
+            started.send(()).unwrap();
+            input.write_all(&frame)
+        });
+        writing.recv().unwrap();
+        assert!(!writer.is_finished());
+        task.cancel();
+        task.cancel();
+        assert!(writer.join().unwrap().is_err());
+        let status = control.encoder.lock().unwrap().as_mut().unwrap().0.wait().unwrap();
+        assert!(!status.success(), "encoder exited naturally instead of being stopped");
+        drop(lease);
+        assert!(control.encoder.lock().unwrap().is_none());
+        assert!(control.cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encoder_cancel_before_registration_cannot_leave_a_process_attached() {
+        let control = Arc::new(JobControl::default());
+        let task = Task { control: control.clone(), total: 1, rx: mpsc::channel().1, pending_host: None };
+        drop(task);
+        assert!(matches!(EncoderLease::attach(&control, idle_encoder()), Err(e) if e.contains("cancelled")));
+        assert!(control.encoder.lock().unwrap().is_none());
+    }
+
     #[test]
     fn frame_wait_keeps_the_lease_until_release_even_when_cancelled() {
         use solidcraft_engine::render::job::{Phase, Progress};
