@@ -29,6 +29,8 @@ mod marker_editor;
 mod light_editor;
 #[path = "animation_visibility_editor.rs"]
 mod visibility_editor;
+#[path = "animation_mixed_selection.rs"]
+mod mixed_selection;
 #[path = "animation_monitor_layout.rs"]
 mod monitor_layout;
 use key_selection::{MovementKey, Selection};
@@ -1453,6 +1455,7 @@ fn properties_contents(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, state: &
                         movement_clipboard(app, ui, state, study.steps, editable, "properties");
                     }
                 });
+                mixed_selection::show(app, ui, &study.keys, state.selected_keys.keys());
                 for track in &study.keys {
                     let name = app.session.doc.joint(track.joint).map_or_else(|| format!("#{}", track.joint), |j| j.name.clone());
                     let mut label = format!("{name} · {}", track.index + 1);
