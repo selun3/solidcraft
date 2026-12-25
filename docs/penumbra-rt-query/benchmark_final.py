@@ -9,6 +9,7 @@ Every sample starts a new process and includes export and startup.
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,9 @@ import subprocess
 import time
 
 from build_final import shader_sources, verify_shaders
+
+
+THRESHOLD = "below automatic RT work threshold"
 
 
 def require(condition, message):
@@ -57,8 +61,8 @@ def environment(profile, arm, traversal="triangle"):
                SOLIDCRAFT_UPDATE_CHECK="0", PENUMBRA_BENCH_DIAGNOSTICS="1")
     if arm == "B":
         env["SOLIDCRAFT_EXPERIMENTAL_RT"] = "1"
-        if traversal == "leaves":
-            env["SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"] = "1"
+        if traversal in ("leaves", "auto"):
+            env["SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"] = "1" if traversal == "leaves" else "auto"
     for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
                 "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
         folder = profile / key
@@ -67,7 +71,7 @@ def environment(profile, arm, traversal="triangle"):
     return env
 
 
-def route(arm, log, traversal="triangle", *, tagged=False):
+def route(arm, log, traversal="triangle", *, tagged=False, expect=None):
     # Older triangle-only builds predate the traversal field. A leaf-capable
     # build labels both paths, even when running its triangle experiment.
     suffix = ",traversal=triangles" if tagged else ""
@@ -78,6 +82,13 @@ def route(arm, log, traversal="triangle", *, tagged=False):
         require(not lines, "baseline entered an RT route")
     else:
         require(lines, "no RT diagnostic")
+    if traversal == "auto" and arm == "B":
+        require(len(lines) == 1, "expected exactly one automatic RT decision")
+        if expect == "threshold":
+            require(lines == ["PERF_ROUTE,rt_fallback," + THRESHOLD], "wrong threshold fallback")
+            return []
+        require(expect in ("triangles", "leaves"), "specify the expected automatic route")
+        suffix = ",traversal=" + expect
     setup = []
     for line in lines:
         match = re.fullmatch(r"PERF_ROUTE,rt_query,triangles=(\d+),pack_build_fence_us=(\d+),setup_us=(\d+)"
@@ -87,6 +98,48 @@ def route(arm, log, traversal="triangle", *, tagged=False):
         require(triangles > 0 and total >= build, "invalid setup diagnostic")
         setup.append(dict(triangles=triangles, pack_build_fence_us=build, setup_us=total))
     return setup
+
+
+def auto_receipt(data, png_size):
+    preflight, export = data["preflight"], data["export"]
+    frame, resolved = export["frame"], preflight["resolved"]
+    require(export["format"] == "png" and frame["png_bytes"] == export["bytes"] == png_size,
+            "inconsistent PNG export")
+    require(all(frame[k] == resolved[k] for k in ("executor", "width", "height")),
+            "preflight and frame differ")
+    master = export.get("linear_master")
+    require(preflight["options"]["linear_exr"] is (master is not None), "missing or unexpected master")
+    if master is not None:
+        require(master["bytes"] > 0 and re.fullmatch("[0-9a-f]{64}", master["sha256"]), "invalid master")
+    admission = preflight["admission"]
+    memory = admission["host_memory"]
+    require(memory["policy"] == "available_ram" and memory["required_bytes"] == admission["estimated_total_bytes"],
+            "inconsistent host memory")
+    # Available RAM varies during the trial. Compare the deterministic plan.
+    plan = {key: admission[key] for key in ("triangles", "geometry_bytes", "pixel_scratch_bytes",
+                                           "encoded_limit", "preparation_bytes", "estimated_total_bytes")}
+    require(all(type(v) is int and v >= 0 for v in plan.values()), "invalid admission")
+    return dict(plan=plan, master=master, settings={k: preflight[k] for k in ("options", "request", "resolved")})
+
+
+def compare_auto(baseline, actual, arm, expect, setup):
+    require(actual["settings"] == baseline["settings"], "Final settings changed")
+    require(actual["master"] == baseline["master"], "linear master changed")
+    plan = baseline["plan"].copy()
+    count = plan["triangles"]
+    charge = 0
+    if arm == "B":
+        if expect == "threshold":
+            require(not setup and count < 65_536, "invalid threshold refusal")
+        else:
+            minimum = 65_536 if expect == "leaves" else 8_192
+            require(minimum <= count <= 262_144 and len(setup) == 1 and setup[0]["triangles"] == count,
+                    "ineligible or changed triangle count")
+            charge = (2 << 20) + 256 * count
+            for key in ("preparation_bytes", "estimated_total_bytes"):
+                plan[key] += charge
+    require(actual["plan"] == plan, "unexpected RT admission charge or changed plan")
+    return charge
 
 
 def stats(values):
@@ -106,6 +159,10 @@ def run(args):
     exclusive(args.lock_fd)
     require(args.rounds >= 1 and args.timeout > 0 and 0 <= args.max_busy <= 100
             and args.idle_timeout >= 0, "invalid measurement settings")
+    expect = getattr(args, "expect", None)
+    automatic = args.traversal == "auto"
+    require((expect in ("triangles", "leaves", "threshold")) if automatic else expect is None,
+            "--expect is required and only valid for --traversal auto")
     binaries = {"A": args.baseline.resolve(strict=True), "B": args.probe.resolve(strict=True)}
     scene = args.scene.resolve(strict=True)
     inputs = {**binaries, "scene": scene}
@@ -113,9 +170,14 @@ def run(args):
     try:
         sources = shader_sources(args.source)
         tagged = "rt_leaves.wgsl" in sources
-        if args.traversal == "leaves" and not tagged:
+        if args.traversal in ("leaves", "auto") and not tagged:
             raise ValueError("the selected composer does not include rt_leaves.wgsl")
         shaders = verify_shaders(binaries.values(), sources)
+        if automatic:
+            host = args.source / "crates/gpu/src/wavefront/rt_host.rs"
+            with binaries["B"].open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as probe:
+                if THRESHOLD not in host.read_text() or probe.find(THRESHOLD.encode()) < 0:
+                    raise ValueError("the checkout and probe must support automatic RT selection")
     except (OSError, ValueError) as error:
         raise ValueError(f"{error}. Set --source to the exact checkout used to build both CLIs") from error
     work = args.output.resolve()
@@ -126,6 +188,8 @@ def run(args):
                 cold_order="AB", measured_order=order,
                 max_busy=args.max_busy, timeout=args.timeout, idle_timeout=args.idle_timeout,
                 device={k: os.environ.get(k) for k in ("MESA_VK_DEVICE_SELECT", "VK_DRIVER_FILES")})
+    if automatic:
+        meta["expect"] = expect
     (work / "inputs.json").write_text(json.dumps(meta, indent=2))
     rows = []
     reference = None
@@ -151,7 +215,7 @@ def run(args):
         frame = data["export"]["frame"]
         require(data["preflight"]["resolved"]["profile"]["mode"] == "final"
                 and frame["executor"] == "wavefront-v2-experimental", "wrong Final executor")
-        setup = route(arm, result.stderr.decode(errors="replace"), args.traversal, tagged=tagged)
+        setup = route(arm, result.stderr.decode(errors="replace"), args.traversal, tagged=tagged, expect=expect)
         png = out.read_bytes()
         digest = hashlib.sha256(png).hexdigest()
         require(png.startswith(b"\x89PNG\r\n\x1a\n") and digest == frame["png_sha256"],
@@ -160,6 +224,13 @@ def run(args):
             reference = png
         row = dict(index=i, phase=phase, arm=arm, wall_ms=elapsed, rt=setup,
                    png_sha256=digest, exact=png == reference, **load)
+        if automatic:
+            receipt = auto_receipt(data, len(png))
+            if i == 0:
+                baseline = receipt
+            charge = compare_auto(baseline, receipt, arm, expect, setup)
+            row.update(route="ordinary" if arm == "A" else expect, admission=receipt["plan"],
+                       rt_reserve_bytes=charge, linear_master=receipt["master"])
         rows.append(row)
         with (work / "runs.jsonl").open("a") as log:
             print(json.dumps(row), file=log)
@@ -176,8 +247,10 @@ def main():
     parser.add_argument("--lock-fd", type=int, action="append", required=True)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[2],
                         help="checkout supplying the expected shaders (default: this script's checkout)")
-    parser.add_argument("--traversal", choices=("triangle", "leaves"), default="triangle",
+    parser.add_argument("--traversal", choices=("triangle", "leaves", "auto"), default="triangle",
                         help="RT probe geometry (leaves requires an AABB-capable --source and both matching CLIs)")
+    parser.add_argument("--expect", choices=("triangles", "leaves", "threshold"),
+                        help="required only with --traversal auto, including for a measured threshold refusal")
     parser.add_argument("--setup", required=True)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--max-busy", type=int, default=12)
