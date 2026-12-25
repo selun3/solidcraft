@@ -732,9 +732,14 @@ fn key_lane(
             egui::Stroke::new(1.0, t.panel),
         ));
     }
+    let mut caption_hovered = false;
     if let Lane::Marker(_, captions) = lane {
+        if hit.has_focus() && ui.is_enabled() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(hit.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+        }
         match captions.show(ui, &hit, axis, left, right) {
             caption_lane::Action::Pass => {}
+            caption_lane::Action::Hover => caption_hovered = true,
             caption_lane::Action::Hold => return None,
             caption_lane::Action::Select(step) => return Some(LaneEvent::Key(step)),
             caption_lane::Action::Resize(index, length) => return Some(LaneEvent::CaptionResize(index, length)),
@@ -752,7 +757,7 @@ fn key_lane(
     };
     let tip =
         if matches!(lane, Lane::Joint { .. }) && hovered_key.is_none() { format!("{tip}\n{}", tr!("animation.selection.marquee_hint")) } else { tip };
-    let hit = hit.backing_on_hover_text(tip);
+    let hit = if caption_hovered { hit } else { hit.backing_on_hover_text(tip) };
     hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), cursor, label));
     if hit.has_focus() && ui.is_enabled() {
         painter.rect_stroke(r, t.radius_sm, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
