@@ -46,16 +46,50 @@ fn headless_host(recover: bool) -> Result<ImageHost> {
     let policy = crate::env::policy().map_err(device_error)?;
     let (adapter, _) = solidcraft_viewport_gpu::select::pick_path(policy, |info| info.device_type != wgpu::DeviceType::Cpu)
         .ok_or_else(|| device_error("Penumbra requires an available Vulkan or Metal GPU"))?;
-    host_on_adapter(&adapter, recover)
+    host_on_adapter(&adapter, recover, Origin::Headless)
 }
 
 /// Keep the viewport adapter identity, but use an independent Penumbra device.
 /// A smaller storage envelope is still the same compute integrator.
 pub fn final_host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
-    host_on_adapter(adapter, false)
+    host_on_adapter(adapter, false, Origin::Viewport)
 }
 
-fn host_on_adapter(adapter: &wgpu::Adapter, recover: bool) -> Result<ImageHost> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Headless,
+    Viewport,
+}
+
+// The viewport already requested a device. A failed request also consumes
+// a handle under the WebGPU contract. With Vulkan PCI identity and a fresh
+// listing per pick_path call, use a separate handle for each new request.
+// DEBUG shares a listing for loader safety (#18368). Keep the existing
+// native path there and where physical identity cannot be established.
+fn open_final<A, T>(
+    original: &A,
+    origin: Origin,
+    info: &wgpu::AdapterInfo,
+    flags: wgpu::InstanceFlags,
+    mut select: impl FnMut() -> Option<(A, wgpu::AdapterInfo)>,
+    mut open: impl FnMut(&A, bool) -> Result<T>,
+) -> Result<T> {
+    let fresh = info.backend == wgpu::Backend::Vulkan && !info.device_pci_bus_id.is_empty() && !flags.contains(wgpu::InstanceFlags::DEBUG);
+    let mut next = || {
+        let (candidate, current) = select().ok_or_else(|| device_error("Penumbra adapter no longer available"))?;
+        if current != *info {
+            return Err(device_error("Penumbra adapter identity changed"));
+        }
+        Ok(candidate)
+    };
+    let first = (fresh && origin == Origin::Viewport).then(&mut next).transpose()?;
+    open(first.as_ref().unwrap_or(original), true).or_else(|_| {
+        let retry = fresh.then(next).transpose()?;
+        open(retry.as_ref().unwrap_or(original), false)
+    })
+}
+
+fn host_on_adapter(adapter: &wgpu::Adapter, recover: bool, origin: Origin) -> Result<ImageHost> {
     let info = adapter.get_info();
     let policy = crate::env::policy().map_err(device_error)?;
     if !matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal)
@@ -64,7 +98,13 @@ fn host_on_adapter(adapter: &wgpu::Adapter, recover: bool) -> Result<ImageHost> 
     {
         return Err(device_error("Penumbra requires an allowed Vulkan or Metal GPU"));
     }
-    let gpu = Device::open_adapter(adapter, 8, 6, true).or_else(|_| Device::open_adapter(adapter, 8, 6, false)).map_err(device_error)?;
+    let flags = wgpu::InstanceDescriptor::new_without_display_handle_from_env().flags;
+    let select = || {
+        let (candidate, _) = solidcraft_viewport_gpu::select::pick_path(policy, |current| current == &info)?;
+        let current = candidate.get_info();
+        Some((candidate, current))
+    };
+    let gpu = open_final(adapter, origin, &info, flags, select, |handle, tiled| Device::open_adapter(handle, 8, 6, tiled).map_err(device_error))?;
     Ok(automatic_device(gpu, false, recover)?.0)
 }
 
@@ -224,6 +264,82 @@ impl ImageExecutor for Automatic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn vulkan_info() -> wgpu::AdapterInfo {
+        let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan);
+        info.device_pci_bus_id = "0000:03:00.0".into();
+        info
+    }
+
+    #[test]
+    fn final_open_consumes_each_identified_handle_once() {
+        let info = vulkan_info();
+        for (origin, first) in [(Origin::Viewport, 1), (Origin::Headless, 0)] {
+            let mut candidates = (1..).map(|id| (id, info.clone()));
+            let mut attempts = Vec::new();
+            let open = |&handle: &u32, tiled| {
+                attempts.push((handle, tiled));
+                if tiled { Err(device_error("refused")) } else { Ok(handle) }
+            };
+            let result = open_final(&0, origin, &info, wgpu::InstanceFlags::empty(), || candidates.next(), open);
+            assert_eq!(result.unwrap(), first + 1);
+            assert_eq!(attempts, [(first, true), (first + 1, false)]);
+        }
+    }
+
+    #[test]
+    fn final_open_skips_retry_after_success_or_failed_selection() {
+        let info = vulkan_info();
+        let flags = wgpu::InstanceFlags::empty();
+        let result = open_final(&0, Origin::Headless, &info, flags, || panic!("unexpected listing"), |&id, tiled| Ok((id, tiled)));
+        assert_eq!(result.unwrap(), (0, true));
+        let mut calls = 0;
+        let result = open_final(
+            &0,
+            Origin::Viewport,
+            &info,
+            flags,
+            || {
+                calls += 1;
+                None
+            },
+            |_, _| -> Result<()> { panic!("viewport handle reused") },
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::HostUnavailable);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn final_open_rejects_disappeared_or_changed_adapter() {
+        let info = vulkan_info();
+        for pci in ["0001:03:00.0", "0000:04:00.0", "0000:03:01.0", "0000:03:00.1", "0000:03:00.0", ""] {
+            let mut other = info.clone();
+            other.device_pci_bus_id = pci.into();
+            if pci == info.device_pci_bus_id {
+                other.driver_info.push_str(" changed");
+            }
+            let select = || (!pci.is_empty()).then(|| (1, other.clone()));
+            let result = open_final(&0, Origin::Headless, &info, wgpu::InstanceFlags::empty(), select, |&id, tiled| {
+                assert_eq!((id, tiled), (0, true));
+                Err::<(), _>(device_error("refused"))
+            });
+            assert_eq!(result.unwrap_err().code, ErrorCode::HostUnavailable);
+        }
+    }
+
+    #[test]
+    fn final_open_preserves_cached_or_unidentified_native_route() {
+        let info = vulkan_info();
+        let mut missing = info.clone();
+        missing.device_pci_bus_id.clear();
+        let mut metal = info.clone();
+        metal.backend = wgpu::Backend::Metal;
+        let plain = wgpu::InstanceFlags::empty();
+        for (original, flags) in [(info, wgpu::InstanceFlags::DEBUG), (missing, plain), (metal, plain)] {
+            let result = open_final(&0, Origin::Viewport, &original, flags, || panic!("must not enumerate"), |&id, tiled| Ok((id, tiled)));
+            assert_eq!(result.unwrap(), (0, true));
+        }
+    }
+
     #[test]
     fn retained_shell_capacity_is_independent_of_film_size() {
         assert!(!needs_tiled_shell(12));
