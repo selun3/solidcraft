@@ -92,3 +92,42 @@ H.264 is lossy and predicts across frames. Encoding can hide small changes
 or propagate them into later frames. Investigate disagreements using
 pre-encode images. This comparison alone cannot establish the traversal
 route, confirm the source document, or prove equality of linear radiance.
+
+## Measure motion against a higher-sample reference
+
+Render the same short, continuously moving study three times. Use a
+common seed and budget for A and B. Change only the setting under test.
+For the reference, use a higher sample count and a different seed. Check
+the actual Final receipts for every pose. Video quality presets can
+override a saved shot's seed, depth and sample count. Keep the same depth,
+camera, lights, tone mapping and encoder settings. A reference can also
+be encoded from the matching Final PNG sequence with the exporter's
+FFmpeg arguments. Check each pose against the study before supplying
+its JSON. Use Python 3.11+ with FFmpeg and ffprobe.
+
+~~~bash
+python3 -B "$tools/video_reference.py" \
+  --a "$A/movie.mp4" --b "$B/movie.mp4" --ref "$R/movie.mp4" \
+  --a-study "$A/study.json" --b-study "$B/study.json" --ref-study "$R/study.json" \
+  --width 96 --height 96 --frames 8 --fps 24 \
+  --spp 64 --seed 21026 --ref-spp 512 --ref-seed 51713
+(cd "$tools" && python3 -B -m unittest discover -s tests -p test_compare_video.py)
+~~~
+
+The CPU comparison checks all three studies, frame counts, dimensions,
+presentation times and rates. It rejects repeated decoded frames and
+byte-identical reference files. The report includes SHA-256 identities
+for the normalized study, MP4s and decoded frames. Sample counts and seeds
+are declarations. The clips cannot establish them or prove scene identity.
+Exit 0 indicates a completed measurement. Invalid inputs return 2.
+
+For each RGB24 channel let E be candidate minus reference, in display
+levels. Spatial error uses E. Temporal error on row t uses E(t) minus
+E(t−1) at fixed pixel coordinates, starting at frame 1. Horizontal error
+uses E(x) minus E(x−1) within each scanline. Each score reports channel
+count, mean absolute error and root mean square error. Pooled scores
+combine all channels before taking the square root. Check all three
+scores and individual transitions. Smoothing may reduce temporal error
+while increasing spatial and edge error. Compression can mask or amplify
+differences. Inspect the pre-encode frames before attributing a change
+to the renderer.

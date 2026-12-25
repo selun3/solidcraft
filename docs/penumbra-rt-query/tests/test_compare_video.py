@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 
 import compare_video as video
+import video_reference as reference
 
 
 class Frames(unittest.TestCase):
@@ -75,3 +76,64 @@ class Clips(unittest.TestCase):
             self.assertFalse(report["exact"])
             self.assertIn(2, report["different_frames"])
             self.assertGreaterEqual(report["changed_pixels"], 256)
+
+
+class ReferenceFrames(unittest.TestCase):
+    def test_signed_transitions_and_horizontal_row_boundaries(self):
+        # A has a +5 error at the top right in frame 0, then -5 in frame 1.
+        # B follows the reference exactly. Each pixel has three equal channels.
+        a = b"".join(bytes([v])*3 for v in (10, 15, 10, 10, 20, 15, 20, 20))
+        ref = bytes([10])*12 + bytes([20])*12
+        streams = dict(a=BytesIO(a), b=BytesIO(ref), ref=BytesIO(ref))
+        scores = reference.measure(streams, 2, 2, 2)
+        pooled = scores["pooled"]["a"]
+        self.assertEqual(pooled["spatial"], dict(channels=24, mae=1.25, rms=2.5))
+        self.assertEqual(pooled["temporal"], dict(channels=12, mae=2.5, rms=5))
+        self.assertEqual(pooled["horizontal"]["channels"], 12)
+        self.assertEqual(pooled["horizontal"]["mae"], 2.5)
+        self.assertAlmostEqual(pooled["horizontal"]["rms"], 12.5**0.5)
+        self.assertNotIn("temporal", scores["per_frame"][0]["a"])
+        self.assertEqual(scores["per_frame"][1]["a"]["temporal"], pooled["temporal"])
+        self.assertTrue(all(v["rms"] == v["mae"] == 0 for v in scores["pooled"]["b"].values()))
+
+    def test_bad_reference_frames(self):
+        frames = bytes(range(24))
+        for bad in (frames[:-1], frames+b"x", frames[:12]*2):
+            streams = dict(a=BytesIO(frames), b=BytesIO(frames), ref=BytesIO(bad))
+            with self.assertRaises(video.InvalidClip):
+                reference.measure(streams, 2, 2, 2)
+
+    def test_bad_declarations(self):
+        args = dict(width=16, height=16, frames=3, fps=24, spp=64, ref_spp=512, seed=1, ref_seed=2)
+        for override in (dict(ref_spp=64), dict(spp=0), dict(seed=2), dict(ref_seed=-1), dict(ref_seed=2**32)):
+            with self.subTest(override=override), self.assertRaises(video.InvalidClip):
+                reference.compare(SimpleNamespace(**(args | override)))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg suite required")
+    def test_cpu_abc_and_identity(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b, ref, study = (Path(root)/name for name in ("a.mp4", "b.mp4", "ref.mp4", "study.json"))
+            study.write_text(json.dumps(dict(studies=[dict(name="Pan", keys=[], steps=3)])))
+            args = SimpleNamespace(width=16, height=16, frames=3, fps=24, spp=8, ref_spp=64, seed=1, ref_seed=2,
+                                   a=a, b=b, ref=ref, a_study=study, b_study=study, ref_study=study)
+            for path, last in ((a, 255), (b, 55), (ref, 245)):
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                "-s", "16x16", "-r", "24", "-i", "pipe:0", "-c:v", "libx264",
+                                "-threads", "1", "-pix_fmt", "yuv420p", str(path)],
+                               input=b"".join(bytes([v])*768 for v in (0, 120, last)), check=True)
+            result = reference.compare(args)
+            self.assertEqual(result["transitions"], 2)
+            self.assertEqual(result["mp4_sha256"]["ref"], video.digest(ref))
+            self.assertEqual(len(result["per_frame"]), 3)
+            self.assertLess(result["pooled"]["a"]["spatial"]["rms"], result["pooled"]["b"]["spatial"]["rms"])
+            args.ref = a
+            with self.assertRaisesRegex(video.InvalidClip, "separate"):
+                reference.compare(args)
+            args.ref = ref
+            shutil.copyfile(b, ref)
+            with self.assertRaisesRegex(video.InvalidClip, "duplicate"):
+                reference.compare(args)
+            args.ref_study = Path(root)/"other.json"
+            args.ref_study.write_text(json.dumps(dict(studies=[dict(name="Orbit", keys=[], steps=3)])))
+            with self.assertRaisesRegex(video.InvalidClip, "studies"):
+                reference.compare(args)
