@@ -13,8 +13,10 @@ the test binaries. Device opt-in stays entirely inside the Rust fixtures.
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +31,35 @@ def revision(source):
     if git("status", "--porcelain", "--untracked-files=no"):
         raise ValueError("the checkout has staged or unstaged changes")
     return git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+
+
+def shader_sources(source):
+    """Use the selected checkout, which may differ from this script's tree."""
+    folder = source / "crates/gpu/src/wavefront"
+    composer = (folder / "rt_shader.rs").read_text(encoding="utf-8")
+    names = {"wavefront.wgsl", "aging_wavefront.wgsl", "rt_query.wgsl"}
+    names.update(re.findall(r'include_str!\s*\(\s*"(rt_\w+\.wgsl)"', composer))
+    shaders = {}
+    for name in sorted(names):
+        data = (folder / name).read_bytes()
+        if not data.strip():
+            raise ValueError(f"empty shader: {name}")
+        shaders[name] = data
+    return shaders
+
+
+def verify_shaders(products, shaders):
+    """A Cargo path or a fresh link can still point to stale GPU code."""
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in shaders.items()}
+    for binary in products:
+        with binary.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            for name, data in shaders.items():
+                if image.find(data) < 0:
+                    raise ValueError(f"{binary} lacks the complete {name} (SHA-256 {hashes[name]}). "
+                                     "Discard this build and use a separate --target-dir")
+            if "rt_leaves.wgsl" not in shaders and image.find(b"fn rt_leaf_stack(") >= 0:
+                raise ValueError(f"{binary} unexpectedly contains the leaf-query variant")
+    return hashes
 
 
 def unique(paths, name):
@@ -142,14 +173,20 @@ def main():
     elif env.get("CARGO_TARGET_DIR"):
         env["CARGO_TARGET_DIR"] = str(Path(env["CARGO_TARGET_DIR"]).resolve())
     head, tree = revision(args.source)
+    shaders = shader_sources(args.source)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     products = [args.out / "head", args.out / "tree"]
     for path, value in zip(products, (head, tree)):
         path.write_text(value + "\n", encoding="ascii")
     for mode in (["cli", "desktop"] if args.only == "both" else [args.only]):
-        products.extend(build(args, env, mode))
+        binaries = build(args, env, mode)
+        hashes = verify_shaders(binaries, shaders)
+        products.extend(binaries)
         if revision(args.source) != (head, tree):
             raise RuntimeError("source changed during build. Discard these outputs")
+    manifest = args.out / "shaders.json"
+    manifest.write_text(json.dumps(hashes, indent=2, sort_keys=True) + "\n", encoding="ascii")
+    products.append(manifest)
     receipt = args.out / "build.sha"
     lines = [f"{checksum(path)}  {path.relative_to(args.out).as_posix()}\n" for path in products]
     receipt.write_text("".join(lines), encoding="ascii")

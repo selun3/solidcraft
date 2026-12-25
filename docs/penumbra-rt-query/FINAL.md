@@ -20,6 +20,21 @@ python3 -B "$tools/build_final.py" --source "$PWD" --out "$OUT" --jobs 8
 (cd "$tools" && python3 -B -m unittest discover -s tests -p test_benchmark_final.py)
 ~~~
 
+A shared Cargo target can contain an older GPU library even after linking
+a new fixture. Before writing `build.sha`, the builder searches every output
+binary for the full bytes of the base wavefront, aging and RT query shaders,
+including the leaf shader when the composer includes it. The receipt covers
+their SHA-256 manifest in `shaders.json`. Treat a missing receipt as a failed
+build. On a mismatch, discard the output and rebuild with a fresh
+`--target-dir` outside the checkout. Preserve the shared cache.
+
+The benchmark repeats the shader check on both CLIs before the first launch.
+It uses this script's checkout by default. Pass `--source CHECKOUT` to check
+a different clean variant. The shader hashes are recorded in `inputs.json`.
+This check detects missing or stale embedded sources. It cannot establish
+which code ran, detect Rust-only changes with identical shader bytes or
+authenticate a binary. Keep the route diagnostics and image comparisons.
+
 ## Measure
 
 Hold an exclusive GPU lock throughout. Pass the file descriptor inherited
@@ -92,6 +107,21 @@ H.264 is lossy and predicts across frames. Encoding can hide small changes
 or propagate them into later frames. Investigate disagreements using
 pre-encode images. This comparison alone cannot establish the traversal
 route, confirm the source document, or prove equality of linear radiance.
+
+A shared Cargo target can contain an older GPU library even after linking
+a new fixture. Before writing `build.sha`, the builder searches every output
+binary for the full bytes of the base wavefront, aging and RT query shaders,
+including the leaf shader when the composer includes it. The receipt covers
+their SHA-256 manifest in `shaders.json`. Treat a missing receipt as a failed
+build. On a mismatch, discard the output and rebuild with a fresh
+`--target-dir` outside the checkout. Preserve the shared cache.
+
+The benchmark repeats the shader check on both CLIs before the first launch.
+It uses this script's checkout by default. Pass `--source CHECKOUT` to check
+a different clean variant. The shader hashes are recorded in `inputs.json`.
+This check detects missing or stale embedded sources. It cannot establish
+which code ran, detect Rust-only changes with identical shader bytes or
+authenticate a binary. Keep the route diagnostics and image comparisons.
 
 ## Measure motion against a higher-sample reference
 
