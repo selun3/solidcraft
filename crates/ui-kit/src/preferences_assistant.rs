@@ -63,12 +63,12 @@ fn choice_row(ui: &mut Ui, choices: &[SettingsChoice<'_>], selected: &mut usize,
 pub fn settings_choice_row(ui: &mut Ui, choice: &SettingsChoice<'_>, selected: bool) -> Response {
     choice_card(ui, dimension(ui.available_width()), choice, selected, true)
 }
-fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: bool, row: bool) -> Response {
+fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: bool, compact: bool) -> Response {
     let t = Tokens::get();
     let accent = solidcraft_theme::TabAccent::current(ui.ctx());
-    let selected_bg = if row { accent.soft } else { t.selected_bg };
-    let selected_ink = if row { accent.ink } else { t.selected_ink };
-    let primary = if row { accent.color } else { t.form_primary };
+    let selected_bg = if compact { accent.soft } else { t.selected_bg };
+    let selected_ink = if compact { accent.ink } else { t.selected_ink };
+    let primary = if compact { accent.color } else { t.form_primary };
     let icon_width = if choice.icon.is_some() { t.space_14 + t.space_6 } else { 0.0 };
     let title_galley = ui.painter().layout(
         choice.title.to_owned(),
@@ -83,11 +83,11 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
     // title, gap and summary cannot share a line.
     let title_start = t.space_16 + t.space_12;
     let summary_width = summary_galley.size().x.ceil();
-    let inline = row
+    let row = compact
         && title_galley.rows.len() <= 1
         && summary_galley.rows.len() <= 1
         && title_start + title_galley.size().x.ceil() + t.space_8 + summary_width + t.space_8 <= width;
-    let height = if inline {
+    let height = if row {
         t.space_24 + t.space_16
     } else {
         (t.space_10 + title_galley.size().y + t.space_6 + summary_galley.size().y + t.space_10).max(t.space_24 * 2.0 + t.space_16 + 1.0)
@@ -103,10 +103,10 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
         } else {
             t.control_fill
         },
-        if selected { Stroke::new(if row { 1.0 } else { 2.0 }, primary) } else { t.control_border_stroke(t.control_border) },
+        if selected { Stroke::new(if compact { 1.0 } else { 2.0 }, primary) } else { t.control_border_stroke(t.control_border) },
         egui::StrokeKind::Inside,
     );
-    let radio = pos2(rect.left() + t.space_16, if inline { rect.center().y } else { rect.top() + t.space_16 });
+    let radio = pos2(rect.left() + t.space_16, if row { rect.center().y } else { rect.top() + t.space_16 });
     ui.painter().circle(
         radio,
         t.space_6,
@@ -116,7 +116,7 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
     if selected {
         ui.painter().circle_filled(radio, t.space_3, primary);
     }
-    if inline {
+    if row {
         let title = Rect::from_min_max(pos2(rect.left() + title_start, rect.top()), pos2(rect.right() - t.space_8, rect.bottom()));
         let title = Rect::from_min_max(title.min, title.max - vec2(summary_width + t.space_8, 0.0));
         paint_text(ui, title, choice.title, crate::type_face::semibold(t.font_label), if selected { selected_ink } else { t.form_ink }, false);
