@@ -200,6 +200,16 @@ impl Payload {
                 .ok_or_else(|| bad("batch arena actual capacity overflow"))?,
         )
     }
+    /// Saved shots share one funded arena. Decode only the current row, leaving
+    /// later requests frozen even if the corresponding setups are edited.
+    pub(crate) fn shot(&self, index: usize, cancel: &CancelToken) -> Result<Value> {
+        let Some(Node::Array { begin, end }) = self.nodes.first() else {
+            return self.value(cancel);
+        };
+        let row = self.edges.get(*begin..*end).and_then(|rows| rows.get(index)).ok_or_else(|| bad("missing saved shot request"))?;
+        self.node_value(row.child, 1, cancel)
+    }
+
     /// Exactly one per-shot raw command Value is reconstructed on the worker.
     /// Like individual command metadata it remains caller-owned, is moved into
     /// Prepared.params, and retires on that worker. It is not decoded renderer
