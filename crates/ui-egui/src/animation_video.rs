@@ -1,4 +1,4 @@
-//! One native Penumbra image at a time, encoded as an atomic MP4 export.
+//! One native Penumbra image at a time, published atomically after encoding.
 //! The live design and CAD timeline are never mutated by this worker.
 #[path = "animation_export_range.rs"]
 mod export_range;
@@ -58,7 +58,9 @@ impl Workspace {
 impl Drop for Workspace {
     fn drop(&mut self) {
         // Only our known staging files, never recursively delete an external path.
-        let _ = std::fs::remove_file(self.0.join("movie.mp4"));
+        for profile in [VideoProfile::SceneMp4, VideoProfile::CoverageWebm, VideoProfile::CoverageMov] {
+            let _ = std::fs::remove_file(self.0.join(profile.filename()));
+        }
         let _ = std::fs::remove_file(self.0.join("encoder.log"));
         let _ = std::fs::remove_file(self.0.join("captions.vtt"));
         let _ = std::fs::remove_dir(&self.0);
@@ -197,29 +199,126 @@ impl Drop for Task {
     }
 }
 
-fn validate(path: &Path, size: (u32, u32), frames: usize) -> Result<()> {
+/// Native encoder profiles. The existing MP4 picker always supplies SceneMp4.
+/// Container, pixel layout, subtitle codec and render coverage travel together.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum VideoProfile {
+    SceneMp4,
+    CoverageWebm,
+    CoverageMov,
+}
+
+impl VideoProfile {
+    fn from_path(path: &Path) -> Result<Self> {
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        if ext.eq_ignore_ascii_case("mp4") {
+            Ok(Self::SceneMp4)
+        } else if ext.eq_ignore_ascii_case("webm") {
+            Ok(Self::CoverageWebm)
+        } else if ext.eq_ignore_ascii_case("mov") {
+            Ok(Self::CoverageMov)
+        } else {
+            Err("Choose an MP4, WebM or MOV destination.".into())
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::SceneMp4 => "mp4",
+            Self::CoverageWebm => "webm",
+            Self::CoverageMov => "mov",
+        }
+    }
+
+    fn filename(self) -> String {
+        format!("movie.{}", self.extension())
+    }
+
+    fn subtitles(self) -> &'static str {
+        if self == Self::CoverageWebm { "webvtt" } else { "mov_text" }
+    }
+
+    fn encoder_args(self) -> &'static [&'static str] {
+        match self {
+            Self::SceneMp4 => &[
+                "-an",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+                "-preset",
+                "fast",
+                "-crf",
+                "17",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ],
+            // Convert colour separately, then restore the original 8-bit coverage.
+            // '+' makes FFmpeg reject encoder pixel format substitutions.
+            Self::CoverageWebm => &[
+                "-an",
+                "-c:v",
+                "libvpx-vp9",
+                "-threads",
+                "2",
+                "-vf",
+                "split=2[c][a];[a]alphaextract[mask];[c]scale=iw:ih,format=yuva420p[rgb];[rgb][mask]alphamerge",
+                "-lossless",
+                "1",
+                "-auto-alt-ref",
+                "0",
+                "-pix_fmt",
+                "+yuva420p",
+                "-f",
+                "webm",
+            ],
+            Self::CoverageMov => &["-an", "-c:v", "qtrle", "-threads", "2", "-vf", "scale=iw:ih,format=argb", "-pix_fmt", "+argb", "-f", "mov"],
+        }
+    }
+}
+
+fn validate(path: &Path, size: (u32, u32), frames: usize) -> Result<VideoProfile> {
     let (w, h) = size;
     if !(1..=MAX_MP4_FRAMES).contains(&frames) {
         return Err("Penumbra video requires 1–3600 frames per export.".into());
     }
     if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
-        return Err("MP4 requires even width and height, at least 16 pixels each.".into());
+        return Err("Video export requires even width and height, at least 16 pixels each.".into());
     }
-    if !path.is_absolute() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) {
-        return Err("Choose an absolute .mp4 destination.".into());
+    if !path.is_absolute() {
+        return Err("Choose an absolute video destination.".into());
     }
+    let profile = VideoProfile::from_path(path)?;
     if path.exists() {
         return Err("The video destination already exists. Choose a new name.".into());
     }
-    Ok(())
+    Ok(profile)
 }
 
 pub(crate) fn open_picker_in_range(app: &mut SolveApp, selection: Value, label: &str, frames: usize, output: Option<Range<usize>>, options: Options) {
+    open_picker_for_profile(app, selection, label, frames, output, options, VideoProfile::SceneMp4)
+}
+
+/// Native entry point for a caller with an explicit output profile.
+/// Keep the document, revision and pending-host guards shared with MP4.
+pub(crate) fn open_picker_for_profile(
+    app: &mut SolveApp,
+    selection: Value,
+    label: &str,
+    frames: usize,
+    output: Option<Range<usize>>,
+    options: Options,
+    profile: VideoProfile,
+) {
     if !crate::render_workspace::animation_video_available(app) {
         app.set_status(tr!(app, "render.gpu_unavailable").to_string(), true);
         return;
     }
-    open_picker_with(app, selection, label, frames, output, options, crate::render_workspace::request_animation_video_host);
+    open_picker_with(app, selection, label, frames, output, (options, profile), crate::render_workspace::request_animation_video_host);
 }
 
 fn open_picker_with(
@@ -228,7 +327,7 @@ fn open_picker_with(
     label: &str,
     frames: usize,
     output: Option<Range<usize>>,
-    options: Options,
+    (options, profile): (Options, VideoProfile),
     request_host: impl FnOnce(&mut SolveApp) -> std::result::Result<VideoHost, &'static str> + 'static,
 ) {
     let span = match ExportSpan::new(frames, output) {
@@ -246,10 +345,12 @@ fn open_picker_with(
     let design = app.session.uid;
     let revision = app.session.revision;
     let view = app.docs.views.active().id;
-    app.pick_save(&format!("{}.mp4", label.trim()), &["mp4"], move |app, path| {
+    let ext = profile.extension();
+    app.pick_save(&format!("{}.{ext}", label.trim()), &[ext], move |app, path| {
         let Some(mut path) = path else { return };
-        if !path.to_ascii_lowercase().ends_with(".mp4") {
-            path.push_str(".mp4");
+        if !Path::new(&path).extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case(ext)) {
+            path.push('.');
+            path.push_str(ext);
         }
         if app.session.uid != design
             || app.docs.views.active().id != view
@@ -395,7 +496,7 @@ fn command(s: &mut solidcraft_engine::Session, name: &str, params: &Value) -> Re
     s.execute(name, params).map_err(|e| e.to_string())
 }
 
-fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraft_viewport::Camera) -> Result<Value> {
+fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraft_viewport::Camera, profile: VideoProfile) -> Result<Value> {
     let mut setup = match &options.shot {
         Some(name) => s.doc.render.setups.get(name).cloned().ok_or("The selected render shot no longer exists.")?,
         None => RenderSetup { camera, ..Default::default() },
@@ -417,7 +518,8 @@ fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraf
     job.denoise = false;
     job.denoise_diagnostics = false;
     job.linear_exr = false;
-    setup.job = Some(RenderJob::GpuPath { options: job, transparent_background: false });
+    let coverage = profile != VideoProfile::SceneMp4;
+    setup.job = Some(RenderJob::GpuPath { options: job, transparent_background: coverage });
     if let Some(environment) = options.environment.as_deref() {
         let name = (0..=s.doc.render.setups.len())
             .map(|i| format!("Animation export {i}"))
@@ -433,6 +535,15 @@ fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraf
             }),
         )?;
         setup = serde_json::from_value(reply["setup"].clone()).map_err(|e| e.to_string())?;
+    }
+    if coverage {
+        if !matches!(&setup.job, Some(RenderJob::GpuPath { transparent_background: true, .. })) {
+            return Err("This studio cannot preserve transparent video coverage.".into());
+        }
+        if !setup.optics.is_empty() {
+            return Err("Transparent video coverage cannot represent physical transmission.".into());
+        }
+        setup.validate().map_err(|e| e.to_string())?;
     }
     Ok(json!({"settings":setup,"experimental_executor":"wavefront_v2"}))
 }
@@ -679,8 +790,8 @@ fn encode(
     let started = Instant::now();
     let trace = std::env::var_os("SOLIDCRAFT_VIDEO_TIMING").is_some_and(|v| v == "1");
     let frames = span.output_frames();
-    validate(path, options.size, frames)?;
-    let mut request = plan(source, options, camera)?;
+    let profile = validate(path, options.size, frames)?;
+    let mut request = plan(source, options, camera, profile)?;
     let camera_study = source.animation_study(motion).map_err(|e| e.to_string())?.cloned();
     let fixed_camera = request["settings"]["camera"].clone();
     if options.environment.is_some() {
@@ -695,7 +806,7 @@ fn encode(
         None
     };
     let workspace = Workspace::new(path.parent().ok_or("Missing video destination directory.")?)?;
-    let output = workspace.0.join("movie.mp4");
+    let output = workspace.0.join(profile.filename());
     let log_path = workspace.0.join("encoder.log");
     let log = std::fs::File::create_new(&log_path).map_err(|e| e.to_string())?;
     let mut encoder = Command::new("ffmpeg");
@@ -712,35 +823,19 @@ fn encode(
             "-map",
             "1:s:0",
             "-c:s",
-            "mov_text",
+            profile.subtitles(),
             "-disposition:s:0",
             "default",
         ]);
     }
     let ffmpeg = encoder
-        .args([
-            "-an",
-            "-c:v",
-            "libx264",
-            "-threads",
-            "2",
-            "-preset",
-            "fast",
-            "-crf",
-            "17",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ])
+        .args(profile.encoder_args())
         .arg(&output)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
-        .map_err(|e| format!("Could not start FFmpeg (required for MP4): {e}"))?;
+        .map_err(|e| format!("Could not start FFmpeg (required for video): {e}"))?;
     let mut child = StopGuard(ffmpeg);
     let mut input = child.0.stdin.take().ok_or("FFmpeg input unavailable.")?;
     // The editor timeline has an inclusive endpoint; the video's exact duration uses [0, frames).
@@ -785,6 +880,11 @@ fn encode(
             } else {
                 frame.png()
             };
+            // Penumbra emits PNG. Its IHDR must contain eight-bit RGBA
+            // for coverage profiles, never synthesize an opaque alpha plane.
+            if profile != VideoProfile::SceneMp4 && picture.get(24..26) != Some(&[8, 6][..]) {
+                return Err(fail("Penumbra returned a frame without RGBA coverage.".into()));
+            }
             // FFmpeg runs concurrently. This is the caller's pipe latency,
             // including backpressure, not the encoder's CPU time.
             let writing = Instant::now();
@@ -1100,7 +1200,7 @@ mod tests {
         let span = ExportSpan::new(16, Some(4..16)).unwrap();
         let control = JobControl::default();
         let mut scratch = source.scratch();
-        let mut request = plan(&mut scratch, &options, camera).unwrap();
+        let mut request = plan(&mut scratch, &options, camera, VideoProfile::SceneMp4).unwrap();
         let original: RenderSetup = serde_json::from_value(request["settings"].clone()).unwrap();
         fit_studio_ground(&scratch, &motion, span, &mut request, &control).unwrap();
         let fitted: RenderSetup = serde_json::from_value(request["settings"].clone()).unwrap();
@@ -1137,12 +1237,12 @@ mod tests {
         assert_eq!(checks, span.output_frames());
         assert!(old_floor_failures > 0, "fixture did not reproduce the original failure");
         let full = ExportSpan::new(16, None).unwrap();
-        let mut full_request = plan(&mut source.scratch(), &options, camera).unwrap();
+        let mut full_request = plan(&mut source.scratch(), &options, camera, VideoProfile::SceneMp4).unwrap();
         fit_studio_ground(&scratch, &motion, full, &mut full_request, &control).unwrap();
         let full_fitted: RenderSetup = serde_json::from_value(full_request["settings"].clone()).unwrap();
         assert!(ground(&full_fitted).center_mm[2] <= ground(&fitted).center_mm[2]);
         let first = ExportSpan::new(16, Some(0..4)).unwrap();
-        let mut trimmed = plan(&mut source.scratch(), &options, camera).unwrap();
+        let mut trimmed = plan(&mut source.scratch(), &options, camera, VideoProfile::SceneMp4).unwrap();
         fit_studio_ground(&scratch, &motion, first, &mut trimmed, &control).unwrap();
         let trimmed: RenderSetup = serde_json::from_value(trimmed["settings"].clone()).unwrap();
         assert_eq!(ground(&trimmed), ground(&original));
@@ -1198,6 +1298,71 @@ mod tests {
                 .unwrap();
             assert!(raw.status.success());
             assert_eq!(raw.stdout.len(), expected * 160 * 90);
+        }
+    }
+
+    #[test]
+    fn coverage_video_paths_select_an_explicit_profile_and_keep_the_saved_design() {
+        let (source, _, camera, mut options) = swinging_studio_fixture();
+        options.environment = None;
+        let doc = source.doc.clone();
+        let workspace = Workspace::new(&std::env::temp_dir()).unwrap();
+        for (ext, profile) in [("webM", VideoProfile::CoverageWebm), ("MOV", VideoProfile::CoverageMov), ("mp4", VideoProfile::SceneMp4)] {
+            let path = workspace.0.join(format!("test.{ext}"));
+            assert_eq!(validate(&path, options.size, 4).unwrap(), profile);
+            let request = plan(&mut source.scratch(), &options, camera, profile).unwrap();
+            assert_eq!(request["settings"]["job"]["transparent_background"], profile != VideoProfile::SceneMp4);
+            assert_eq!(request["experimental_executor"], "wavefront_v2");
+            assert!(validate(&path, (161, 90), 4).is_err());
+        }
+        assert!(validate(&workspace.0.join("unknown.avi"), options.size, 4).is_err());
+        assert!(validate(Path::new("relative.mov"), options.size, 4).is_err());
+        assert!(Arc::ptr_eq(&doc, &source.doc));
+    }
+
+    #[test]
+    #[ignore = "native Penumbra and FFmpeg alpha integration"]
+    fn native_coverage_video_preserves_alpha_motion_and_captions() {
+        let (mut source, motion, camera, mut options) = swinging_studio_fixture();
+        options.environment = None;
+        let id = source.doc.assembly.studies[0].id;
+        command(&mut source, "motion.study", &json!({"study":id,"markers":[{"step":5,"name":"Alpha","caption_duration":3}]})).unwrap();
+        source.register_render_job_host(crate::render_workspace::animation_video_new_host().unwrap()).unwrap();
+        let output = Workspace::new(&std::env::temp_dir()).unwrap();
+        let doc = source.doc.clone();
+        let span = ExportSpan::new(16, Some(5..9)).unwrap();
+        let mut reference = None;
+        for profile in [VideoProfile::CoverageMov, VideoProfile::CoverageWebm] {
+            let path = output.0.join(profile.filename());
+            let control = JobControl::default();
+            encode(&mut source.scratch(), &motion, &path, span, &options, camera, &control).unwrap();
+            assert_eq!(control.snapshot().done, 4);
+            assert!(validate(&path, options.size, 4).is_err());
+            let mut decoder = Command::new("ffmpeg");
+            decoder.args(["-v", "error"]);
+            if profile == VideoProfile::CoverageWebm {
+                decoder.args(["-c:v", "libvpx-vp9"]);
+            }
+            let raw = decoder
+                .arg("-i")
+                .arg(&path)
+                .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(raw.status.success(), "{}", String::from_utf8_lossy(&raw.stderr));
+            let pixels = 160 * 90;
+            assert_eq!(raw.stdout.len(), 4 * pixels * 4);
+            let alpha: Vec<u8> = raw.stdout.iter().copied().skip(3).step_by(4).collect();
+            for frame in alpha.chunks_exact(pixels) {
+                assert!(frame.contains(&0) && frame.contains(&255));
+            }
+            assert_ne!(&alpha[..pixels], &alpha[3 * pixels..]);
+            if let Some(first) = reference.replace(alpha) {
+                assert_eq!(reference.as_ref(), Some(&first));
+            }
+            let cues = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path).args(["-map", "0:s:0", "-f", "srt", "pipe:1"]).output().unwrap();
+            assert!(cues.status.success() && String::from_utf8_lossy(&cues.stdout).contains("Alpha"));
+            assert!(Arc::ptr_eq(&source.doc, &doc));
         }
     }
 
@@ -1276,7 +1441,7 @@ mod tests {
             let requests = std::rc::Rc::new(std::cell::Cell::new(0));
             let calls = requests.clone();
             let options = Options { size: (160, 90), quality: "Q-001", environment: None, shot: None };
-            open_picker_with(&mut h.app, json!({"study":"Cold"}), "Cold", 3, None, options, move |_| {
+            open_picker_with(&mut h.app, json!({"study":"Cold"}), "Cold", 3, None, (options, VideoProfile::SceneMp4), move |_| {
                 calls.set(calls.get() + 1);
                 Err("render.gpu_path_preparing")
             });
