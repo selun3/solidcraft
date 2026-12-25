@@ -21,6 +21,10 @@ pub(super) fn rt_camera_eligible(camera: &[u8]) -> bool {
     (1..=super::super::OPTICAL_VOLUME_CAP as u32).contains(&count) && meta[..4] == meta[8..]
 }
 
+pub(super) fn rt_leaf_camera_eligible(camera: &[u8]) -> bool {
+    camera.len() == CAMERA_BYTES && camera[OPTICAL_START..OPTICAL_START + 4] == [0; 4] && camera[OPTICAL_START + 8..OPTICAL_START + 12] == [0; 4]
+}
+
 // Camera ABI: all optical words, including unused records and shadow masks,
 // must be zero. Reject a different ABI, not just a nonzero volume count.
 pub(super) fn opaque_camera(camera: &[u8]) -> bool {
@@ -111,6 +115,8 @@ mod tests {
     fn rt_camera_eligible_only_for_nonempty_all_mesh_volumes() {
         let mut camera = vec![0; CAMERA_BYTES];
         assert!(!rt_camera_eligible(&camera)); // opaque scene
+        assert!(rt_leaf_camera_eligible(&camera));
+        assert!(!rt_leaf_camera_eligible(&camera[..CAMERA_BYTES - 1]));
         assert!(!rt_camera_eligible(&camera[..CAMERA_BYTES - 1]));
         let word = |n: usize| OPTICAL_START + n * 4..OPTICAL_START + n * 4 + 4;
         camera[word(0)].copy_from_slice(&2_u32.to_le_bytes());
@@ -120,6 +126,7 @@ mod tests {
         assert!(!rt_camera_eligible(&camera)); // mixed scene
         camera[word(2)].copy_from_slice(&2_u32.to_le_bytes());
         assert!(rt_camera_eligible(&camera)); // mesh SSS
+        assert!(!rt_leaf_camera_eligible(&camera));
         let limit = super::super::super::OPTICAL_VOLUME_CAP as u32;
         for count in [0, 1, limit, limit + 1, u32::MAX] {
             for n in [0, 2] {

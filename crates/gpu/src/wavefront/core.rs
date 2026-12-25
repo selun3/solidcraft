@@ -542,6 +542,8 @@ pub(super) struct BondDiagnosticHit {
 
 #[path = "pipeline_cache.rs"]
 mod pipeline_cache;
+#[path = "rt_bounds.rs"]
+mod rt_bounds;
 #[path = "rt_host.rs"]
 mod rt_host;
 #[path = "rt_shader.rs"]
@@ -1405,16 +1407,20 @@ impl Run {
         // Retention is diagnostic-only; a cache hit requires exact generated
         // shader source and layout, on this same healthy Device.
         let retain = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PIPELINE_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let leaves = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES").is_some_and(|v| v == "1");
         let rt = if !rt_host::enabled(&gpu) {
             None
         } else if threaded_active || caustic_data.is_some() || adaptive.is_some() {
             rt_host::fallback(&"incompatible traversal or fixture");
             None
-        } else if !traversal_specialization::rt_camera_eligible(&camera) {
+        } else if leaves && !traversal_specialization::rt_leaf_camera_eligible(&camera) {
+            rt_host::fallback(&"leaf queries require a camera without optical volumes");
+            None
+        } else if !leaves && !traversal_specialization::rt_camera_eligible(&camera) {
             rt_host::fallback(&"requires optical mesh volumes and a known camera layout");
             None
         } else {
-            match rt_host::prepare(&gpu, &geo, &source, binding_count, retain) {
+            match rt_host::prepare(&gpu, &geo, leaves.then_some(node.as_slice()), &source, binding_count, retain) {
                 Ok(prepared) => Some(prepared),
                 Err(error) => {
                     gpu.ensure_available()?;
