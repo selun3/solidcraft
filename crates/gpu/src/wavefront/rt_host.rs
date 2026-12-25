@@ -4,7 +4,7 @@ use super::{Device, Pipelines, Result, TRIANGLE_BYTES, finish_setup_scopes, rt_b
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use wgpu::{self as w, util::DeviceExt};
+use wgpu as w;
 
 const MAX_TRIANGLES: u32 = 262_144;
 static TOKEN: OnceLock<w::ExperimentalFeatures> = OnceLock::new();
@@ -207,6 +207,27 @@ fn submit_build<T>(
     check("rt_pipelines")
 }
 
+// A mapped-at-creation BLAS_INPUT without MAP_WRITE leaves an implicit
+// pending write on the queue until the next submit, even when setup is
+// cancelled. Map the staging buffer directly and put the transfer in the
+// build's command buffer. Dropping that command now drops both sides.
+fn encode_upload(device: &w::Device, encoder: &mut w::CommandEncoder, dest: &w::Buffer, bytes: &[u8]) -> Result<()> {
+    let size = u64::try_from(bytes.len())?;
+    if size == 0 || !size.is_multiple_of(w::COPY_BUFFER_ALIGNMENT) || size != dest.size() {
+        return Err("invalid RT geometry upload size".into());
+    }
+    let upload = device.create_buffer(&w::BufferDescriptor {
+        label: Some("Penumbra query geometry upload"),
+        size,
+        usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    upload.get_mapped_range_mut(..)?.copy_from_slice(bytes);
+    upload.unmap();
+    encoder.copy_buffer_to_buffer(&upload, 0, dest, 0, size);
+    Ok(())
+}
+
 fn build(gpu: &Device, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) -> Result<()>) -> Result<w::Tlas> {
     let device = &gpu.device;
     let boxes = w::BlasAABBGeometrySizeDescriptor {
@@ -222,10 +243,11 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) 
     };
     check("rt_buffers")?;
     let (verts, blas, mut tlas) = checked_setup(gpu, || {
-        let verts = device.create_buffer_init(&w::util::BufferInitDescriptor {
+        let verts = device.create_buffer(&w::BufferDescriptor {
             label: Some("Penumbra packed query geometry"),
-            contents: bytes,
-            usage: w::BufferUsages::BLAS_INPUT,
+            size: bytes.len() as u64,
+            usage: w::BufferUsages::BLAS_INPUT | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let blas = device.create_blas(
             &w::CreateBlasDescriptor {
@@ -249,8 +271,9 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) 
     })?;
     tlas[0] = Some(w::TlasInstance::new(&blas, [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.], 0, 255));
     check("rt_commands")?;
-    let commands = checked_setup(gpu, || {
+    let commands = checked_setup(gpu, || -> Result<_> {
         let mut encoder = device.create_command_encoder(&Default::default());
+        encode_upload(device, &mut encoder, &verts, bytes)?;
         let entry = w::BlasBuildEntry {
             blas: &blas,
             geometry: if leaves {
@@ -269,8 +292,8 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) 
             },
         };
         encoder.build_acceleration_structures([&entry], [&tlas]);
-        encoder.finish()
-    })?;
+        Ok(encoder.finish())
+    })??;
     submit_build(&gpu.healthy, check, || checked(device, || gpu.queue.submit([commands])), |submitted| wait_for_build(device, submitted))?;
     Ok(tlas)
 }
@@ -492,6 +515,42 @@ mod tests {
             assert!(result.is_err());
             assert!(!view.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native GPU queue"]
+    fn rt_discarded_upload_is_not_part_of_the_next_submission() -> Result<()> {
+        // Read the same destination after a dropped command and then after
+        // a real upload. Exercise one AABB and one triangle without RT features.
+        let gpu = Device::open_tiled_final()?;
+        let device = &gpu.device;
+        for size in [24, 36] {
+            let buffer = |usage| device.create_buffer(&w::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
+            let dest = buffer(w::BufferUsages::COPY_DST | w::BufferUsages::COPY_SRC);
+            let read = buffer(w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ);
+            let bytes = vec![0x47; size as usize];
+            let mut dropped = device.create_command_encoder(&Default::default());
+            assert!(encode_upload(device, &mut dropped, &dest, &bytes[1..]).is_err());
+            encode_upload(device, &mut dropped, &dest, &bytes)?;
+            drop(dropped.finish());
+            for upload in [false, true] {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                if upload {
+                    encode_upload(device, &mut encoder, &dest, &bytes)?;
+                }
+                encoder.copy_buffer_to_buffer(&dest, 0, &read, 0, size);
+                let submitted = gpu.queue.submit([encoder.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                read.slice(..).map_async(w::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                assert!(wait_for_build(device, submitted)?.wait_finished());
+                rx.recv_timeout(Duration::from_secs(5))??;
+                assert_eq!(&*read.slice(..).get_mapped_range()?, vec![if upload { 0x47 } else { 0 }; size as usize]);
+                read.unmap();
+            }
+        }
+        Ok(())
     }
 
     #[test]
