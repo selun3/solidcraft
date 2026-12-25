@@ -61,6 +61,9 @@ impl RenderJob {
                 Ok(())
             }
             Self::GpuPath { options, transparent_background } => {
+                if options.shadow_catcher.is_some() && (!*transparent_background || options.environment.is_some() || options.hdr.is_some()) {
+                    return Err(DocError::Invalid("shadow catcher requires transparent output and implicit sunlight".into()));
+                }
                 if *transparent_background && options.backdrop.is_some() {
                     return Err(DocError::Invalid("choose a camera backdrop or transparent PNG, not both".into()));
                 }
@@ -266,6 +269,8 @@ impl CpuJob {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GpuJob {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_catcher: Option<solidcraft_render::job::ShadowCatcher>,
     /// Explicit ray-footprint mip and bounded anisotropic texture filtering.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub texture_filtering: bool,
@@ -318,6 +323,7 @@ impl Default for GpuJob {
     fn default() -> Self {
         let options = JobOptions::default();
         Self {
+            shadow_catcher: None,
             texture_filtering: false,
             metal_energy_compensation: false,
             caustics: None,
@@ -372,6 +378,7 @@ impl GpuJob {
             environment.validate()?;
         }
         let options = JobOptions {
+            shadow_catcher: self.shadow_catcher,
             texture_filtering: self.texture_filtering,
             metal_energy_compensation: self.metal_energy_compensation,
             caustics: self.caustics,
@@ -542,6 +549,23 @@ mod cpu_volume_portable_tests {
         job.progressive = None;
         assert_eq!(serde_json::to_value(job).unwrap(), old);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_catcher_defaults_off_and_rejects_malformed_or_filtered_shots() {
+    let old: GpuJob = serde_json::from_str("{}").unwrap();
+    assert!(old.shadow_catcher.is_none());
+    assert!(serde_json::to_value(old).unwrap().get("shadow_catcher").is_none());
+    let json = serde_json::json!({"shadow_catcher":{"center_mm":[0.,0.,-1.],"half_extent_mm":[11.,15.]}});
+    let shot: GpuJob = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(shot.to_runtime(0.).unwrap().shadow_catcher, shot.shadow_catcher);
+    assert_eq!(serde_json::to_value(&shot).unwrap()["shadow_catcher"], json["shadow_catcher"]);
+    assert!(GpuJob { denoise: true, ..shot.clone() }.validate(0.).is_err());
+    assert!(GpuJob { lighting: Some(Default::default()), ..shot.clone() }.validate(0.).is_err());
+    let mut invalid = shot;
+    invalid.shadow_catcher.as_mut().unwrap().half_extent_mm[1] = 0.;
+    assert!(invalid.validate(0.).is_err());
 }
 
 #[cfg(test)]

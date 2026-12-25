@@ -245,6 +245,9 @@ impl RenderSetup {
             }
             job.validate(&self.camera, self.exposure_ev)?;
             if let RenderJob::GpuPath { options, .. } = job {
+                if options.shadow_catcher.is_some() && (self.mode != RenderMode::Final || !self.stage.is_empty() || !self.optics.is_empty()) {
+                    return Err(DocError::Invalid("shadow catcher requires Final without stage panels or optical bindings".into()));
+                }
                 solidcraft_render::job::supersampled_dimensions(self.width, self.height, options.supersampling)
                     .map_err(|e| DocError::Invalid(e.to_string()))?;
             }

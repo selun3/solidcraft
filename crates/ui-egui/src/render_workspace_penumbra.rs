@@ -593,6 +593,30 @@ mod tests {
     }
 
     #[test]
+    fn shadow_catcher_survives_load_transient_capture_and_unchanged_save() {
+        let mut h = fixture();
+        let name = "Receiver";
+        let camera = h.app.cam;
+        let panel = json!({"center_mm":[0.0,0.0,-2.0],"half_extent_mm":[50.0,40.0]});
+        h.app
+            .run(
+                "render.settings.set",
+                json!({"name":name,"set":{"camera":camera,"width":640,"height":400,"mode":"final",
+            "job":{"method":"gpu_path","transparent_background":true,"options":{"shadow_catcher":panel}}}}),
+            )
+            .unwrap();
+        h.app.render_workspace.view.name = name.into();
+        let saved = h.app.session.doc.render.setups[name].clone();
+        super::super::setups::load(&mut h.app);
+        assert_eq!(request(&h.app, true).unwrap()["shadow_catcher"], panel);
+        assert_eq!(super::super::setups::snapshot(&h.app).unwrap(), saved);
+        super::super::setups::save(&mut h.app).unwrap();
+        assert_eq!(h.app.session.doc.render.setups[name], saved);
+        super::super::setups::load(&mut h.app);
+        assert_eq!(request(&h.app, true).unwrap()["shadow_catcher"], panel);
+    }
+
+    #[test]
     fn saved_gpu_routes_through_penumbra_without_rewriting_the_shot() {
         let mut h = fixture();
         let name = "Saved GPU";

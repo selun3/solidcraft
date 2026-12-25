@@ -27,6 +27,7 @@ pub(super) struct View {
     pub finishing: solidcraft_engine::render::job::finishing::Finishing,
     pub backdrop_enabled: bool,
     pub backdrop: solidcraft_engine::render::job::finishing::Backdrop,
+    pub shadow_catcher: Option<solidcraft_engine::render::job::ShadowCatcher>,
     pub linear_exr: bool,
     pub export_exr: bool,
     pub export_denoise_mask: bool,
@@ -68,6 +69,7 @@ impl Default for View {
             finishing: Default::default(),
             backdrop_enabled: false,
             backdrop: Default::default(),
+            shadow_catcher: None,
             linear_exr: false,
             export_exr: false,
             export_denoise_mask: false,
@@ -120,6 +122,9 @@ pub(super) fn params(app: &SolveApp, params: &mut Value) -> Result<(), String> {
     params["supersampling"] = json!(view.supersampling);
     params["finishing"] = json!(view.finishing);
     params["backdrop"] = json!(view.backdrop_enabled.then_some(view.backdrop));
+    if let Some(panel) = view.shadow_catcher {
+        params["shadow_catcher"] = json!(panel);
+    }
     params["linear_exr"] = json!(view.linear_exr);
     params["aging"] = json!(view.aging);
     params["nested_media"] = json!(view.nested_media);

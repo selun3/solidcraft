@@ -23,6 +23,7 @@ mod sample_batch;
 pub use automatic::{automatic_host, automatic_host_layout_diagnostics, desktop_optics_host, final_host, final_host_on_adapter, strict_automatic_host};
 mod hdr_environment;
 mod light_tree;
+mod shadow_catcher;
 mod surface_emission;
 #[doc(hidden)]
 pub use automatic::light_tree_qualification_host;
@@ -1630,6 +1631,17 @@ fn prepare_scene_geometry(
             recover,
             &mut failed_optical,
         )?;
+        if let Some(panel) = options.shadow_catcher {
+            // Validate actual retained vertices too, including caller-supplied
+            // ProductScene bounds. Never let a hidden stage block the sun.
+            let z = (panel.center_mm[2] - request.camera.target.z) as f32;
+            for batch in geometry.chunks(1024) {
+                cancel.check()?;
+                if batch.iter().any(|t| t.passive_stage || t.vertices.iter().any(|v| v[2] <= z + 0.0001)) {
+                    return Err(scene_error("Penumbra shadow catcher must be below all retained geometry without stage panels"));
+                }
+            }
+        }
         if !failed_optical.is_empty() {
             glass.retain(|g| failed_optical.binary_search(&g.body).is_err());
         }
@@ -2214,13 +2226,24 @@ fn camera_window_aspect(
         vec4(&mut b, vec(d.vec()), 0.0);
         vec4(&mut b, light.color.map(|c| (c * light.intensity) as f32), 0.0);
     }
-    b.resize(b.len() + (7 - extra) * 32, 0);
+    if let Some(panel) = o.shadow_catcher {
+        if o.lighting.is_some() || extra != 0 || !glass.is_empty() {
+            return Err(invalid("incompatible Penumbra receiver camera"));
+        }
+        b.resize(b.len() + 6 * 32, 0);
+        shadow_catcher::pack(&mut b, panel, c.target)?;
+    } else {
+        b.resize(b.len() + (7 - extra) * 32, 0);
+    }
     let omega = rig.sun.map_or(0.0, |disk| disk.solid_angle());
     vec4(&mut b, [omega as f32, (omega / std::f64::consts::TAU) as f32, 0.0], 0.0);
     Ok(b)
 }
 
 impl ImageExecutor for Executor {
+    fn supports_shadow_catcher(&self) -> bool {
+        self.supports_surface_emission() && self.gpu.benchmark_panels.is_none()
+    }
     fn supports_aging(&self) -> bool {
         self.brush.is_empty() && self.caustic.is_none()
     }
@@ -2299,6 +2322,12 @@ impl ImageExecutor for Executor {
         matches!(self.workload, Workload::Standard | Workload::TiledFinal) && self.caustic.is_none() && self.brush.is_empty()
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions) -> Result<Admission> {
+        if let Some(panel) = o.shadow_catcher {
+            if !self.supports_shadow_catcher() {
+                return Err(invalid("shadow catcher requires an ordinary Penumbra film"));
+            }
+            shadow_catcher::validate(scene, request, panel)?;
+        }
         if request.raytrace.is_some() && !self.supports_surface_emission() {
             return Err(invalid("surface emission requires an ordinary Penumbra film"));
         }
@@ -2893,6 +2922,42 @@ mod tests {
             "camera": {"target": [0,0,0], "yaw": 0.0, "pitch": 1.0, "distance": 30.0, "fov": 0.52}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn shadow_catcher_uses_only_unused_camera_slots_and_requires_clearance() -> Result<()> {
+        let mut scene = single([255; 3], Vec3::ZERO);
+        scene.bounds = Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 0.0) };
+        let mut r = recovery_request();
+        let panel = solidcraft_render::job::ShadowCatcher { center_mm: [2., 3., -1.], half_extent_mm: [5., 6.] };
+        assert!(shadow_catcher::validate(&scene, &r, panel).is_err());
+        r.transparent_background = true;
+        shadow_catcher::validate(&scene, &r, panel)?;
+        let mut touching = panel;
+        touching.center_mm[2] = 0.;
+        assert!(shadow_catcher::validate(&scene, &r, touching).is_err());
+        let ordinary = JobOptions::default();
+        let o = JobOptions { shadow_catcher: Some(panel), ..ordinary };
+        let (studio, d, rgb) = lighting(o, r.camera.target)?;
+        let a = camera(&r, ordinary, &studio, d, rgb, &[])?;
+        let b = camera(&r, o, &studio, d, rgb, &[])?;
+        assert!(!shadow_catcher::active(&a));
+        assert!(shadow_catcher::active(&b));
+        assert_eq!(a.len(), b.len());
+        let start = a.len() - 48;
+        assert_eq!(a[..start], b[..start]);
+        assert_eq!(a[start + 32..], b[start + 32..]);
+        assert!(a[start..start + 32].iter().all(|v| *v == 0));
+        let words: Vec<_> = b[start..start + 32].chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect();
+        assert_eq!(words, [2., 3., -1., 0., 5., 6., 0., 1.]);
+        let cancel = CancelToken::default();
+        prepare_scene_geometry(&scene, &r, o, Workload::TiledFinal, 1, &cancel, false, |_| Ok(()))?;
+        let mut stale = single([255; 3], Vec3::new(0., 0., -2.));
+        stale.bounds = scene.bounds;
+        assert!(prepare_scene_geometry(&stale, &r, o, Workload::TiledFinal, 1, &cancel, false, |_| Ok(())).is_err());
+        scene.meshes[0].faces[0].opacity = 0.5;
+        assert!(shadow_catcher::validate(&scene, &r, panel).is_err());
+        Ok(())
     }
 
     #[test]

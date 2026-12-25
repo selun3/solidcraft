@@ -1029,6 +1029,7 @@ pub(super) struct Run {
     // The device flag only requests conversion. Every reader of this
     // buffer must use the node layout that was actually uploaded.
     threaded_active: bool,
+    shadow_catcher: bool,
     opaque_trace: bool,
     analytic_trace: bool,
     pub(super) sample: u32,
@@ -1412,6 +1413,12 @@ impl Run {
         } else {
             source
         };
+        let shadow_catcher = super::shadow_catcher::active(&camera);
+        let source = if shadow_catcher {
+            std::borrow::Cow::Owned(super::shadow_catcher::shader(&source).ok_or("missing Penumbra shadow catcher shader anchors")?)
+        } else {
+            source
+        };
         check("resources")?;
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1565,6 +1572,7 @@ impl Run {
             timestamp_profile,
             sparse_tail,
             threaded_active,
+            shadow_catcher,
             opaque_trace,
             analytic_trace,
             sample: 0,
@@ -1604,6 +1612,7 @@ impl Run {
             || pixels == 0
             || u64::from(pixels) * if self.gpu.recovers_scene() { 32 } else { 16 } > self.film_bytes
             || camera.len() as u64 != self.params.size()
+            || self.shadow_catcher != super::shadow_catcher::active(camera)
         {
             return Err("invalid wavefront tile reset".into());
         }
@@ -2149,7 +2158,10 @@ mod tiled_diagnostic_tests {
 fn penumbra_final_shader_variants_validate_without_a_device() {
     let textured = super::textured::shader(SHADER).unwrap();
     assert_ne!(textured, SHADER);
-    let mut variants = vec![SHADER.to_owned(), textured.clone()];
+    let catcher = super::shadow_catcher::shader(SHADER).unwrap();
+    assert!(super::shadow_catcher::shader(&catcher).is_none());
+    assert!(super::shadow_catcher::shader(&[SHADER, SHADER].concat()).is_none());
+    let mut variants = vec![SHADER.to_owned(), textured.clone(), catcher];
     for mode in [StudioStrata::Both, StudioStrata::Panels, StudioStrata::Split] {
         assert!(stratified_studio_shader(&[SHADER, SHADER].concat(), mode).is_none());
         for base in [SHADER, textured.as_str()] {

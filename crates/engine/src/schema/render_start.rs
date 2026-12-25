@@ -48,6 +48,7 @@ pub(crate) const GPU_ONLY: &[&str] = &[
     "linear_exr",
     "metal_energy_compensation",
     "nested_media",
+    "shadow_catcher",
     "supersampling",
     "texture_filtering",
     "tone_map",
@@ -224,6 +225,12 @@ impl JsonSchema for RenderRequest {
             json!({"description": "GPU: cap each contribution from the first bounce on at this value, from \
             0.000001 to 1000000, keeping its hue. Biased. Without `progressive: true`, only `null`. Default: none.",
             "type": ["number", "null"]}),
+        );
+        put(
+            "shadow_catcher",
+            section(
+                "Transparent Penumbra Final only. A horizontal rectangle below opaque geometry: center_mm [x,y,z] and half_extent_mm [x,y]. Receives the implicit sun shadow in alpha. No other stage panels.",
+            ),
         );
         put("samples", count("GPU: samples per pixel, from 1 to 65536. Without `progressive: true`, only `null`."));
         put("max_depth", count("GPU: the most bounces, from 1 to 64. Without `progressive: true`, only `null`."));

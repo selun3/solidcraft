@@ -2376,6 +2376,9 @@ impl ImageHost {
     }
 
     fn admit_layout(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
+        if options.shadow_catcher.is_some() && !self.0.executor.as_ref().is_some_and(|executor| executor.supports_shadow_catcher()) {
+            return Err(JobError::new(ErrorCode::InvalidRequest, "installed image producer does not support a shadow catcher"));
+        }
         let scatter = |t: Option<crate::transmission::Transmission>| t.and_then(|v| v.subsurface()).is_some_and(|s| s.active());
         if scene.meshes.iter().any(|b| scatter(b.transmission) || b.faces.iter().any(|f| scatter(f.transmission)))
             && !self.0.executor.as_ref().is_some_and(|executor| executor.supports_subsurface())

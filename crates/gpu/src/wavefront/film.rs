@@ -484,6 +484,9 @@ impl ImageExecutor for TiledExecutor {
     fn supports_surface_emission(&self) -> bool {
         true
     }
+    fn supports_shadow_catcher(&self) -> bool {
+        true
+    }
     fn supports_aging(&self) -> bool {
         true
     }

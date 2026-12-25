@@ -418,6 +418,7 @@ enum ExperimentalExecutor {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProgressiveStart {
+    shadow_catcher: Option<solidcraft_render::job::ShadowCatcher>,
     experimental_executor: Option<ExperimentalExecutor>,
     supersampling: Option<u32>,
     denoise_settings: solidcraft_render::job::DenoiseSettings,
@@ -631,7 +632,7 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         }
         RenderJob::GpuPath { transparent_background, options } => {
             hdr = options.hdr.map(SavedHdr::Gpu);
-            json!({
+            let mut gpu = json!({
             "progressive":true,
             "transparent_background":transparent_background,
             "samples":options.samples,"max_depth":options.max_depth,"seed":options.seed,
@@ -640,7 +641,11 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
             "supersampling":options.supersampling,"denoise_settings":options.denoise_settings,"denoise_diagnostics":options.denoise_diagnostics,
             "finishing":options.finishing,"backdrop":options.backdrop,"linear_exr":options.linear_exr,
             "texture_filtering":options.texture_filtering,"metal_energy_compensation":options.metal_energy_compensation,"caustics":options.caustics,"adaptive":options.adaptive,"transmission_samples":options.transmission_samples,"volume":options.volume,"nested_media":options.nested_media,"aging":options.aging
-            })
+            });
+            if let Some(panel) = options.shadow_catcher {
+                gpu["shadow_catcher"] = json!(panel);
+            }
+            gpu
         }
     };
     lowered["settings"] = serde_json::to_value(settings).map_err(|e| bad(command, e.to_string()))?;
@@ -1266,6 +1271,16 @@ fn prepare_progressive(
         };
         (settings, needs_fit)
     };
+    if input.shadow_catcher.is_some()
+        && (!use_penumbra
+            || settings.mode != solidcraft_render::RenderMode::Final
+            || !settings.stage.is_empty()
+            || !input.transparent_background
+            || input.environment.is_some()
+            || saved_hdr.is_some())
+    {
+        return Err(bad(command, "shadow catcher requires transparent Penumbra Final with implicit sunlight and no stage panels"));
+    }
     let scene_source_key = SceneSourceKey::capture(s)?;
     let raytrace_json = params.get("raytrace").cloned();
     let external_paths = external_texture_paths(raytrace_json.as_ref());
@@ -1354,6 +1369,7 @@ fn prepare_progressive(
     options.finishing = input.finishing;
     options.backdrop = input.backdrop;
     options.linear_exr = input.linear_exr;
+    options.shadow_catcher = input.shadow_catcher;
     options.aging = aging;
     options.nested_media = input.nested_media;
     options.texture_filtering = input.texture_filtering;
@@ -1963,6 +1979,23 @@ mod capture_cache_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn shadow_catcher_survives_saved_job_lowering_and_refuses_legacy_execution() {
+        let mut session = Session::default();
+        let panel = json!({"center_mm":[-12.0,0.0,1.9],"half_extent_mm":[25.0,25.0]});
+        let mut shot = json!({"mode":"final","job":{"method":"gpu_path","transparent_background":true,"options":{"shadow_catcher":panel}}});
+        let normalized = normalize_saved_job(&session, &json!({"settings":shot}), "render.preflight").unwrap().unwrap();
+        assert_eq!(normalized.params["shadow_catcher"], panel);
+        assert!(read_request(normalized.params.clone(), true).is_ok());
+        let host = ImageHost::with_executor(Arc::new(RecordingGpu::default())).unwrap();
+        session.register_render_job_host(host).unwrap();
+        let error = session.execute("render.preflight", &normalized.params).unwrap_err();
+        assert!(error.to_string().contains("shadow catcher"), "{error}");
+        shot["job"]["transparent_background"] = json!(false);
+        assert!(normalize_saved_job(&session, &json!({"settings":shot}), "render.preflight").is_err());
+        assert!(read_request(json!({"shadow_catcher":panel}), false).is_err());
     }
 
     #[test]

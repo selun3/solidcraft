@@ -154,10 +154,21 @@ pub const MAX_PATH_DEPTH: u8 = 64;
 pub const MAX_SAMPLES_PER_PIXEL: u32 = 65_536;
 pub const MAX_CAUSTIC_PHOTONS: u32 = 1_048_576;
 
+/// A finite XY rectangle in world coordinates, below the opaque product.
+/// It receives the implicit directional shadow in coverage only.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowCatcher {
+    pub center_mm: [f64; 3],
+    pub half_extent_mm: [f64; 2],
+}
+
 /// Runtime sampling intent, separate from saved documents and device resources.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JobOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_catcher: Option<ShadowCatcher>,
     /// Explicit ray-footprint mip and bounded anisotropic texture filtering.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub texture_filtering: bool,
@@ -212,6 +223,7 @@ pub const CLAMP_INDIRECT_RANGE: std::ops::RangeInclusive<f64> = 0.000_001..=1_00
 impl Default for JobOptions {
     fn default() -> Self {
         Self {
+            shadow_catcher: None,
             texture_filtering: false,
             metal_energy_compensation: false,
             caustics: None,
@@ -281,6 +293,32 @@ impl JobOptions {
             .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "sampling pass target overflow"))
     }
     pub fn validate(&self) -> Result<()> {
+        if let Some(panel) = self.shadow_catcher {
+            if panel.center_mm.iter().any(|v| !v.is_finite() || v.abs() > 1e9) || panel.half_extent_mm.iter().any(|v| !(0.01..=10_000.0).contains(v))
+            {
+                return Err(JobError::new(
+                    ErrorCode::InvalidRequest,
+                    "shadow catcher requires a bounded center and XY half extents of 0.01 to 10000 mm",
+                ));
+            }
+            if self.lighting.is_some()
+                || self.lens.is_some()
+                || self.denoise
+                || self.adaptive.is_some()
+                || self.caustics.is_some()
+                || self.volume.is_some()
+                || self.backdrop.is_some()
+                || !self.finishing.is_identity()
+                || self.supersampling != 1
+                || self.nested_media
+                || !self.aging.is_empty()
+            {
+                return Err(JobError::new(
+                    ErrorCode::InvalidRequest,
+                    "shadow catcher requires implicit sunlight and unfiltered single-scale pinhole sampling",
+                ));
+            }
+        }
         self.denoise_settings.validate()?;
         if !matches!(self.supersampling, 1 | 2) {
             return Err(JobError::new(ErrorCode::InvalidRequest, "supersampling must be 1 or 2"));
@@ -399,6 +437,10 @@ pub trait ImageExecutor: Send + Sync {
         false
     }
     fn supports_denoise_diagnostics(&self) -> bool {
+        false
+    }
+
+    fn supports_shadow_catcher(&self) -> bool {
         false
     }
 

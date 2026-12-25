@@ -162,6 +162,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
             RenderJob::GpuPath {
                 transparent_background: view.transparent,
                 options: Box::new(GpuJob {
+                    shadow_catcher: studio.shadow_catcher,
                     texture_filtering: studio.texture_filtering,
                     metal_energy_compensation: studio.metal_energy_compensation,
                     caustics: studio.caustics,
@@ -449,6 +450,7 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
             view.studio.finishing = options.finishing;
             view.studio.backdrop_enabled = options.backdrop.is_some();
             view.studio.backdrop = options.backdrop.unwrap_or_default();
+            view.studio.shadow_catcher = options.shadow_catcher;
             view.studio.linear_exr = options.linear_exr;
             view.studio.tone_map = options.tone_map;
             view.studio.denoise = options.denoise;

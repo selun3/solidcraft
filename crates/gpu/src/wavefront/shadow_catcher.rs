@@ -1,0 +1,66 @@
+//! A camera-only horizontal receiver. Never add triangles to product
+//! geometry: a secondary segment must see exactly the no-stage scene.
+use super::{ImageRequest, ProductScene, Result, Vec3, bounded, invalid, scene_error, vec4};
+use solidcraft_render::job::ShadowCatcher;
+
+pub(super) fn validate(scene: &ProductScene, request: &ImageRequest, panel: ShadowCatcher) -> Result<()> {
+    if !request.transparent_background
+        || request.environment.is_some()
+        || request.studio_weights.is_some()
+        || request.raytrace.is_some()
+        || request.textures.is_some()
+        || scene.has_transmission()
+        || scene.meshes.iter().any(|m| m.opacity != 1.0 || m.faces.iter().any(|face| face.opacity != 1.0))
+    {
+        return Err(invalid("Penumbra shadow catcher requires transparent output, opaque untextured bodies and implicit sunlight"));
+    }
+    let z = panel.center_mm[2];
+    let floor = z - request.camera.target.z;
+    // Keep the 4*EPS visibility offset below the nearest product even
+    // after conversion to the camera-relative f32 transport frame.
+    let gap = 0.0001 + 8.0 * f64::from(f32::EPSILON) * floor.abs();
+    if scene.bounds.is_empty()
+        || !scene.bounds.min.z.is_finite()
+        || scene.bounds.min.z - z <= gap
+        || request.camera.eye().z - z <= gap
+        || request.camera.basis().2.z <= 1e-5
+    {
+        return Err(scene_error("Penumbra shadow catcher requires a downward view and positive clearance below the product"));
+    }
+    Ok(())
+}
+
+// The implicit sun uses no extra directional pairs. The last unused pair
+// stores the rectangle; a real light's RGB.w is always zero. Keep the
+// existing camera ABI, including the final solar disk word.
+pub(super) fn pack(camera: &mut Vec<u8>, panel: ShadowCatcher, target: Vec3) -> Result<()> {
+    let [x, y, z] = panel.center_mm;
+    let [u, v] = panel.half_extent_mm;
+    let center = Vec3::new(x, y, z) - target;
+    bounded(center + Vec3::new(u, v, 0.0))?;
+    bounded(center - Vec3::new(u, v, 0.0))?;
+    vec4(camera, bounded(center)?, 0.0);
+    vec4(camera, [u as f32, v as f32, 0.0], 1.0);
+    Ok(())
+}
+
+pub(super) fn active(camera: &[u8]) -> bool {
+    camera.last_chunk::<20>().is_some_and(|tail| tail.starts_with(&1.0f32.to_le_bytes()))
+}
+
+// No extra branch in the normal pipelines. Reuse the current shadow
+// intersector and its error handling, including the any-hit predicate.
+pub(super) fn shader(source: &str) -> Option<String> {
+    let miss = "        if ray.value.w>0.0 || camera.environment.w==0.0 {";
+    let visible = "        if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}";
+    if source.matches(miss).count() != 1 || source.matches(visible).count() != 1 || source.contains("ray.state.z=2u;") {
+        return None;
+    }
+    let source = source.replace(miss, &format!("{}{miss}", include_str!("shadow_catcher.wgsl")));
+    Some(source.replace(
+        visible,
+        "        if ray.state.z==2u {
+            if h.index!=MISS && h.error==0u {ray.value.w=1.0;}
+        } else if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}",
+    ))
+}
