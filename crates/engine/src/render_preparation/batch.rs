@@ -29,6 +29,7 @@ impl Ticket {
     }
 }
 pub(crate) struct NativeState {
+    pub settings_revision: u64,
     pub ticket: Ticket,
     pub next: usize,
     pub total: usize,
@@ -126,7 +127,7 @@ pub fn claim(s: &mut Session, params: &mut Option<Value>, scope: &mut Option<Pat
     let params = params.take().ok_or_else(|| bad("batch request vanished before claim"))?;
     s.render_jobs.native_epoch = epoch;
     s.render_jobs.batch_error = None;
-    s.render_jobs.native_batch = Some(NativeState { ticket, next: 0, total, claimed: true, cancel: cancel.clone() });
+    s.render_jobs.native_batch = Some(NativeState { settings_revision: s.revision, ticket, next: 0, total, claimed: true, cancel: cancel.clone() });
     Ok(Claim { ticket, front: 0, first: true, total, source, params: Some(params), scope: scope.take(), plan: None, cancel })
 }
 /// None means the actual current job is still running or its front is claimed.

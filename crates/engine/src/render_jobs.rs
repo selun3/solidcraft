@@ -51,7 +51,18 @@ struct Completed {
     info: RetainedResult,
 }
 
+/// Settings are frozen at batch submission, while each scene is captured later.
+#[derive(Clone, Copy, Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct BatchOrigin {
+    /// Zero-based row in the submitted batch, even when shot names repeat.
+    pub index: usize,
+    /// Document revision when the batch captured its cameras and settings.
+    /// This does not identify unsaved edits inside a caller-supplied request.
+    pub settings_revision: u64,
+}
+
 pub(crate) struct BatchShot {
+    pub origin: BatchOrigin,
     pub name: String,
     pub camera: solidcraft_viewport::Camera,
     pub request: Arc<serde_json::Value>,
@@ -89,6 +100,7 @@ pub struct Jobs {
     pub(crate) additional: Vec<(CpuHost, ExecutorDescriptor)>,
     live: Vec<LiveJob>,
     history: VecDeque<JobStatus>,
+    origins: Vec<(JobId, BatchOrigin)>,
     completed: VecDeque<Completed>,
     selected: Option<solidcraft_render::job::JobId>,
     waiting: VecDeque<BatchShot>,
@@ -110,6 +122,7 @@ impl Default for Jobs {
             additional: Vec::new(),
             live: Vec::new(),
             history: VecDeque::new(),
+            origins: Vec::new(),
             completed: VecDeque::new(),
             selected: None,
             waiting: VecDeque::new(),
@@ -134,6 +147,19 @@ impl Drop for Jobs {
 }
 
 impl Jobs {
+    // Keep only small values, bounded by the live, retained and historical IDs.
+    // In particular, never keep the batch plan, images or handles alive for status.
+    fn record_origin(&mut self, id: JobId, origin: BatchOrigin) {
+        let mut origins = std::mem::take(&mut self.origins);
+        origins.retain(|(job, _)| self.check_retained_or_historical_job(*job).is_ok());
+        origins.push((id, origin));
+        self.origins = origins;
+    }
+
+    pub(crate) fn batch_origin(&self, id: JobId) -> Option<BatchOrigin> {
+        self.origins.iter().find(|(job, _)| *job == id).map(|(_, origin)| *origin)
+    }
+
     pub(crate) fn owner_key(&self) -> u64 {
         self.owner
     }
@@ -232,7 +258,7 @@ impl Jobs {
         ticket: Option<crate::render_preparation::batch::Ticket>,
     ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         let prepared = slot.as_ref().ok_or_else(|| JobError::new(ErrorCode::InvalidRequest, "prepared render was already consumed"))?;
-        let batch_next = if let Some(ticket) = ticket {
+        let batch_origin = if let Some(ticket) = ticket {
             let native = self
                 .native_batch
                 .as_ref()
@@ -241,7 +267,7 @@ impl Jobs {
             if replace || native.next >= native.total {
                 return Err(JobError::new(ErrorCode::InvalidRequest, "invalid native shot queue front"));
             }
-            Some(native.next + 1)
+            Some(BatchOrigin { index: native.next, settings_revision: native.settings_revision })
         } else {
             None
         };
@@ -297,9 +323,10 @@ impl Jobs {
         self.serial = serial;
         self.generation = generation;
         self.live.push(LiveJob { handle, shot });
-        if let Some(next) = batch_next {
+        if let Some(origin) = batch_origin {
+            self.record_origin(status.job, origin);
             if let Some(native) = &mut self.native_batch {
-                native.next = next;
+                native.next = origin.index + 1;
                 native.claimed = false;
             }
             self.batch_job = Some(status.job);
@@ -545,6 +572,7 @@ impl crate::Session {
             let job: JobId = serde_json::from_value(reply.get("job").cloned().unwrap_or_default())
                 .map_err(|error| crate::EngineError::Other(format!("invalid queued render identity: {error}")))?;
             self.label_render_job(job, &shot.name)?;
+            self.render_jobs.record_origin(job, shot.origin);
             self.render_jobs.batch_job = Some(job);
             Ok(())
         })();
@@ -1049,6 +1077,8 @@ mod displayed_result_tests {
         assert!(handle.frame().unwrap().is_none());
         assert!(s.render_retained_results().unwrap().is_empty());
         assert_eq!((s.render_queue_state().waiting, s.render_queue_state().job), (0, None));
+        let stopped = s.execute("render.status", &json!({"job":first})).unwrap();
+        assert_eq!(stopped["batch_origin"], json!({"index":0,"settings_revision":revision}));
         let held = host.admitted_bytes();
         let bytes = cancelled.retained_bytes();
         assert!(bytes > 0 && held >= bytes);
@@ -1092,6 +1122,16 @@ mod displayed_result_tests {
                 s.execute("render.settings.set", &json!({"name":"A","set":{"camera":camera}})).unwrap();
                 assert_ne!(s.revision, revision);
                 assert_ne!(s.doc.render.setups["A"].camera, status.request.camera);
+                #[cfg(feature = "bundled-render-library")]
+                {
+                    let studio = json!({
+                        "id":"NATIVE-STUDIO-001", "name":"A",
+                        "expected_revision":s.revision, "replace_lighting_and_environment":true
+                    });
+                    let applied = s.execute("render.preset.apply", &studio).unwrap();
+                    assert_eq!(applied["document_changed"], true);
+                    assert!(!s.doc.render.setups["A"].stage.is_empty());
+                }
             }
         }
         assert!(plan.is_none());
@@ -1103,6 +1143,9 @@ mod displayed_result_tests {
             assert_eq!(result.shot.as_deref(), Some("A"));
             assert_eq!(result.stale, index == 0);
             assert_eq!(result.frame.scene_generation, if index == 0 { revision } else { s.revision });
+            let reply = s.execute("render.status", &json!({"job":result.frame.job})).unwrap();
+            assert_eq!(reply["batch_origin"], json!({"index":index,"settings_revision":revision}));
+            assert_eq!(reply["scene_generation"], result.frame.scene_generation);
         }
         assert!(host.admitted_bytes() > 0, "the completed PNGs are still owned by the session");
         drop(s);

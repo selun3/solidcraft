@@ -329,6 +329,9 @@ pub struct JobState {
 pub struct JobProgressReply {
     #[serde(flatten)]
     pub state: JobState,
+    /// Present only for the requested batch job, independent of the current queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_origin: Option<crate::render_jobs::BatchOrigin>,
     pub queue: RenderQueueState,
 }
 

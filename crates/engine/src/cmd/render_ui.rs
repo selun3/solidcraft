@@ -321,7 +321,13 @@ fn batch(s: &mut Session, params: &Value) -> Result<Value> {
     let shots = targets
         .into_iter()
         .zip(requests)
-        .map(|(target, request)| crate::render_jobs::BatchShot { name: target.name, camera: target.camera, request })
+        .enumerate()
+        .map(|(index, (target, request))| crate::render_jobs::BatchShot {
+            origin: crate::render_jobs::BatchOrigin { index, settings_revision: s.revision },
+            name: target.name,
+            camera: target.camera,
+            request,
+        })
         .collect();
     let queued = s.start_render_batch(shots)?;
     Ok(json!({"queued":queued}))
@@ -836,6 +842,55 @@ fn render_results_batch_saved_settings_reject_incomplete_or_conflicting_input_be
     assert!(std::sync::Arc::ptr_eq(&original, &s.doc));
     assert_eq!(before, (s.revision, s.undo.len(), s.redo.len(), s.is_dirty()));
     assert_eq!((s.render_queue_state().running, s.render_queue_state().waiting), (0, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn render_results_batch_origin_tracks_the_requested_job_across_edits_and_restarts() {
+    let mut s = batch_fixture(2);
+    let host = s.render_job_host().unwrap().clone();
+    let revision = s.revision;
+    let camera = s.doc.render.setups["Shot 01"].camera;
+    let request = json!({"request":{"settings":{"width":8,"height":8}}});
+    s.execute("render.batch", &request).unwrap();
+    let first = s.render_queue_state().job.unwrap();
+    let new_camera = solidcraft_viewport::Camera { yaw: 2.0, ..camera };
+    s.execute("render.settings.set", &json!({"name":"Shot 01","set":{"camera":new_camera}})).unwrap();
+    let after = (s.revision, s.undo.len(), s.redo.len(), s.is_dirty());
+    assert_ne!(after.0, revision);
+    let finish = || {
+        for _ in 0..100 {
+            if !host.pump(4096).unwrap() {
+                return;
+            }
+        }
+        panic!("cooperative batch row did not finish");
+    };
+    finish();
+    let reply = s.execute("render.status", &json!({"job":first})).unwrap();
+    let second = s.render_queue_state().job.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(reply["queue"]["job"], json!(second));
+    assert_eq!(reply["batch_origin"], json!({"index":0,"settings_revision":revision}));
+    let active = s.execute("render.status", &json!({"job":second})).unwrap();
+    assert_eq!(active["batch_origin"], json!({"index":1,"settings_revision":revision}));
+    assert_eq!(active["scene_generation"], after.0);
+    assert_eq!(active["request"]["camera"], json!(camera));
+    finish();
+    assert!(s.execute("render.status", &json!({})).unwrap().get("batch_origin").is_none());
+    s.execute("render.batch", &request).unwrap();
+    let next = s.render_queue_state().job.unwrap();
+    let restarted = s.execute("render.status", &json!({"job":next})).unwrap();
+    assert_eq!(restarted["batch_origin"], json!({"index":0,"settings_revision":after.0}));
+    let old = s.execute("render.status", &json!({"job":second})).unwrap();
+    assert_eq!(old["batch_origin"], active["batch_origin"]);
+    s.execute("render.cancel", &json!({"job":next})).unwrap();
+    finish();
+    let standalone = s.execute("render.start", &request["request"]).unwrap();
+    let single = s.execute("render.status", &json!({"job":standalone["job"]})).unwrap();
+    assert!(single.get("batch_origin").is_none());
+    finish();
+    assert_eq!(after, (s.revision, s.undo.len(), s.redo.len(), s.is_dirty()));
 }
 
 #[cfg(test)]

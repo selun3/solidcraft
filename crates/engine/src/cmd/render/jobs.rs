@@ -1731,7 +1731,10 @@ pub(super) fn status(s: &mut Session, params: &Value) -> Result<Value> {
     };
     // The job's status first: reading it collects finished jobs, which the queue then counts.
     let state = job_state(cmd, &s.render_jobs.status(job).map_err(job_error)?)?;
-    super::typed_reply(cmd, RenderProgress::Job(Box::new(JobProgressReply { state, queue: s.render_queue_state() })))
+    super::typed_reply(
+        cmd,
+        RenderProgress::Job(Box::new(JobProgressReply { state, batch_origin: s.render_jobs.batch_origin(job), queue: s.render_queue_state() })),
+    )
 }
 
 #[derive(Deserialize)]

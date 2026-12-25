@@ -254,7 +254,7 @@ CommandSpec::new("render.start", "Render Image", crate::checked!("render.start",
 CommandSpec::new("render.status", "Render Progress", crate::checked!("render.status", jobs::status)).icon("list").noundo().doc_only()
     .contract(&crate::schema::TypedContract::<crate::schema::render_jobs::StatusParams>::new())
     .output(crate::schema::output_schema_for::<crate::schema::render_jobs::RenderProgress>)
-    .params("job?: {session, serial, generation}. Non-blocking progress, errors and captured frame metadata with queue:{running,waiting,job,shot,error}. Without job returns queue only. Advances an explicitly started render.batch through render.start as jobs finish; never pumps render work. Preview is separate from the exportable final image."),
+    .params("job?: {session, serial, generation}. Non-blocking progress, errors and captured frame metadata with queue:{running,waiting,job,shot,error}. For a batch job, batch_origin gives its zero-based index and settings_revision at submission, separate from scene_generation. Without job returns queue only. Advances an explicitly started render.batch through render.start as jobs finish; never pumps render work. Preview is separate from the exportable final image."),
 CommandSpec::new("render.cancel", "Cancel Render", crate::checked!("render.cancel", jobs::cancel)).icon("delete").noundo().doc_only()
     .contract(&crate::schema::TypedContract::<crate::schema::render_jobs::CancelParams>::new())
     .output(crate::schema::output_schema_for::<crate::schema::render_jobs::RenderCancelled>)
