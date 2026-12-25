@@ -433,6 +433,12 @@ pub trait ImageWork: Send {
     fn take_linear_exr(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// Only requested at completion for a shadow catcher with a retained
+    /// linear master. The host prepays one exact-size f32 per output pixel
+    /// beyond executor admission. Move that plane here for later regrading.
+    fn take_product_coverage(&mut self) -> Option<Vec<f32>> {
+        None
+    }
     fn step(&mut self, units: usize) -> Result<TaskPoll>;
 }
 impl ImageWork for ImageTask {

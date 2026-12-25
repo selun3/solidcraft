@@ -124,7 +124,13 @@ impl ImageWork for RegradeTask {
             .ok_or_else(|| JobError::new(ErrorCode::Internal, "missing regrade pixels"))?;
         let output = self.rgba.get_mut(self.encoded * 4..end * 4).ok_or_else(|| JobError::new(ErrorCode::Internal, "missing regrade output"))?;
         let glow = self.glow.as_deref().and_then(|g| g.get(self.encoded..end));
-        self.settings.display(width, height)?.encode_bloom_at(pixels, output, &self.cancel, self.encoded, glow)?;
+        let coverage = self
+            .source
+            .product_coverage
+            .as_deref()
+            .map(|plane| plane.get(self.encoded..end).ok_or_else(|| JobError::new(ErrorCode::Internal, "missing master product coverage")))
+            .transpose()?;
+        self.settings.display(width, height)?.encode_layers_at(pixels, output, &self.cancel, self.encoded, glow, coverage)?;
         self.encoded = end;
         if end < count {
             return self.pending(end as u64, count as u64);

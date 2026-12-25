@@ -140,6 +140,19 @@ impl Display {
     pub fn encode_at(self, input: &[[f32; 4]], output: &mut [u8], cancel: &CancelToken, offset: usize) -> Result<()> {
         self.encode_bloom_at(input, output, cancel, offset, None)
     }
+    /// Product coverage excludes the black shadow receiver. The input alpha
+    /// still describes the coverage of both layers together. Both slices are
+    /// local to this span, even when the image offset is nonzero.
+    pub fn encode_coverage_at(
+        self,
+        input: &[[f32; 4]],
+        output: &mut [u8],
+        cancel: &CancelToken,
+        offset: usize,
+        coverage: Option<&[f32]>,
+    ) -> Result<()> {
+        self.encode_layers_at(input, output, cancel, offset, None, coverage)
+    }
     pub fn encode_bloom_at(
         self,
         input: &[[f32; 4]],
@@ -148,6 +161,36 @@ impl Display {
         offset: usize,
         bloom: Option<&[[f32; 3]]>,
     ) -> Result<()> {
+        self.encode_layers_at(input, output, cancel, offset, bloom, None)
+    }
+    pub(super) fn encode_layers_at(
+        self,
+        input: &[[f32; 4]],
+        output: &mut [u8],
+        cancel: &CancelToken,
+        offset: usize,
+        bloom: Option<&[[f32; 3]]>,
+        coverage: Option<&[f32]>,
+    ) -> Result<()> {
+        match coverage {
+            Some(product) => self.encode_span::<true>(input, output, cancel, offset, bloom, product),
+            None => self.encode_span::<false>(input, output, cancel, offset, bloom, &[]),
+        }
+    }
+
+    // Separate instantiations keep receiver handling out of the ordinary pixel loop.
+    fn encode_span<const RECEIVER: bool>(
+        self,
+        input: &[[f32; 4]],
+        output: &mut [u8],
+        cancel: &CancelToken,
+        offset: usize,
+        bloom: Option<&[[f32; 3]]>,
+        coverage: &[f32],
+    ) -> Result<()> {
+        if RECEIVER && coverage.len() != input.len() {
+            return Err(JobError::new(ErrorCode::InvalidRequest, "product coverage/display length mismatch"));
+        }
         if bloom.is_some_and(|pixels| pixels.len() != input.len()) {
             return Err(JobError::new(ErrorCode::InvalidRequest, "bloom/display length mismatch"));
         }
@@ -174,6 +217,15 @@ impl Display {
                 cancel.check()?;
             }
             let alpha = f64::from(pixel[3]).clamp(0.0, 1.0);
+            let product = if RECEIVER {
+                let p = f64::from(coverage[index]);
+                if !(0.0..=1.0).contains(&pixel[3]) || !(0.0..=alpha).contains(&p) {
+                    return Err(JobError::new(ErrorCode::InvalidRequest, "invalid product or combined coverage"));
+                }
+                p
+            } else {
+                alpha
+            };
             let absolute = offset + index;
             let position = [
                 ((absolute % self.width as usize) as f64 + 0.5) / f64::from(self.width),
@@ -181,12 +233,24 @@ impl Display {
             ];
             let background = self.backdrop.map_or(self.background, |backdrop| backdrop.color(position));
             let mapped = std::array::from_fn(|channel| {
-                let c = if alpha > 0. { f64::from(pixel[channel]) * self.exposure / alpha * self.finishing.rgb_gain[channel] } else { 0. };
+                let c = if product > 0. { f64::from(pixel[channel]) * self.exposure / product * self.finishing.rgb_gain[channel] } else { 0. };
                 self.tone_map.map(c)
             });
             let mapped = self.finishing.display(mapped, position);
             for (channel, ((c, b), out)) in mapped.into_iter().zip(background).zip(rgba.iter_mut()).enumerate() {
-                let mut value = if self.transparent { c } else { c * alpha + b * (1. - alpha) };
+                // Tone map the product first. A blocked receiver sample
+                // attenuates the background but never brightens the product.
+                let mut value = if self.transparent {
+                    if RECEIVER && product == 0.0 {
+                        0.0
+                    } else if RECEIVER && product != alpha {
+                        c * product / alpha
+                    } else {
+                        c
+                    }
+                } else {
+                    c * product + b * (1. - alpha)
+                };
                 if let Some(glow) = bloom.and_then(|pixels| pixels.get(index)) {
                     let strength = self.finishing.bloom.map_or(0.0, |b| b.strength);
                     value += strength * self.tone_map.map(f64::from(glow[channel]) * self.exposure * self.finishing.rgb_gain[channel]);

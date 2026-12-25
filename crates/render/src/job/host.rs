@@ -407,6 +407,8 @@ pub struct RenderFrame {
     pub info: FrameInfo,
     png: Vec<u8>,
     exr: Option<(Vec<u8>, LinearMasterInfo)>,
+    // Owned only by the original master. Derivatives share its frame lease.
+    pub(super) product_coverage: Option<Vec<f32>>,
     denoise_mask: Option<(Vec<u8>, DenoiseMaskInfo)>,
     _reservation: Reservation,
 }
@@ -1242,6 +1244,7 @@ struct PendingPng {
     hashed: usize,
     preview_samples: Option<u32>,
     exr: Option<Vec<u8>>,
+    product_coverage: Option<Vec<f32>>,
     exr_hashed: usize,
     exr_digest: Option<sha2::digest::Output<Sha256>>,
     denoise_mask: Option<Vec<u8>>,
@@ -1269,6 +1272,7 @@ impl PendingPng {
             hashed: 0,
             preview_samples: None,
             exr: None,
+            product_coverage: None,
             exr_hashed: 0,
             exr_digest: None,
             denoise_mask: None,
@@ -1762,6 +1766,21 @@ impl Running {
                 }
                 let denoise_mask = self.task.as_mut().and_then(WorkTask::take_denoise_mask);
                 let options = self.handle.0.options()?;
+                let product_coverage = if retain_exr && options.shadow_catcher.is_some() {
+                    let Some(WorkTask::Registered(task)) = self.task.as_mut() else {
+                        return Err(JobError::new(ErrorCode::Internal, "missing shadow receiver task"));
+                    };
+                    let coverage = task
+                        .take_product_coverage()
+                        .ok_or_else(|| JobError::new(ErrorCode::Internal, "missing product coverage for linear master"))?;
+                    let pixels = u64::from(self.handle.0.request.width) * u64::from(self.handle.0.request.height);
+                    if coverage.len() as u64 != pixels || coverage.capacity() != coverage.len() {
+                        return Err(JobError::new(ErrorCode::LimitExceeded, "product coverage does not match the admitted image"));
+                    }
+                    Some(coverage)
+                } else {
+                    None
+                };
                 let (collect_guides, supersampling) = self
                     .handle
                     .0
@@ -1778,6 +1797,7 @@ impl Running {
                 self.task = None;
                 let mut pending = PendingPng::new(png);
                 pending.exr = exr;
+                pending.product_coverage = product_coverage;
                 pending.denoise_mask = denoise_mask;
                 data.progress = pending.progress();
                 self.pending_png = Some(pending);
@@ -1804,7 +1824,7 @@ impl Running {
             data.progress = progress;
             return Ok(true);
         }
-        let PendingPng { png, png_digest, preview_samples, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
+        let PendingPng { png, png_digest, preview_samples, exr, exr_digest, product_coverage, denoise_mask, denoise_mask_digest, .. } =
             self.pending_png.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?;
         let final_size = [self.handle.0.request.width, self.handle.0.request.height];
         let [width, height] = match (preview_samples, self.preview_max_pixels) {
@@ -1948,6 +1968,7 @@ impl Running {
             .transpose()?;
         let retained = (png.capacity() as u64)
             .checked_add(exr.as_ref().map_or(0, |(bytes, _)| bytes.capacity() as u64))
+            .and_then(|bytes| bytes.checked_add(product_coverage.as_deref().map_or(0, |p| std::mem::size_of_val(p) as u64)))
             .and_then(|bytes| bytes.checked_add(denoise_mask.as_ref().map_or(0, |(bytes, _)| bytes.capacity() as u64)))
             .and_then(|bytes| bytes.checked_add(FRAME_METADATA_BYTES))
             .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "retained image byte overflow"))?;
@@ -1961,6 +1982,7 @@ impl Running {
             info,
             png,
             exr,
+            product_coverage,
             denoise_mask,
             source_master: self.source_master.take(),
             presentation: self.handle.0.presentation.clone(),
@@ -2441,6 +2463,15 @@ impl ImageHost {
                 return Err(JobError::new(ErrorCode::InvalidRequest, "this executor cannot apply the requested finishing/backdrop"));
             }
             let mut admission = executor.admit(scene, request, options)?;
+            // Shared by preflight and execution. This single plane moves
+            // from the producer into the master, without a second copy.
+            if options.linear_exr && options.shadow_catcher.is_some() {
+                let pixels = u64::from(request.width) * u64::from(request.height);
+                admission.estimated_total_bytes = pixels
+                    .checked_mul(std::mem::size_of::<f32>() as u64)
+                    .and_then(|bytes| admission.estimated_total_bytes.checked_add(bytes))
+                    .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "product coverage admission overflow"))?;
+            }
             if let Some(samples) = executor.preview_samples(options) {
                 if !(1..=options.preview_target()?).contains(&samples) {
                     return Err(JobError::new(ErrorCode::InvalidRequest, "executor preview target exceeds captured sampling passes"));
