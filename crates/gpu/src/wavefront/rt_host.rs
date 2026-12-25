@@ -38,6 +38,27 @@ fn negotiated(mut limits: w::Limits, caps: &w::Limits) -> Option<w::Limits> {
     (limits.max_blas_primitive_count >= 3 && limits.check_limits(caps)).then_some(limits)
 }
 
+// Reserve the caller's adapter for ordinary Penumbra. Even a failed
+// request_device consumes an adapter under WebGPU's single-use contract.
+// A separate listing through pick_path preserves the platform's Vulkan
+// startup and lifetime guards. With DEBUG the list is cached (#18368),
+// so another selection would only clone an existing handle.
+fn dedicated<A, T>(
+    original: &w::AdapterInfo,
+    flags: w::InstanceFlags,
+    select: impl FnOnce() -> Option<(A, w::AdapterInfo)>,
+    open: impl FnOnce(A) -> Result<T>,
+) -> Result<T> {
+    if flags.contains(w::InstanceFlags::DEBUG) || original.device_pci_bus_id.is_empty() {
+        return Err("cannot identify a fresh RT adapter".into());
+    }
+    let (fresh, info) = select().ok_or("RT adapter no longer available")?;
+    if info != *original {
+        return Err("RT adapter changed".into());
+    }
+    open(fresh)
+}
+
 pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Features) -> Option<(w::Device, w::Queue)> {
     if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT").is_none_or(|v| v != "1") {
         return None;
@@ -51,17 +72,32 @@ pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Fea
         fallback(&"unsupported adapter");
         return None;
     }
-    let Some(required_limits) = negotiated(limits.clone(), &adapter.limits()) else {
+    if negotiated(limits.clone(), &adapter.limits()).is_none() {
         fallback(&"adapter limits");
         return None;
+    }
+    let info = adapter.get_info();
+    let flags = w::InstanceDescriptor::new_without_display_handle_from_env().flags;
+    let select = || {
+        let policy = crate::env::policy().ok()?;
+        let (fresh, _) = solidcraft_viewport_gpu::select::pick_path(policy, |candidate| candidate == &info)?;
+        let current = fresh.get_info();
+        Some((fresh, current))
     };
-    match pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
-        label: Some("Penumbra experimental Vulkan queries"),
-        required_limits,
-        required_features: features,
-        experimental_features: token,
-        ..Default::default()
-    })) {
+    let open = |fresh: w::Adapter| -> Result<_> {
+        if !fresh.features().contains(features) {
+            return Err("RT features changed".into());
+        }
+        let required_limits = negotiated(limits.clone(), &fresh.limits()).ok_or("adapter limits")?;
+        Ok(pollster::block_on(fresh.request_device(&w::DeviceDescriptor {
+            label: Some("Penumbra experimental Vulkan queries"),
+            required_limits,
+            required_features: features,
+            experimental_features: token,
+            ..Default::default()
+        }))?)
+    };
+    match dedicated(&info, flags, select, open) {
         Ok(pair) => Some(pair),
         Err(error) => {
             fallback(&error);
@@ -255,6 +291,37 @@ pub(super) fn prepare(gpu: &Device, geometry: &[u8], nodes: Option<&[u8]>, sourc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_dedicated_request_leaves_the_selected_handle_unused_on_error() {
+        let mut info = w::AdapterInfo::new(w::DeviceType::DiscreteGpu, w::Backend::Vulkan);
+        info.device_pci_bus_id = "0000:03:00.0".into();
+        let mut requests = Vec::new();
+        let open = |handle: u32| -> Result<()> {
+            requests.push(handle);
+            Err("request failed".into())
+        };
+        let result = dedicated(&info, w::InstanceFlags::empty(), || Some((2, info.clone())), open);
+        assert_eq!(result.unwrap_err().to_string(), "request failed");
+        assert_eq!(requests, [2]);
+        let ok = dedicated(&info, w::InstanceFlags::empty(), || Some((3, info.clone())), Ok);
+        assert_eq!(ok.unwrap(), 3);
+    }
+
+    #[test]
+    fn rt_dedicated_request_refuses_cached_unknown_or_different_adapters() {
+        let mut info = w::AdapterInfo::new(w::DeviceType::DiscreteGpu, w::Backend::Vulkan);
+        let never = || -> Option<((), w::AdapterInfo)> { panic!("no enumeration") };
+        let no_open = |()| -> Result<()> { panic!("no request") };
+        let ordinary = w::InstanceFlags::empty();
+        assert!(dedicated(&info, ordinary, never, no_open).is_err());
+        info.device_pci_bus_id = "0000:03:00.0".into();
+        assert!(dedicated(&info, w::InstanceFlags::DEBUG, never, no_open).is_err());
+        assert!(dedicated(&info, ordinary, || None, no_open).is_err());
+        let mut other = info.clone();
+        other.device_pci_bus_id = "0000:08:00.0".into();
+        assert!(dedicated(&info, ordinary, || Some(((), other)), no_open).is_err());
+    }
 
     #[test]
     fn rt_failed_submission_or_fence_disables_fallback() {
