@@ -13,12 +13,24 @@ pub(super) struct Pipelines {
     pub(super) sum: wgpu::ComputePipeline,
 }
 
+fn compile_stages<T, E>(check: impl Fn(&'static str) -> Result<(), E>, compile: impl Fn(&'static str) -> T) -> Result<[T; 5], E> {
+    let pipe = |entry| -> Result<T, E> {
+        check(entry)?;
+        Ok(compile(entry))
+    };
+    let stages = [pipe("primary")?, pipe("intersect")?, pipe("shade")?, pipe("shadow")?, pipe("accumulate")?];
+    check("pipeline_complete")?;
+    Ok(stages)
+}
+
 impl Pipelines {
     // Caller owns the setup validation/allocation scopes and publishes only
     // after they have both completed successfully.
-    pub(super) fn new(device: &wgpu::Device, source: &str, bindings: u32) -> Self {
+    pub(super) fn new<E>(device: &wgpu::Device, source: &str, bindings: u32, check: impl Fn(&'static str) -> Result<(), E>) -> Result<Self, E> {
+        check("shader")?;
         let module = device
             .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        check("layout")?;
         let entries: Vec<_> = (0..bindings)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -48,12 +60,8 @@ impl Pipelines {
                 cache: None,
             })
         };
-        let primary = pipe("primary");
-        let intersect = pipe("intersect");
-        let shade = pipe("shade");
-        let shadow = pipe("shadow");
-        let sum = pipe("accumulate");
-        Self { layout, primary, intersect, shade, shadow, sum }
+        let [primary, intersect, shade, shadow, sum] = compile_stages(check, pipe)?;
+        Ok(Self { layout, primary, intersect, shade, shadow, sum })
     }
 }
 
@@ -114,6 +122,52 @@ impl PipelineCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_build_checks_every_entry_before_work_and_before_publication() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let built = compile_stages(
+            |step| {
+                events.borrow_mut().push((step, false));
+                Ok::<_, ()>(())
+            },
+            |step| {
+                events.borrow_mut().push((step, true));
+                step
+            },
+        )
+        .unwrap();
+        assert_eq!(built, ["primary", "intersect", "shade", "shadow", "accumulate"]);
+        let mut expected = built.into_iter().flat_map(|step| [(step, false), (step, true)]).collect::<Vec<_>>();
+        expected.push(("pipeline_complete", false));
+        assert_eq!(events.into_inner(), expected);
+    }
+
+    #[test]
+    fn cancelled_pipeline_build_drops_partial_stages_before_returning() {
+        use std::cell::Cell;
+        struct Stage<'a>(&'a Cell<usize>);
+        impl Drop for Stage<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        for stop in 0..=5 {
+            let built = Cell::new(0);
+            let dropped = Cell::new(0);
+            let result = compile_stages(
+                |_| if built.get() == stop { Err("cancelled") } else { Ok(()) },
+                |_| {
+                    built.set(built.get() + 1);
+                    Stage(&dropped)
+                },
+            );
+            assert!(matches!(result, Err("cancelled")));
+            assert_eq!(built.get(), stop);
+            assert_eq!(dropped.get(), stop);
+        }
+    }
 
     #[test]
     fn pipeline_pair_matches_both_keys_and_preserves_live_handles_on_eviction() {

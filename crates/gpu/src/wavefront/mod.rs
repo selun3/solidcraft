@@ -72,6 +72,11 @@ fn device_error(e: impl std::fmt::Display) -> JobError {
 }
 
 fn core_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError {
+    if let Some(job) = error.downcast_ref::<JobError>()
+        && job.code == ErrorCode::Cancelled
+    {
+        return job.clone();
+    }
     if matches!(error.downcast_ref::<wgpu::Error>(), Some(wgpu::Error::OutOfMemory { .. })) {
         return JobError::new(ErrorCode::AllocationFailed, "Penumbra GPU could not allocate render resources");
     }
@@ -2742,6 +2747,7 @@ impl ImageExecutor for Executor {
             adaptive,
             o.aging.active(),
             hdr,
+            &cancel,
         )
         .map_err(core_setup_error)?;
         cancel.check()?;
@@ -3080,6 +3086,15 @@ mod tests {
         assert_eq!(geometry[0].vertices, [[0.0; 3]; 3]);
         assert_eq!(geometry[0].optics_or_coat, [0.0; 4]);
         Ok(())
+    }
+
+    #[test]
+    fn captured_gpu_cancellation_preserves_the_typed_error_only() {
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let error = cancel.check().unwrap_err();
+        assert_eq!(core_setup_error(Box::new(error.clone())), error);
+        assert_eq!(core_setup_error("cancelled".into()).code, ErrorCode::HostUnavailable);
     }
 
     #[test]

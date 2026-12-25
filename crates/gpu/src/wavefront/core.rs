@@ -1188,7 +1188,20 @@ impl Run {
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
+        cancel: &super::CancelToken,
     ) -> Result<Self> {
+        // Device calls are synchronous. Stop between them without publishing
+        // a partial pipeline set or starting the next expensive compilation.
+        let check = |stage: &'static str| -> Result<()> {
+            if let Err(error) = cancel.check() {
+                if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                    eprintln!("PERF_ROUTE,setup_cancelled,before={stage}");
+                }
+                return Err(error.into());
+            }
+            Ok(())
+        };
+        check("setup")?;
         gpu.ensure_available()?;
         let device = &gpu.device;
         let triangle_count = geometry.len();
@@ -1391,6 +1404,7 @@ impl Run {
         } else {
             source
         };
+        check("resources")?;
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         // Compare final, post-specialization uploads across independent hosts
@@ -1419,7 +1433,18 @@ impl Run {
         if retain && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
             eprintln!("PERF_ROUTE,pipeline_cache,{}", if miss { "miss" } else { "hit" });
         }
-        let pipelines = cached.unwrap_or_else(|| Arc::new(Pipelines::new(device, &source, binding_count)));
+        let pipelines = match cached {
+            Some(pipelines) => pipelines,
+            None => match Pipelines::new(device, &source, binding_count, check) {
+                Ok(pipelines) => Arc::new(pipelines),
+                Err(cancelled) => {
+                    // Drain both scopes even on early return. A real device
+                    // error must still be accounted for before reuse.
+                    finish_setup_scopes(validation, allocation)?;
+                    return Err(cancelled);
+                }
+            },
+        };
         use wgpu::BufferUsages as B;
         let init = |label: &str, contents: &[u8], usage: B| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
@@ -1489,6 +1514,7 @@ impl Run {
         }
         finish_setup_scopes(validation, allocation)?;
         gpu.ensure_available()?;
+        check("publish")?;
         if retain && miss {
             gpu.pipelines.publish(&source, binding_count, &pipelines);
         }

@@ -118,8 +118,8 @@ fn capture_matte(
     if o.aging.active() {
         return Err(invalid("matched matte guide does not support aging"));
     }
-    let mut run =
-        core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None, None, None, false, None).map_err(core_setup_error)?;
+    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None, None, None, false, None, cancel)
+        .map_err(core_setup_error)?;
     for _ in 0..o.samples {
         cancel.check()?;
         run.pass().map_err(device_error)?;
