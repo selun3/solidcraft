@@ -1,5 +1,6 @@
 """Run from the study directory with python3 -B -m unittest discover -s tests."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -94,6 +95,102 @@ class Pilot(unittest.TestCase):
         self.assertIn("rt_leaves.wgsl", result["shader_sha256"])
         self.assertEqual(result["wall_ms"]["B"]["n"], 4)
         self.assertEqual(json.loads((self.args.output/"inputs.json").read_text())["traversal"], "leaves")
+
+    def automatic_build(self):
+        self.leaf_build()
+        self.args.traversal = "auto"
+        (self.shaders / "rt_host.rs").write_text(bench.THRESHOLD)
+        with self.args.probe.open("a") as stream:
+            stream.write("# " + bench.THRESHOLD + "\n")
+
+    def automatic_process(self, cmd, *, env, **kwargs):
+        probe = cmd[0] == self.args.probe
+        self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"), "auto" if probe else None)
+        self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT"), "1" if probe else None)
+        route = self.args.expect
+        count = {"triangles": 8192, "leaves": 65536, "threshold": 8191}[route]
+        charge = 0
+        log = ""
+        if probe:
+            if route == "threshold":
+                log = "PERF_ROUTE,rt_fallback,below automatic RT work threshold"
+            else:
+                log = (f"PERF_ROUTE,rt_query,triangles={count},pack_build_fence_us=2,"
+                       f"setup_us=4,traversal={route}")
+                charge = 2097152 + 256 * count
+        png = b"\x89PNG\r\n\x1a\n"
+        cmd[6].write_bytes(png)
+        image = dict(executor="wavefront-v2-experimental", width=4, height=2)
+        frame = dict(**image, png_sha256=hashlib.sha256(png).hexdigest(), png_bytes=len(png))
+        export = dict(format="png", bytes=len(png), frame=frame, linear_master=dict(bytes=128, sha256="a"*64))
+        admission = dict(triangles=count, geometry_bytes=12, encoded_limit=100, pixel_scratch_bytes=16,
+                         preparation_bytes=200+charge, estimated_total_bytes=400+charge,
+                         host_memory=dict(policy="available_ram", required_bytes=400+charge))
+        preflight = dict(resolved=dict(**image, profile=dict(mode="final")), options=dict(linear_exr=True),
+                         request=dict(width=4, height=2), admission=admission)
+        data = json.dumps(dict(preflight=preflight, export=export)).encode()
+        return bench.subprocess.CompletedProcess(cmd, 0, stdout=data, stderr=log.encode())
+
+    def test_auto_pilots(self):
+        self.automatic_build()
+        for route in ("threshold", "triangles", "leaves"):
+            self.args.output = self.args.source / route
+            self.args.expect = route
+            with self.subTest(route=route), patch.object(bench.subprocess, "run", self.automatic_process):
+                report = bench.run(self.args)
+                self.assertEqual(report["expect"], route)
+                self.assertEqual(report["rt_setup_total_us"]["median"], 0 if route == "threshold" else 4)
+                rows = [json.loads(line) for line in (self.args.output/"runs.jsonl").read_text().splitlines()]
+                self.assertEqual("".join(r["arm"] for r in rows), "ABABBABAAB")
+                for row in rows:
+                    query = row["arm"] == "B" and route != "threshold"
+                    self.assertEqual(row["route"], route if row["arm"] == "B" else "ordinary")
+                    self.assertEqual(row["rt_reserve_bytes"] > 0, query)
+                    self.assertEqual(row["linear_master"]["sha256"], "a"*64)
+
+    def test_auto_rejects_mismatched_selector_or_mode_before_launch(self):
+        self.args.expect = "threshold"
+        with self.assertRaisesRegex(RuntimeError, "--expect"):
+            bench.run(self.args)
+        self.args.traversal = "auto"
+        self.args.expect = None
+        with self.assertRaisesRegex(RuntimeError, "--expect"):
+            bench.run(self.args)
+        self.args.expect = "leaves"
+        self.leaf_build()
+        (self.shaders / "rt_host.rs").write_text(bench.THRESHOLD)
+        with self.assertRaisesRegex(ValueError, "automatic RT selection"):
+            bench.run(self.args)
+        self.assertFalse(self.args.output.exists())
+
+    def test_auto_rejects_fallback_and_duplicate_decisions(self):
+        refusal = "PERF_ROUTE,rt_fallback," + bench.THRESHOLD
+        query = "PERF_ROUTE,rt_query,triangles=65536,pack_build_fence_us=2,setup_us=4,traversal=leaves"
+        for log, want in [(query, "triangles"), (query, "threshold"), (refusal, "leaves"),
+                          (refusal + "!", "threshold"), (refusal + "\n" + query, "threshold"),
+                          (query + "\n" + query, "leaves")]:
+            with self.subTest(log=log), self.assertRaises(RuntimeError):
+                bench.route("B", log, "auto", expect=want)
+
+    def test_auto_rejects_spurious_charge_or_master_drift(self):
+        base = dict(plan=dict(triangles=40, preparation_bytes=50, estimated_total_bytes=70),
+                    master=dict(sha256="a"*64), settings={})
+        for altered in [dict(master=None), dict(master=dict(sha256="b"*64)), dict(settings={"changed": True}),
+                        dict(plan=dict(base["plan"], preparation_bytes=51, estimated_total_bytes=71))]:
+            with self.subTest(altered=altered), self.assertRaises(RuntimeError):
+                bench.compare_auto(base, dict(base, **altered), "B", "threshold", [])
+        with self.assertRaisesRegex(RuntimeError, "triangle count"):
+            bench.compare_auto(base, base, "B", "leaves", [dict(triangles=40)])
+
+    def test_auto_requires_matching_query_count_and_full_charge(self):
+        base = dict(plan=dict(triangles=8192, preparation_bytes=50, estimated_total_bytes=70),
+                    master=None, settings={})
+        charge = 4194304
+        charged = dict(base, plan=dict(base["plan"], preparation_bytes=50+charge, estimated_total_bytes=70+charge))
+        with self.assertRaisesRegex(RuntimeError, "triangle count"):
+            bench.compare_auto(base, charged, "B", "triangles", [dict(triangles=8191)])
+        with self.assertRaisesRegex(RuntimeError, "charge"):
+            bench.compare_auto(base, base, "B", "triangles", [dict(triangles=8192)])
 
     def test_triangle_on_leaf_capable_build(self):
         self.leaf_build()

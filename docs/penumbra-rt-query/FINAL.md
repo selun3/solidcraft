@@ -69,7 +69,7 @@ The baseline uses ordinary traversal. Only probe B receives the RT flag,
 and only a leaf run sets `SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES=1`. Leaf-capable
 builds must report `traversal=leaves` or `traversal=triangles` as requested
 on every RT setup line. Older triangle-only builds use the original untagged
-diagnostic. Missing shaders stop the run before launch. A setup fallback
+diagnostic. Missing shaders stop the run before launch. In manual modes a setup fallback
 stops measurement and leaves the CLI log in the comparison directory.
 The requested traversal is recorded in `inputs.json` and `summary.json`.
 A successful leaf setup still permits per-ray retries on the ordinary BVH.
@@ -78,9 +78,54 @@ The first run of each arm has a fresh profile. Driver caches outside the
 profile may already be populated. Include those first runs separately.
 Each subsequent round uses ABBA followed by BAAB. Wall time includes process
 startup, scene preparation, device setup, acceleration structures, rendering
-and PNG export. Any route change, fallback or different PNG stops the
+and PNG export. Any unexpected route, refusal or different PNG stops the
 comparison. Inspect the output and the diagnostic log on failure. A successful
 hardware setup does not imply every ray used hardware.
+
+### Check automatic selection and threshold fallback
+
+Build both CLIs from the same checkout with the automatic selector in
+`crates/gpu/src/wavefront/rt_host.rs` and both query shaders. Set
+`AUTO_SOURCE` to that checkout and `AUTO_OUT` to its build output.
+Keep the same exclusive reservation. Choose the expected outcome **before**
+starting a run. Only B gets `SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES=auto`.
+The harness checks the selector diagnostic in the source and probe before
+launch and requires exactly one matching decision per probe process.
+
+| `--expect` | Example input | Required decision |
+|---|---|---|
+| `triangles` | Eligible transmissive mesh, at least 8,192 total triangles | Triangle query |
+| `leaves` | Opaque scene, at least 65,536 triangles | Leaf query |
+| `threshold` | A small opaque or optical control below its respective minimum | Ordinary traversal with the exact below-threshold diagnostic |
+
+~~~bash
+python3 -B "$tools/benchmark_final.py" --source "$AUTO_SOURCE" \
+  --baseline "$AUTO_OUT/standard" --probe "$AUTO_OUT/probe" \
+  --traversal auto --expect threshold --scene "$SCENE" --setup "$SHOT" \
+  --output "$AUTO_OUT/small-control" --gpu-busy "$GPU_BUSY" --lock-fd "$LOCK_FD"
+~~~
+
+Repeat with a new output directory and matching scene for each expectation.
+Generated documents from a separate optical study can be supplied directly
+as `--scene`. Use the shot name saved by that generator. Select strict
+Final scenes whose source and packed counts agree. Recovery, unsupported
+hardware, missing tokens and other fallback reasons fail the comparison.
+Thresholds describe this experiment and may change with the implementation.
+
+In automatic mode the cold A receipt anchors the request, options, resolution,
+executor and memory plan. Both query paths require a matching triangle count
+and exactly 2 MiB plus 256 bytes per triangle added to preparation and total
+admission. Threshold fallback must retain A's plan unchanged. The harness
+checks the required host bytes against the plan, ignoring fluctuations in
+available RAM. The plan describes admission, not physical allocation.
+Every run compares the exported PNG bytes and the CLI's linear master
+receipt when enabled. The harness does not write or independently decode EXR.
+
+`runs.jsonl` records route, admission, RT reserve and linear master for
+each process. A threshold run has no query setup entries and zero RT setup
+time in the summary. Its wall time still includes the whole process and
+measures the cost of the fallback decision. Keep this control separate
+from hardware timings.
 
 For a separate desktop test under the same reservation, launch the isolated
 desktop fixture with SOLIDCRAFT_EXPERIMENTAL_RT=1 and
