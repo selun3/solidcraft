@@ -235,7 +235,12 @@ mod tests {
         assert!(matches!(frame(12., press(Key::ArrowLeft, none), none, false).0, Some(LaneEvent::Seek(11.))));
         assert!(matches!(frame(11., press(Key::Space, none), none, false).0, Some(LaneEvent::Key(12.))));
         frame(11., vec![], none, true);
+        // The text field requests focus after painting. Give it a focused
+        // pass to register its arrow filter before sending the edit keys.
+        let editor = ctx.memory(|m| m.focused()).unwrap();
+        frame(11., vec![], none, false);
         assert!(frame(11., press(Key::ArrowLeft, none), none, false).0.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
         assert!(frame(11., press(Key::Enter, none), none, false).0.is_none());
     }
 
