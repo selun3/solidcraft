@@ -10,15 +10,30 @@ fn rt_opaque(o:vec3<f32>, d:vec3<f32>, end:f32, visibility:bool, excluded:u32) -
     let extent=max(abs(nodes[0].lo),abs(nodes[0].hi));
     let limit=16.0*max(1.0,max(extent.x,max(extent.y,extent.z)));
     if any(abs(o)>vec3(limit)) || any((d!=vec3(0.0)) & (abs(d)<vec3(1e-18))) {return retry;}
+    // rt_bounds verifies this mapping before uploading a compact BLAS.
+    // A full tree has two sibling slots per parent in preorder.
+    let node_count=arrayLength(&nodes);
+    let compact_leaves=node_count>1u && (node_count & (node_count+1u))==0u;
     var q:ray_query;
     rayQueryInitialize(&q,rt_scene,RayDesc(2u,255u,0.0,end,o,d));
     var winner=MISS;
     while rayQueryProceed(&q) {
         let hit=rayQueryGetCandidateIntersection(&q);
-        let id=hit.primitive_index;
-        if hit.kind!=RAY_QUERY_INTERSECTION_AABB || id>=arrayLength(&nodes) {return retry;}
+        var id=hit.primitive_index;
+        if hit.kind!=RAY_QUERY_INTERSECTION_AABB || id>=node_count {return retry;}
+        if compact_leaves {
+            if id>node_count/2u {return retry;}
+            let pair=id/2u;
+            let parent=countOneBits(node_count)-2u+2u*pair-countOneBits(pair);
+            id=1u+2u*parent+(id & 1u);
+            if id>=node_count {return retry;}
+        }
         let leaf=nodes[id];
-        if leaf.count==0u || !box_hit(leaf,o,d,end,false,false) {continue;}
+        if leaf.count==0u {
+            if compact_leaves {return retry;}
+            continue;
+        }
+        if !box_hit(leaf,o,d,end,false,false) {continue;}
         for (var i=0u;i<leaf.count;i++) {
             let index=leaf.start+i;
             // Procedural leaves may repeat. Never compare a hit to itself.
