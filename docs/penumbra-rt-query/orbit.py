@@ -8,6 +8,7 @@ from statistics import mean, median
 import subprocess
 from types import SimpleNamespace
 
+import glass_orbit
 from benchmark_final import route
 from compare_video import compare, require
 
@@ -45,11 +46,13 @@ def check_scene(folder):
     require(all(actual[k] == v for k, v in study.items()), "wrong orbit")
 
 
-def timing(log, arm, warm):
+def timing(log, arm, warm, *, glass=False):
     """Bind each route to its own frame, rather than counting a whole log."""
     rows, inputs, shaders, builds = [], [], set(), []
     pending = []
     for line in log.splitlines():
+        if glass and "PERF_ROUTE," in line:
+            require(line.startswith("PERF_ROUTE,rt_query,"), "unexpected optional optical route")
         if not line.startswith("solidcraft.video "):
             if "PERF_ROUTE,rt_" in line or line.startswith(("penumbra.inputs ", "penumbra.tile ")):
                 pending.append(line)
@@ -62,9 +65,9 @@ def timing(log, arm, warm):
         if len(rows) < 6:
             require(fields["frame"] == fields["output"] == len(rows)
                     and fields["bytes"] > 0 and fields["render_us"] > 0, "frame order or payload")
-            setup = route(arm, "\n".join(pending), "auto", expect="leaves")
+            setup = route(arm, "\n".join(pending), "auto", expect="triangles" if glass else "leaves")
             for item in setup:
-                require(item["triangles"] == 98304, "wrong triangle count")
+                require(item["triangles"] == (8192 if glass else 98304), "wrong triangle count")
                 builds.append(item["pack_build_fence_us"])
             traces = [s for s in pending if s.startswith("penumbra.")]
             if warm:
@@ -112,16 +115,26 @@ def summarize(rows):
     return report
 
 
-def audit(root):
+def audit(root, *, glass=False):
     folders = [root/name for name in NAMES]
-    samples, movies = [], []
+    samples, movies, pipes, captures = [], [], [], []
     for i, folder in enumerate(folders):
-        check_scene(folder)
+        (glass_orbit.check_scene if glass else check_scene)(folder)
         movie = folder/"rt/smoke.mp4"
         require(not any(movie.samefile(m) for m in movies), "reused movie")
         movies.append(movie)
-        require(i < 2 or not (folder/"rt/input.pngstream").exists(), "PNG tap in timed export")
-        samples.append(timing((folder/"solidcraft.log").read_text(errors="replace"), folder.name[-1], i < 2))
+        log = (folder/"solidcraft.log").read_text(errors="replace")
+        samples.append(timing(log, folder.name[-1], i < 2, glass=glass))
+        path = folder/"rt/input.pngstream"
+        if glass:
+            require(not any(path.samefile(p) for p in pipes), "reused input stream")
+            pipes.append(path)
+            sizes = [int(dict(t.split("=") for t in line.split()[1:])["bytes"])
+                     for line in log.splitlines() if line.startswith("solidcraft.video frame=")]
+            captures.append(glass_orbit.pipe_frames(path, sizes))
+            require(captures[-1] == captures[0], "pre-encoder frame mismatch")
+        else:
+            require(i < 2 or not path.exists(), "PNG tap in timed export")
     require(samples[0][2] != samples[1][2] and samples[0][3] == samples[1][3], "warm input mismatch")
     pairs = []
     for i in range(0, 10, 2):
@@ -134,18 +147,24 @@ def audit(root):
     require(len({p["study_sha256"] for p in pairs}) == 1, "study drift")
     require(len({p[k] for p in pairs for k in ("baseline_mp4_sha256", "probe_mp4_sha256")}) == 1,
             "non-identical MP4 bytes")
-    return dict(order=NAMES, timing=summarize(samples[2:]), comparisons=pairs)
+    report = dict(order=NAMES, timing=summarize(samples[2:]), comparisons=pairs)
+    if glass:
+        report.update(fixture="glass", tap="all exports", pre_encoder=captures[0])
+    return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", type=Path, help="directory containing warm-A through 8-B")
+    parser.add_argument("--glass", action="store_true", help="two tinted rings and pre-encoder capture in every run")
     args = parser.parse_args()
     if args.audit:
         try:
-            output = audit(args.audit)
+            output = audit(args.audit, glass=args.glass)
         except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError):
             parser.error("invalid orbit evidence or decoder failure")
+    elif args.glass:
+        output = glass_orbit.fixture()
     else:
         scene, study = fixture()
         output = scene + [study]

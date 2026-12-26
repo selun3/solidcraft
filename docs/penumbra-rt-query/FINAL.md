@@ -290,3 +290,38 @@ Folder labels declare acquisition order. Logs cannot prove that order,
 device exclusivity or build identity. Warm hashes cover render inputs.
 Decoded equality does not prove pre-encode equality or quality on other
 scenes.
+
+### Two tinted rings with overlapping silhouettes
+
+The glass variant checks the automatic triangle route on two disjoint
+closed meshes. Keep the hardware reservation, process isolation, warmup
+and ABBA then BAAB order from the orbit test above. Leave traversal
+specializations off. Both arms use the **same experimental desktop**.
+Only the RT switch differs between timed arms.
+
+~~~bash
+python3 -B orbit.py --glass > "$PRIVATE/glass-commands.json"
+python3 -B orbit.py --glass --audit "$PRIVATE/glass" > "$PRIVATE/glass-report.json"
+~~~
+
+1. In a new document, run the two solid commands. Save those command
+   pairs as `scene.json` and the response to `render.scene` as
+   `render-scene.json`. Check the expected names and order before binding.
+2. Run the study and shot commands. For each binding separately, replace
+   `$current_revision` with the numeric revision from a fresh
+   `document.inspect` immediately before invoking `render.optics.bind`.
+   Save the `setup` field of `render.settings.get` for Optics as
+   `setup.json` and the `motion.list` response as `study.json`.
+3. Export the entire Orbit with the Optics shot and scene lighting at
+   1280×720 and 24 fps. The shot uses 16 samples, depth 12 and seed 2026.
+   Save the movie and log under the same names as above. Also retain an
+   exact copy of the input PNG stream as `rt/input.pngstream` for **each**
+   export, including all timed runs. Use the same transparent byte capture
+   on both arms. Capture cost is included in these worker timings.
+
+The offline check validates the shot and both optical targets. It matches
+the six logged payload lengths to PNG boundaries, decodes RGBA with FFmpeg
+and compares each frame across all ten runs before also checking the final
+MP4s. Only arm B should report a single 8,192-triangle query per frame.
+A query marker shows the selected route. It does not measure the fraction
+of rays served by hardware. Keep raw logs and captures outside Git.
