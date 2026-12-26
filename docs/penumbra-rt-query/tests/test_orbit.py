@@ -93,3 +93,99 @@ class Orbit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 orbit.glass_orbit.pipe_frames(stream, sizes)
             run.assert_not_called()
+
+    def test_reset_routes_are_bound_to_each_frame_and_arm(self):
+        parallel = "PERF_ROUTE,parallel_build\n"
+        fixed = "PERF_ROUTE,leaf_fixed_meta\n"
+        reset = "PERF_ROUTE,intersect_reset\n"
+        for mode in ("ordinary", "rt"):
+            for arm in "AB":
+                prefix = parallel + (reset if arm == "B" else "")
+                if mode == "rt":
+                    prefix += fixed + QUERY + "\n"
+                sample = log("A").replace("solidcraft.video frame=", prefix + "solidcraft.video frame=")
+                result = orbit.timing(sample, arm, False, reset=mode)
+                self.assertEqual(result[1], [2]*6 if mode == "rt" else [])
+                for changed in [sample.replace(prefix, "", 1), sample + "\n" + reset,
+                                sample.replace(prefix, prefix+reset, 1),
+                                sample.replace(prefix, prefix+fixed, 1),
+                                sample.replace(prefix, prefix+QUERY+"\n", 1),
+                                sample.replace(prefix, prefix+"PERF_ROUTE,rt_fallback,reason\n", 1),
+                                sample.replace(prefix, prefix+"PERF_ROUTE,pipeline_cache,hit\n", 1),
+                                "PERF_GPU,profile\n"+sample, "PERF_SPARSE,1\n"+sample,
+                                sample.replace("wall_us=330", "wall_us=310"),
+                                sample.replace("bytes=8", "bytes=8 bytes=8", 1)]:
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        orbit.timing(changed, arm, False, reset=mode)
+                with self.assertRaises(ValueError):
+                    orbit.timing(sample, arm, False, glass=True, reset=mode)
+                if mode == "rt" and arm == "B":
+                    for changed in [sample.replace(reset+fixed, fixed+reset, 1),
+                                    sample.replace("leaves", "triangles", 1),
+                                    sample.replace("setup_us=4", "setup_us=51", 1)]:
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            orbit.timing(changed, arm, False, reset=mode)
+
+    def test_reset_threshold_requires_both_metrics_blocks_and_orders(self):
+        def signal(wall, render):
+            rows = [({"wall_us": a, "render_us": b}, []) for a, b in zip(wall, render, strict=True)]
+            report = {"wall_us": {}, "render_us": {}}
+            return orbit.reset_signal(rows, report)
+
+        def series(b):
+            return [1000000 if arm == "A" else b for arm in orbit.ORDER]
+
+        threshold = series(980000)
+        self.assertTrue(signal(threshold, threshold))
+        self.assertFalse(signal(threshold, series(980001)))
+        self.assertFalse(signal(series(1100000), threshold))
+        # Overall medians and block means improve, but B loses when A goes first.
+        self.assertFalse(signal([100, 101, 80, 100, 80, 100, 100, 101], threshold))
+        # Both orders improve, but B loses in BAAB.
+        self.assertFalse(signal(threshold, [100, 80, 80, 100, 101, 100, 100, 101]))
+
+    def test_reset_click_is_bound_to_movie(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            movie = folder/"smoke.mp4"
+            movie.write_bytes(b"movie")
+            log_path = folder/"rpc.log"
+            controls = "CLICK animation:export:video {}\nsingle picker 1\n"
+            receipt = dict(one_export_click=True, live_source_preserved=True, file_sha256=orbit.digest(movie))
+            click = folder/"click-result.json"
+            click.write_text(json.dumps(receipt))
+            log_path.write_text(controls)
+            orbit.check_click(folder, movie)
+            for changed in [controls*2, controls.splitlines()[0]]:
+                log_path.write_text(changed)
+                with self.assertRaises(ValueError):
+                    orbit.check_click(folder, movie)
+            log_path.write_text(controls)
+            for key, value in [("one_export_click", 1), ("live_source_preserved", False), ("file_sha256", "0"*64)]:
+                click.write_text(json.dumps({**receipt, key: value}))
+                with self.assertRaises(ValueError):
+                    orbit.check_click(folder, movie)
+
+    def test_reset_warm_tile_evidence(self):
+        def frame(i):
+            camera = 10*i+1
+            static = " ".join(f"{key}={100:064x}" for key in "geometry bvh lights caustics textures hdr".split())
+            traces = ["PERF_ROUTE,parallel_build",
+                      f"penumbra.inputs pixels=131072 shader={200:064x} camera={camera:064x} {static}"]
+            sizes = [57600, 131072, 131072, 65536, 131072, 131072, 65536, 106496, 106496, 53248]
+            traces += [f"penumbra.tile pixels={n} camera={10*i+j:064x}" for j, n in enumerate(sizes)]
+            return "\n".join(traces + [log("A").splitlines()[i]])
+
+        sample = "\n".join([frame(i) for i in range(6)] + [log("A").splitlines()[-1]])
+        self.assertEqual(len(orbit.timing(sample, "A", True, reset="ordinary")[3]), 6)
+        for changed in [sample.replace("shader=", f"shader={200:064x} shader=", 1),
+                        sample.replace(f"camera={1:064x}", f"camera={333:064x}", 1),
+                        sample.replace(f"bvh={100:064x}", f"bvh={101:064x}", 1)]:
+            with self.assertRaises(ValueError):
+                orbit.timing(changed, "A", True, reset="ordinary")
+        with self.assertRaises(ValueError):
+            orbit.timing(sample, "A", False, reset="ordinary")
