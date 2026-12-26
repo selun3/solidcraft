@@ -52,3 +52,44 @@ class Orbit(unittest.TestCase):
             orbit.timing(b, "A", False)
         with self.assertRaises(ValueError):
             orbit.timing(b, "B", True)
+
+    def test_glass_commands_and_routes(self):
+        actions = orbit.glass_orbit.fixture()
+        self.assertEqual([cmd for cmd, _ in actions], ["solid.torus"]*2 + ["motion.study", "render.settings.set"]
+                         + ["render.optics.bind"]*2)
+        for i in range(2):
+            self.assertEqual(actions[i+4][1]["body_name"], actions[i][1]["body_name"])
+            self.assertEqual(actions[i+4][1]["expected_revision"], "$current_revision")
+        b = log("B").replace("98304", "8192").replace("leaves", "triangles")
+        self.assertEqual(orbit.timing(b, "B", False, glass=True)[1], [2]*6)
+        for altered in [log("B"), b.replace("8192", "4096", 1), b.replace("triangles\n", "leaves\n", 1),
+                        "PERF_ROUTE,mesh_fixed_meta\n"+b, "PERF_ROUTE,rt_fallback,reason\n"+b]:
+            with self.assertRaises((ValueError, RuntimeError)):
+                orbit.timing(altered, "B", False, glass=True)
+
+    def test_glass_stream_must_match_each_frame(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\0\0\0\x02\xd0"
+        frames = [png + bytes([i]) + b"\0\0\0\0IEND\xaeB\x60\x82" for i in range(6)]
+        sizes = [len(f) for f in frames]
+        raw = "".join(f"0,{i},{i},1,3686400,{i:064x}\n" for i in range(6))
+        with tempfile.TemporaryDirectory() as d, patch.object(orbit.glass_orbit.subprocess, "check_output") as run:
+            stream = Path(d)/"input.pngstream"
+            stream.write_bytes(b"".join(frames))
+            run.return_value = raw
+            result = orbit.glass_orbit.pipe_frames(stream, sizes)
+            self.assertEqual(len(result["rgba_sha256"]), 6)
+            for lengths in (sizes[:-1], [sizes[0]+1, sizes[1]-1, *sizes[2:]]):
+                with self.assertRaises(ValueError):
+                    orbit.glass_orbit.pipe_frames(stream, lengths)
+            run.return_value = raw.replace(f"{4:064x}", f"{3:064x}")
+            with self.assertRaises(ValueError):
+                orbit.glass_orbit.pipe_frames(stream, sizes)
+            stream.write_bytes(b"".join([frames[0]]*6))
+            run.reset_mock()
+            with self.assertRaises(ValueError):
+                orbit.glass_orbit.pipe_frames(stream, sizes)
+            run.assert_not_called()
