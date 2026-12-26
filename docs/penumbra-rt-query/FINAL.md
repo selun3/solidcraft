@@ -313,7 +313,11 @@ python3 -B orbit.py --glass --audit "$PRIVATE/glass" > "$PRIVATE/glass-report.js
    Save the `setup` field of `render.settings.get` for Optics as
    `setup.json` and the `motion.list` response as `study.json`.
 3. Export the entire Orbit with the Optics shot and scene lighting at
-   1280×720 and 24 fps. The shot uses 16 samples, depth 12 and seed 2026.
+   1280×720 and 24 fps. Leave export quality at Standard (Q-002).
+   The saved shot has 16 samples, depth 12 and seed 2026. Animation Export
+   applies 512 samples, depth 8 and seed 21026 to the temporary video job.
+   The audit checks the saved shot. It cannot infer the selected quality
+   from an encoded video.
    Save the movie and log under the same names as above. Also retain an
    exact copy of the input PNG stream as `rt/input.pngstream` for **each**
    export, including all timed runs. Use the same transparent byte capture
