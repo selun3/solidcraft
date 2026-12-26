@@ -283,6 +283,20 @@ fn run_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError 
     device_error(error)
 }
 
+// Admission and execution use the same full-film workload. A tile's
+// local dimensions or the last cropped band must not change the route.
+fn film_rt_plan(executor: &Executor, scene: &ProductScene, triangles: u64, plan: FilmPlan, options: JobOptions) -> (core::RtPlan, u64) {
+    let base = executor.rt_plan(scene, triangles);
+    if executor.workload == Workload::TiledFinal && plan.scale == 1 && options.adaptive.is_none() && options.volume.is_none() {
+        let [w, h] = plan.sampled_size();
+        let samples = u64::from(w) * u64::from(h) * u64::from(options.samples);
+        if let Some(extra) = base.film_extension(scene, samples) {
+            return (extra, extra.reserve());
+        }
+    }
+    (base, 0)
+}
+
 fn prepare_run(
     executor: &Executor,
     scene: &ProductScene,
@@ -342,7 +356,7 @@ fn prepare_run(
         None,
         options.aging.active(),
         request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
-        executor.rt_plan(scene, limits.triangle_count()),
+        film_rt_plan(executor, scene, limits.triangle_count(), plan, options).0,
         Some(cancel),
     )
     .map_err(run_setup_error)?;
@@ -438,7 +452,8 @@ impl TiledExecutor {
             if read_mode() == Some(2) {
                 a.pixel_scratch_bytes += u64::from(tile.width) * u64::from(tile.height) * 32;
             }
-            a.preparation_bytes += u64::from(request.width) * 16 + 4096;
+            let (_, extra_rt) = film_rt_plan(&self.base, scene, a.triangle_count(), plan, options);
+            a.preparation_bytes += u64::from(request.width) * 16 + 4096 + extra_rt;
             a.estimated_total_bytes = [a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr]
                 .into_iter()
                 .try_fold(0_u64, |sum, term| sum.checked_add(term))
