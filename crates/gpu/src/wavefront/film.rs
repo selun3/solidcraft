@@ -169,7 +169,8 @@ impl LinearScanlineSession {
             brush: Vec::new(),
             layout: self.layout.as_ref().map(|cache| (cache.clone(), true)),
         };
-        let (mut run, studio, sun, rgb, glass) = prepare_run(&executor, scene, request, &tile_request, options, plan, cancel)?;
+        let trace = FilmTrace { plan, options, extra_rt: None };
+        let (mut run, studio, sun, rgb, glass) = prepare_run(&executor, scene, request, &tile_request, trace, cancel)?;
         let [fw, fh] = plan.sampled_size();
         let [width, height] = plan.output;
         let [tile_w, tile_h] = plan.tile;
@@ -283,15 +284,57 @@ fn run_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError 
     device_error(error)
 }
 
+// Keep the full-film decision with the tile geometry. A setup recheck
+// using just one tile must never upgrade an unbudgeted run.
+#[derive(Clone, Copy)]
+struct FilmTrace {
+    plan: FilmPlan,
+    options: JobOptions,
+    extra_rt: Option<core::RtPlan>,
+}
+
+struct PlannedFilm {
+    trace: FilmTrace,
+    tile: ImageRequest,
+    admission: Admission,
+    pipeline: bool,
+}
+
+// The small-film route is optional. Only add the charge when the whole
+// job fits, including the output, display denoise and retained EXR.
+fn reserve_film_rt(extra: core::RtPlan, total: u64, limit: u64) -> (core::RtPlan, u64) {
+    let bytes = extra.reserve();
+    if total.checked_add(bytes).is_some_and(|sum| sum <= limit) {
+        (extra, bytes)
+    } else {
+        (core::RtPlan::Skip("insufficient film budget for optional RT"), 0)
+    }
+}
+
+#[test]
+fn rt_auto_film_reservation_keeps_ordinary_work_at_the_memory_limit() {
+    use super::core::RtPlan;
+    let extra = RtPlan::Candidate { leaves: true, bound: 4096 };
+    let bytes = extra.reserve();
+    let limit = 128 << 20;
+    assert_eq!(reserve_film_rt(extra, limit - bytes, limit), (extra, bytes));
+    for (total, cap) in [(limit - bytes + 1, limit), (limit, limit), (u64::MAX - bytes + 1, u64::MAX)] {
+        let (route, charge) = reserve_film_rt(extra, total, cap);
+        assert!(matches!(route, RtPlan::Skip(_)));
+        assert_eq!(charge, 0);
+        assert_eq!(route.reserve(), 0);
+    }
+}
+
 fn prepare_run(
     executor: &Executor,
     scene: &ProductScene,
     request: &ImageRequest,
     tile_request: &ImageRequest,
-    options: JobOptions,
-    plan: FilmPlan,
+    trace: FilmTrace,
     cancel: &CancelToken,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
+    let FilmTrace { plan, options, extra_rt } = trace;
     let [tw, th] = plan.sampled_tile_size();
     let limits = executor.admit(scene, tile_request, options)?;
 
@@ -342,7 +385,7 @@ fn prepare_run(
         None,
         options.aging.active(),
         request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
-        executor.rt_plan(scene, limits.triangle_count()),
+        extra_rt.unwrap_or_else(|| executor.rt_plan(scene, limits.triangle_count())),
         Some(cancel),
     )
     .map_err(run_setup_error)?;
@@ -408,12 +451,7 @@ impl TiledExecutor {
         [tile.width, tile.height] = plan.sampled_tile_size();
         Ok((plan, tile, options))
     }
-    fn planned(
-        &self,
-        scene: &ProductScene,
-        request: &ImageRequest,
-        options: JobOptions,
-    ) -> Result<(FilmPlan, ImageRequest, JobOptions, Admission, bool)> {
+    fn planned(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<PlannedFilm> {
         // Freeze policy across lease, validation and execution. Never use live free RAM here.
         static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| std::env::var("SOLIDCRAFT_EXPERIMENTAL_LARGE_TILES").unwrap_or_else(|_| "auto".into()));
@@ -446,6 +484,16 @@ impl TiledExecutor {
             if a.estimated_total_bytes > self.memory_limit_bytes() {
                 return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
             }
+            let mut trace = FilmTrace { plan, options, extra_rt: None };
+            if plan.scale == 1 && options.adaptive.is_none() && options.volume.is_none() {
+                let samples = pixels * u64::from(options.samples);
+                if let Some(extra) = self.base.rt_plan(scene, a.triangle_count()).film_extension(scene, samples) {
+                    let (route, charge) = reserve_film_rt(extra, a.estimated_total_bytes, self.memory_limit_bytes());
+                    trace.extra_rt = Some(route);
+                    a.preparation_bytes += charge;
+                    a.estimated_total_bytes += charge;
+                }
+            }
             // Reserve a second band only if it cannot displace the selected tile plan.
             let extra = plan.scanline_band_bytes();
             let pipeline = !denoise
@@ -455,16 +503,16 @@ impl TiledExecutor {
                 a.pixel_scratch_bytes += extra;
                 a.estimated_total_bytes += extra;
             }
-            Ok((plan, tile, options, a, pipeline))
+            Ok(PlannedFilm { trace, tile, admission: a, pipeline })
         };
         if mode == "1" {
             return candidate(true);
         }
         let base = candidate(false)?;
         if mode == "auto"
-            && auto_tile(request.width, request.height, options.supersampling, base.3.triangles as u64)
+            && auto_tile(request.width, request.height, options.supersampling, base.admission.triangles)
             && let Ok(big) = candidate(true)
-            && big.3.estimated_total_bytes <= self.memory_limit_bytes().saturating_mul(3) / 4
+            && big.admission.estimated_total_bytes <= self.memory_limit_bytes().saturating_mul(3) / 4
         {
             return Ok(big);
         }
@@ -524,10 +572,10 @@ impl ImageExecutor for TiledExecutor {
         Ok(d)
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
-        Ok(self.planned(scene, request, options)?.3)
+        Ok(self.planned(scene, request, options)?.admission)
     }
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
-        let (plan, tile, options, _, _) = self.planned(scene, request, options)?;
+        let PlannedFilm { trace: FilmTrace { plan, options, .. }, tile, .. } = self.planned(scene, request, options)?;
         // Validate geometry under the already reserved work lease. Use full
         // sensor coverage for camera validation, not the tile aspect.
         let limits = self.base.admit(scene, &tile, options)?;
@@ -588,8 +636,9 @@ impl TiledExecutor {
         let batch_timing = super::batch_timing::Frame::configured(progressive);
         let diagnostic = !progressive && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
         let start = diagnostic.then(std::time::Instant::now);
-        let (plan, tile, local_options, _, pipeline) = self.planned(&scene, &request, options)?;
-        let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, local_options, plan, &cancel)?;
+        let PlannedFilm { trace, tile, pipeline, .. } = self.planned(&scene, &request, options)?;
+        let FilmTrace { plan, options: local_options, .. } = trace;
+        let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, trace, &cancel)?;
         drop(scene);
         let display = Presentation {
             exposure_ev: options.exposure_ev,

@@ -110,6 +110,8 @@ fn enabled(gpu: &Device) -> bool {
     gpu.tiled_final && gpu.device.features().contains(w::Features::EXPERIMENTAL_RAY_QUERY)
 }
 
+const BELOW_THRESHOLD: &str = "below automatic RT work threshold";
+const AUTO_OPAQUE: u64 = 65_536;
 const LEAF_CAMERA: &str = "leaf queries require a camera without optical volumes";
 const MESH_CAMERA: &str = "requires optical mesh volumes and a known camera layout";
 
@@ -120,11 +122,13 @@ pub(super) enum Mode {
     Triangles,
     Leaves,
     Auto,
+    Film,
 }
 
 impl Mode {
     pub(super) fn requested() -> Self {
         match std::env::var("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES").as_deref() {
+            Ok("film") => Self::Film,
             Ok("auto") => Self::Auto,
             Ok("1") => Self::Leaves,
             _ => Self::Triangles,
@@ -136,13 +140,16 @@ impl Mode {
         let leaves = match self {
             Self::Leaves => true,
             Self::Triangles => false,
-            Self::Auto => {
+            Self::Auto | Self::Film => {
                 // Use the source bound for both admission and setup. Never
                 // choose opaque traversal for an uncertain optical capture.
                 let opaque = optics.peek().is_none();
-                let minimum = if opaque { 65_536 } else { 8_192 };
+                let minimum = if opaque { AUTO_OPAQUE } else { 8_192 };
                 if !incompatible && triangles < minimum {
-                    return Plan::Skip("below automatic RT work threshold");
+                    if self == Self::Film && opaque && triangles >= 1024 {
+                        return Plan::SmallFilm { triangles };
+                    }
+                    return Plan::Skip(BELOW_THRESHOLD);
                 }
                 opaque
             }
@@ -157,6 +164,7 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Plan {
     Disabled,
+    SmallFilm { triangles: u64 },
     Skip(&'static str),
     Candidate { leaves: bool, bound: u64 },
 }
@@ -195,6 +203,22 @@ impl Plan {
         Self::Candidate { leaves, bound: triangles.min(u64::from(cap)) }
     }
 
+    // Only the tiled executor knows the full number of primary samples.
+    // The provisional route is uncharged and cannot issue a query until
+    // both the full-film and mesh-density checks pass. The latter keeps
+    // collections of simple boxes on ordinary traversal.
+    fn extend_film(self, samples: u64, bodies: usize, opaque: impl FnOnce() -> bool) -> Option<Self> {
+        let Self::SmallFilm { triangles } = self else { return None };
+        if samples < 7_500_000 || bodies == 0 || bodies as u64 > triangles / 256 || !opaque() {
+            return None;
+        }
+        Some(Self::Candidate { leaves: true, bound: triangles })
+    }
+
+    pub(in super::super) fn film_extension(self, scene: &solidcraft_render::ProductScene, samples: u64) -> Option<Self> {
+        self.extend_film(samples, scene.meshes.len(), || !scene.has_transmission())
+    }
+
     pub(in super::super) fn reserve(self) -> u64 {
         // Packed vertices, upload, build scratch and both acceleration structures.
         match self {
@@ -207,6 +231,7 @@ impl Plan {
         use super::traversal_specialization::{rt_camera_eligible, rt_leaf_camera_eligible};
         let reason = match self {
             Self::Disabled => return None,
+            Self::SmallFilm { .. } => BELOW_THRESHOLD,
             Self::Skip(reason) => reason,
             Self::Candidate { bound, .. } if packed == 0 || packed as u64 > bound => "unsupported RT triangle count",
             Self::Candidate { leaves: true, .. } if !rt_leaf_camera_eligible(camera) => LEAF_CAMERA,
@@ -434,13 +459,16 @@ pub(super) fn prepare(
     };
     let source = source.ok_or("unsupported shader variant")?;
     let (source, fixed_leaf_meta) = if nodes.is_some()
-        && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META").is_some_and(|v| v == "1")
+        && (gpu.rt_mode == Mode::Film || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META").is_some_and(|v| v == "1"))
         && let Some(specialized) = rt_shader::fixed_leaf_meta(&source)
     {
         (specialized, true)
     } else {
         (source, false)
     };
+    if gpu.rt_mode == Mode::Film && nodes.is_some() && !fixed_leaf_meta {
+        return Err("unavailable fixed replay for film RT".into());
+    }
     let scene = build(gpu, &bytes, nodes.is_some(), check)?;
     let build_us = start.elapsed().as_micros();
     let cached = if retain { gpu.pipelines.lookup(&source, bindings) } else { None };
@@ -472,6 +500,39 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_auto_film_extension_is_only_for_an_unreserved_opaque_film() {
+        let plan = |n| Mode::Film.plan(false, false, n, u32::MAX, [].into_iter());
+        let below = plan(4096);
+        assert_eq!(below.reserve(), 0);
+        assert_eq!(below.route(4096, &[0; 8256]), None);
+        let extension = below.extend_film(7_500_000, 1, || true).unwrap();
+        assert_eq!(extension, Plan::Candidate { leaves: true, bound: 4096 });
+        assert_eq!(extension.reserve(), (2 << 20) + 4096 * 256);
+        assert!(below.extend_film(7_500_000, 1, || false).is_none());
+        assert!(plan(1822).extend_film(7_500_000, 4, || true).is_some());
+        assert!(plan(1536).extend_film(7_500_000, 128, || panic!("box assembly")).is_none());
+        assert!(below.extend_film(7_499_999, 1, || panic!("too small")).is_none());
+        assert!(below.extend_film(7_500_000, 0, || panic!("empty")).is_none());
+        for base in [
+            Plan::Disabled,
+            Plan::Skip(LEAF_CAMERA),
+            Plan::Skip(MESH_CAMERA),
+            extension,
+            plan(1023),
+            plan(65536),
+            Mode::Auto.plan(false, false, 4096, u32::MAX, [].into_iter()),
+            Mode::Film.plan(false, true, 4096, u32::MAX, [].into_iter()),
+            Mode::Film.plan(false, false, 4096, u32::MAX, [4096].into_iter()),
+        ] {
+            assert!(base.extend_film(7_500_000, 1, || panic!("unexpected upgrade")).is_none());
+        }
+        for (n, mesh) in [(65536, None), (8192, Some(8192)), (98_304, Some(12))] {
+            let ordinary = Mode::Auto.plan(false, false, n, u32::MAX, mesh.into_iter());
+            assert_eq!(ordinary, Mode::Film.plan(false, false, n, u32::MAX, mesh.into_iter()));
+        }
+    }
 
     #[test]
     fn rt_auto_chooses_by_source_class_before_any_reservation() {
