@@ -21,7 +21,15 @@ fn diagnostics() -> bool {
     std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some()
 }
 
-pub(super) fn fallback(reason: &dyn std::fmt::Display) {
+// Scoped setup failures can use ordinary Penumbra on the same device.
+// A retired queue cannot accept further work, even from a sibling view.
+pub(super) fn fallback_if_available(gpu: &Device, reason: &dyn std::fmt::Display) -> Result<()> {
+    gpu.ensure_available()?;
+    fallback(reason);
+    Ok(())
+}
+
+fn fallback(reason: &dyn std::fmt::Display) {
     if diagnostics() {
         eprintln!("PERF_ROUTE,rt_fallback,{reason}");
     }
@@ -698,6 +706,10 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated native GPU queue"]
     fn rt_discarded_upload_is_not_part_of_the_next_submission() -> Result<()> {
+        check_uploads_on_new_device()
+    }
+
+    fn check_uploads_on_new_device() -> Result<()> {
         // Read the same destination after a dropped command and then after
         // a real upload. Exercise one AABB and one triangle without RT features.
         let gpu = Device::open_tiled_final()?;
@@ -737,8 +749,32 @@ mod tests {
         // Use the ordinary device and a marker submission. Exercise the
         // actual loss callback and fence without requesting experimental
         // features or inducing a fault in the graphics driver.
+        use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
         let gpu = Device::open_tiled_final()?;
         let view = gpu.strict_view();
+        let token = CancelToken::default();
+        token.cancel();
+        // Empty data are sentinels. An already cancelled setup must exit
+        // before camera validation, allocation or any fallback attempt.
+        let aborted = super::super::Run::new_with_cancel(
+            Arc::new(gpu.strict_view()),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            1,
+            4,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Plan::Candidate { leaves: true, bound: 98_304 },
+            Some(&token),
+        );
+        let Err(cancelled) = aborted else { panic!("accepted cancelled setup") };
+        assert_eq!(cancelled.downcast_ref::<JobError>().unwrap().code, ErrorCode::Cancelled);
+        assert!(gpu.available() && view.available());
         // An invalid descriptor is caught before submission. The scope must
         // absorb it, leaving the shared device usable for the marker.
         let rejected = checked_setup(&gpu, || {
@@ -750,6 +786,7 @@ mod tests {
             })
         });
         assert!(rejected.is_err());
+        assert!(super::super::resolve_rt_setup(rejected, None, |error| fallback_if_available(&gpu, error))?.is_none());
         assert!(gpu.available() && view.available());
         let result = submit_and_fence(
             &gpu.healthy,
@@ -762,9 +799,18 @@ mod tests {
                 Ok(status)
             },
         );
-        assert_eq!(result.unwrap_err().to_string(), "RT device lost during build");
+        assert_eq!(result.as_ref().unwrap_err().to_string(), "RT device lost during build");
         assert!(!gpu.available());
         assert!(checked_setup::<()>(&view, || panic!("setup on retired device")).is_err());
+        let lost = super::super::resolve_rt_setup(result, None, |error| fallback_if_available(&view, error));
+        assert_eq!(lost.unwrap_err().to_string(), "experimental Render v2 device is unavailable");
+        let Err(error) = prepare(&view, &[], None, "", 8, false, |_| panic!("reached setup")) else { panic!("retired view accepted another query") };
+        assert_eq!(error.to_string(), "experimental Render v2 device is unavailable");
+        let retired = gpu.healthy.clone();
+        drop(view);
+        drop(gpu);
+        check_uploads_on_new_device()?;
+        assert!(!retired.load(Ordering::Acquire));
         Ok(())
     }
 
