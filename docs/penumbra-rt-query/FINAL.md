@@ -329,3 +329,38 @@ and compares each frame across all ten runs before also checking the final
 MP4s. Only arm B should report a single 8,192-triangle query per frame.
 A query marker shows the selected route. It does not measure the fraction
 of rays served by hardware. Keep raw logs and captures outside Git.
+
+### Direct intersection queue reset
+
+Use the 24-ring orbit, the same ten folders and the same executable for
+both arms. Run separate series for each traversal. For ordinary compute
+set `SOLIDCRAFT_EXPERIMENTAL_RT=0` throughout. For the isolated RT fixture
+set `SOLIDCRAFT_EXPERIMENTAL_RT=1`, `SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES=auto`
+and `SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META=1` throughout. Leave
+`SOLIDCRAFT_EXPERIMENTAL_QUEUE_RESET` unset for A and set it to `1` for B.
+Disable sparse dispatch, adaptive sampling, GPU timestamps and occupancy
+probes. Each frame must log parallel preparation, then the reset marker
+only in B, then fixed metadata and one leaf query only in RT mode.
+
+Keep the two warm input traces and save the exact FFmpeg input bytes as
+`rt/input.pngstream` for those two runs only. Use direct encoding for all
+eight timed exports. Save one `CLICK animation:export:video ` line and one
+`single picker ` line with their event details in each run's `rpc.log`.
+Record the MP4 SHA-256 as `file_sha256` in `click-result.json` alongside
+the observed booleans `one_export_click` and `live_source_preserved`.
+Both must be true. These are trusted harness receipts.
+
+~~~bash
+python3 -B orbit.py --reset ordinary --audit "$PRIVATE/ordinary" > "$PRIVATE/ordinary.json"
+python3 -B orbit.py --reset rt --audit "$PRIVATE/rt" > "$PRIVATE/rt.json"
+~~~
+
+The audit requires exact warm PNG and RGBA frames, equal non-shader
+inputs, distinct shaders, unchanged payload sizes and exact MP4 bytes and
+decodes. For an independent control compare `warm_inputs_sha256` (excludes
+the shader), `pre_encoder` and the MP4 hashes against a separately acquired
+ordinary series. Timed runs have no pre-encode pixel evidence.
+A valid series may return `favorable: false`. Both wall and render medians
+must fall by at least 2%. For both metrics the B mean must beat A in each
+block, and the mean of adjacent pair changes (B/A − 1) must be negative
+for each order, AB and BA. The decision uses unrounded worker timings.

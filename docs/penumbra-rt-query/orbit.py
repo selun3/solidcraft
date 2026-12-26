@@ -1,6 +1,7 @@
 """Generate the orbit command fixture or audit trusted desktop exports offline."""
 import argparse
 from fractions import Fraction
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 
 import glass_orbit
 from benchmark_final import route
-from compare_video import compare, require
+from compare_video import compare, digest, require
 
 ORDER = "ABBABAAB"
 NAMES = ["warm-A", "warm-B"] + [f"{i}-{arm}" for i, arm in enumerate(ORDER, 1)]
@@ -46,11 +47,42 @@ def check_scene(folder):
     require(all(actual[k] == v for k, v in study.items()), "wrong orbit")
 
 
-def timing(log, arm, warm, *, glass=False):
+def check_click(folder, movie):
+    controls = (folder/"rpc.log").read_text().splitlines()
+    for prefix in ("CLICK animation:export:video ", "single picker "):
+        require(sum(line.startswith(prefix) for line in controls) == 1, "expected one export")
+    click = json.loads((folder/"click-result.json").read_bytes())
+    require(click["one_export_click"] is True and click["live_source_preserved"] is True
+            and click["file_sha256"] == digest(movie), "bad export receipt")
+
+
+def reset_route(pending, arm, reset):
+    """The direct reset trial keeps both traversal and parallel preparation fixed."""
+    expected = ["PERF_ROUTE,parallel_build"]
+    if arm == "B":
+        expected.append("PERF_ROUTE,intersect_reset")
+    if reset == "rt":
+        expected.append("PERF_ROUTE,leaf_fixed_meta")
+    require(pending[:len(expected)] == expected, "wrong preparation order")
+    rest = pending[len(expected):]
+    if reset == "rt":
+        require(rest and rest[0].startswith("PERF_ROUTE,rt_query,"), "missing leaf query")
+        rest = rest[1:]
+    require(all(line.startswith("penumbra.") for line in rest), "unexpected route")
+    return "B" if reset == "rt" else "A"
+
+
+def timing(log, arm, warm, *, glass=False, reset=None):
     """Bind each route to its own frame, rather than counting a whole log."""
     rows, inputs, shaders, builds = [], [], set(), []
+    require(reset is None or (not glass and reset in ("ordinary", "rt")), "invalid orbit mode")
     pending = []
     for line in log.splitlines():
+        if reset and ("PERF_" in line or "penumbra." in line):
+            require(line.startswith(("PERF_ROUTE,", "penumbra.inputs ", "penumbra.tile ")),
+                    "unexpected instrumentation")
+            pending.append(line)
+            continue
         if glass and "PERF_ROUTE," in line:
             require(line.startswith("PERF_ROUTE,rt_query,"), "unexpected optional optical route")
         if not line.startswith("solidcraft.video "):
@@ -65,15 +97,27 @@ def timing(log, arm, warm, *, glass=False):
         if len(rows) < 6:
             require(fields["frame"] == fields["output"] == len(rows)
                     and fields["bytes"] > 0 and fields["render_us"] > 0, "frame order or payload")
-            setup = route(arm, "\n".join(pending), "auto", expect="triangles" if glass else "leaves")
+            if reset:
+                require(line.startswith("solidcraft.video frame="), "missing frame prefix")
+                require(set(fields) == {"frame", "output", "render_us", "pipe_us", "bytes"},
+                        "unexpected frame fields")
+            traversal_arm = reset_route(pending, arm, reset) if reset else arm
+            setup = route(traversal_arm, "\n".join(pending), "auto", expect="triangles" if glass else "leaves")
             for item in setup:
                 require(item["triangles"] == (8192 if glass else 98304), "wrong triangle count")
+                if reset:
+                    require(0 < item["pack_build_fence_us"] <= item["setup_us"] <= fields["render_us"],
+                            "invalid query time")
                 builds.append(item["pack_build_fence_us"])
             traces = [s for s in pending if s.startswith("penumbra.")]
             if warm:
                 require(traces and traces[0].startswith("penumbra.inputs "), "missing input trace")
                 values = dict(pair.split("=") for pair in traces[0].split()[1:])
-                for key in "shader camera geometry bvh lights caustics textures hdr".split():
+                keys = "shader camera geometry bvh lights caustics textures hdr".split()
+                if reset:
+                    require(set(values) == {"pixels", *keys} and len(traces[0].split()) == len(values)+1,
+                            "unexpected input fields")
+                for key in keys:
                     require(re.fullmatch("[0-9a-f]{64}", values[key]), "bad input digest")
                 require(values["pixels"] == "131072", "unexpected tile capacity")
                 shaders.add(values.pop("shader"))
@@ -82,6 +126,10 @@ def timing(log, arm, warm, *, glass=False):
                 require(all(tiles) and [int(t[1]) for t in tiles] ==
                         [57600, 131072, 131072, 65536, 131072, 131072, 65536, 106496, 106496, 53248],
                         "unexpected preview or tile layout")
+                if reset:
+                    cameras = [line.split("camera=")[1] for line in traces[1:]]
+                    require(cameras[1] == values["camera"] and len(set(cameras)) == len(cameras),
+                            "unexpected tile cameras")
                 inputs.append((values, traces[1:]))
             else:
                 require(not traces, "instrumentation in timed export")
@@ -93,12 +141,18 @@ def timing(log, arm, warm, *, glass=False):
     if warm:
         require(len(shaders) == 1 and len({x["camera"] for x, _ in inputs}) == 6
                 and len({x["geometry"] for x, _ in inputs}) == 1, "wrong camera or geometry")
+    if reset and warm:
+        for key in ("bvh", "lights", "caustics", "textures", "hdr"):
+            require(len({x[key] for x, _ in inputs}) == 1, "varying static scene")
     total = rows.pop()
     for key in ("render_us", "pipe_us"):
         # Frame values and accumulated durations are rounded independently.
         require(abs(sum(r[key] for r in rows)-total[key]) <= 6, "inconsistent frame totals")
     require(total["wall_us"] >= total["render_us"] > 0 and set(total) == {"frames", *METRICS},
             "invalid summary")
+    if reset:
+        require(sum(total[k] for k in METRICS if k != "wall_us") <= total["wall_us"]+1,
+                "worker phases exceed wall time")
     return total, builds, shaders, inputs
 
 
@@ -115,7 +169,31 @@ def summarize(rows):
     return report
 
 
-def audit(root, *, glass=False):
+def reset_signal(rows, report):
+    """Apply the predeclared rule to unrounded microseconds, not display values."""
+    favorable = True
+    for key in ("wall_us", "render_us"):
+        values = [Fraction(r[0][key]) for r in rows]
+        arms = list(zip(ORDER, values))
+        a, b = [median(v for label, v in arms if label == k) for k in "AB"]
+        blocks = []
+        for i in (0, 4):
+            left, right = [mean(v for label, v in arms[i:i+4] if label == k) for k in "AB"]
+            blocks.append(right/left-1)
+        pairs = []
+        for i in range(0, 8, 2):
+            pair = dict(arms[i:i+2])
+            pairs.append(pair["B"]/pair["A"]-1)
+        orders = {k: mean(v for j, v in enumerate(pairs) if ORDER[2*j:2*j+2] == k)
+                  for k in ("AB", "BA")}
+        favorable = favorable and b*100 <= a*98 and max(*blocks, *orders.values()) < 0
+        report[key].update(median_pct=float(100*(b/a-1)), blocks_pct=[float(100*v) for v in blocks],
+                           pair_pct=[float(100*v) for v in pairs],
+                           by_order_pct={k: float(100*v) for k, v in orders.items()})
+    return favorable
+
+
+def audit(root, *, glass=False, reset=None):
     folders = [root/name for name in NAMES]
     samples, movies, pipes, captures = [], [], [], []
     for i, folder in enumerate(folders):
@@ -124,17 +202,23 @@ def audit(root, *, glass=False):
         require(not any(movie.samefile(m) for m in movies), "reused movie")
         movies.append(movie)
         log = (folder/"solidcraft.log").read_text(errors="replace")
-        samples.append(timing(log, folder.name[-1], i < 2, glass=glass))
+        samples.append(timing(log, folder.name[-1], i < 2, glass=glass, reset=reset))
         path = folder/"rt/input.pngstream"
-        if glass:
-            require(not any(path.samefile(p) for p in pipes), "reused input stream")
-            pipes.append(path)
+        if glass or reset:
             sizes = [int(dict(t.split("=") for t in line.split()[1:])["bytes"])
                      for line in log.splitlines() if line.startswith("solidcraft.video frame=")]
+        if reset:
+            check_click(folder, movie)
+            if i == 0:
+                reference_sizes = sizes
+            require(sizes == reference_sizes, "frame payload lengths changed")
+        if glass or (reset and i < 2):
+            require(not any(path.samefile(p) for p in pipes), "reused input stream")
+            pipes.append(path)
             captures.append(glass_orbit.pipe_frames(path, sizes))
             require(captures[-1] == captures[0], "pre-encoder frame mismatch")
         else:
-            require(i < 2 or not path.exists(), "PNG tap in timed export")
+            require(i < 2 or not (path.exists() or path.is_symlink()), "PNG tap in timed export")
     require(samples[0][2] != samples[1][2] and samples[0][3] == samples[1][3], "warm input mismatch")
     pairs = []
     for i in range(0, 10, 2):
@@ -150,17 +234,27 @@ def audit(root, *, glass=False):
     report = dict(order=NAMES, timing=summarize(samples[2:]), comparisons=pairs)
     if glass:
         report.update(fixture="glass", tap="all exports", pre_encoder=captures[0])
+    if reset:
+        inputs = json.dumps(samples[0][3], sort_keys=True, separators=(",", ":")).encode()
+        report.update(reset=reset, tap="warm only", pre_encoder=captures[0],
+                      warm_inputs_sha256=hashlib.sha256(inputs).hexdigest(),
+                      warm_shaders=[next(iter(s[2])) for s in samples[:2]],
+                      favorable=reset_signal(samples[2:], report["timing"]))
     return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", type=Path, help="directory containing warm-A through 8-B")
-    parser.add_argument("--glass", action="store_true", help="two tinted rings and pre-encoder capture in every run")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reset", choices=("ordinary", "rt"), help="audit a direct queue reset trial")
+    mode.add_argument("--glass", action="store_true", help="two tinted rings and pre-encoder capture in every run")
     args = parser.parse_args()
+    if args.reset and not args.audit:
+        parser.error("--reset requires --audit")
     if args.audit:
         try:
-            output = audit(args.audit, glass=args.glass)
+            output = audit(args.audit, glass=args.glass, reset=args.reset)
         except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError):
             parser.error("invalid orbit evidence or decoder failure")
     elif args.glass:
