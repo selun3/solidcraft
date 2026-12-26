@@ -540,6 +540,7 @@ pub(super) struct BondDiagnosticHit {
     pub(super) bond_ordinal: Option<usize>,
 }
 
+mod empty_tiles;
 #[path = "pipeline_cache.rs"]
 mod pipeline_cache;
 #[path = "rt_bounds.rs"]
@@ -1043,6 +1044,8 @@ pub(super) struct Run {
     batch_limit: u32,
     timestamp_profile: Option<gpu_timestamps::Profile>,
     sparse_tail: Option<sparse_tail::SparseTail>,
+    empty_bounds: Option<empty_tiles::Bounds>,
+    empty_tile: Option<[u32; 4]>,
     // The device flag only requests conversion. Every reader of this
     // buffer must use the node layout that was actually uploaded.
     threaded_active: bool,
@@ -1285,6 +1288,13 @@ impl Run {
             && !gpu.recovers_scene()
             && traversal_specialization::opaque_camera(&camera)
             && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0);
+        let empty_requested = gpu.tiled_final
+            && std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_EMPTY_TILES").is_some_and(|v| v == "1")
+            && gpu.timestamp_reserve_bytes() == 0
+            && !gpu.sparse_tail
+            && adaptive.is_none()
+            && caustic_data.is_none()
+            && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0);
         let (geo, mut node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
@@ -1473,6 +1483,8 @@ impl Run {
         } else {
             source
         };
+        let empty_bounds = if empty_requested { empty_tiles::Bounds::root(&node) } else { None };
+        let empty_tile = empty_bounds.and_then(|bounds| bounds.empty(&camera, pixels));
         let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
         // Retention is diagnostic-only; a cache hit requires exact generated
         // shader source and layout, on this same healthy Device.
@@ -1632,6 +1644,8 @@ impl Run {
             batch_limit,
             timestamp_profile,
             sparse_tail,
+            empty_bounds,
+            empty_tile,
             threaded_active,
             opaque_trace,
             analytic_trace,
@@ -1695,6 +1709,7 @@ impl Run {
         if !queued {
             self.wait(clear)?;
         }
+        self.empty_tile = self.empty_bounds.and_then(|bounds| bounds.empty(camera, pixels));
         self.pixels = pixels;
         self.sample = 0;
         Ok(())
@@ -1725,6 +1740,22 @@ impl Run {
         stride: usize,
     ) -> Result<()> {
         let count = super::sample_batch::next_count(self.sample, total, self.batch_limit, false);
+        // The first complete batch always runs and consumes any deferred
+        // readback. A proven miss adds zero to every film plane. Preserve
+        // batch boundaries, cancellation checks, denominator and readback.
+        if let Some([x, y, w, h]) = self.empty_tile
+            && self.sample > 0
+            && count > 0
+            && read.is_none()
+            && timing.is_none()
+        {
+            self.gpu.ensure_available()?;
+            if self.sample == self.batch_limit && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,empty_tile,{x},{y},{w},{h},{},{total}", self.sample);
+            }
+            self.sample += count;
+            return Ok(());
+        }
         self.pass_during(count, timing, |run, mut timing| {
             let Some(read) = read else { return Ok(()) };
             if let Some(copy) = read.copy {
