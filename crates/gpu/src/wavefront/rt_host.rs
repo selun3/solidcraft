@@ -29,7 +29,14 @@ pub(super) fn fallback(reason: &dyn std::fmt::Display) {
 
 fn negotiated(mut limits: w::Limits, caps: &w::Limits) -> Option<w::Limits> {
     // wgpu validates the unindexed vertex count against this limit.
-    limits.max_blas_primitive_count = (3 * MAX_TRIANGLES).min(caps.max_blas_primitive_count);
+    let requested = if Mode::requested() == Mode::Budget {
+        // Never need more query vertices than the packed binding can address.
+        let triangles = limits.max_storage_buffer_binding_size / TRIANGLE_BYTES;
+        triangles.saturating_mul(3).min(u64::from(u32::MAX)) as u32
+    } else {
+        3 * MAX_TRIANGLES
+    };
+    limits.max_blas_primitive_count = requested.min(caps.max_blas_primitive_count);
     limits.max_blas_geometry_count = 1;
     limits.max_tlas_instance_count = 1;
     limits.max_acceleration_structures_per_shader_stage = 1;
@@ -123,11 +130,13 @@ pub(super) enum Mode {
     Leaves,
     Auto,
     Film,
+    Budget,
 }
 
 impl Mode {
     pub(super) fn requested() -> Self {
         match std::env::var("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES").as_deref() {
+            Ok("budget") => Self::Budget,
             Ok("film") => Self::Film,
             Ok("auto") => Self::Auto,
             Ok("1") => Self::Leaves,
@@ -138,6 +147,20 @@ impl Mode {
     fn plan(self, recover: bool, incompatible: bool, triangles: u64, limit: u32, optics: impl Iterator<Item = usize>) -> Plan {
         let mut optics = optics.peekable();
         let leaves = match self {
+            Self::Budget => {
+                let leaves = optics.peek().is_none();
+                // One box per packed node (at most one per triangle) or
+                // three vertices per triangle. Do not rely on later recovery
+                // reducing the bound. Decline rather than partially reserve.
+                let cap = if leaves { limit } else { limit / 3 };
+                if triangles > u64::from(cap) {
+                    return Plan::Skip("RT input exceeds device capacity");
+                }
+                return match Plan::select_bounded(leaves, recover, incompatible, triangles, cap, optics) {
+                    Plan::Candidate { leaves, bound } => Plan::BudgetFilm { leaves, bound },
+                    other => other,
+                };
+            }
             Self::Leaves => true,
             Self::Triangles => false,
             Self::Auto | Self::Film => {
@@ -165,6 +188,7 @@ impl Mode {
 pub(in super::super) enum Plan {
     Disabled,
     SmallFilm { triangles: u64 },
+    BudgetFilm { leaves: bool, bound: u64 },
     Skip(&'static str),
     Candidate { leaves: bool, bound: u64 },
 }
@@ -179,10 +203,14 @@ impl Plan {
     }
 
     fn select(leaves: bool, recover: bool, incompatible: bool, triangles: u64, limit: u32, optics: impl Iterator<Item = usize>) -> Self {
+        let cap = if leaves { MAX_TRIANGLES } else { MAX_TRIANGLES.min(limit / 3) };
+        Self::select_bounded(leaves, recover, incompatible, triangles, cap, optics)
+    }
+
+    fn select_bounded(leaves: bool, recover: bool, incompatible: bool, triangles: u64, cap: u32, optics: impl Iterator<Item = usize>) -> Self {
         if incompatible {
             return Self::Skip("incompatible traversal or fixture");
         }
-        let cap = if leaves { MAX_TRIANGLES } else { MAX_TRIANGLES.min(limit / 3) };
         if triangles == 0 || (!recover && triangles > u64::from(cap)) {
             return Self::Skip("unsupported RT triangle count");
         }
@@ -208,6 +236,19 @@ impl Plan {
     // both the full-film and mesh-density checks pass. The latter keeps
     // collections of simple boxes on ordinary traversal.
     fn extend_film(self, samples: u64, bodies: usize, opaque: impl FnOnce() -> bool) -> Option<Self> {
+        if let Self::BudgetFilm { leaves, bound } = self {
+            // Experimental work proxy. Amortize both a fixed setup and
+            // construction proportional to input size. The existing film
+            // planner must still fund the entire optional reservation.
+            if bodies == 0
+                || samples < 7_500_000_u64.checked_add(bound.checked_mul(16)?)?
+                || (leaves && bodies as u64 > bound / 256)
+                || leaves != opaque()
+            {
+                return None;
+            }
+            return Some(Self::Candidate { leaves, bound });
+        }
         let Self::SmallFilm { triangles } = self else { return None };
         if samples < 7_500_000 || bodies == 0 || bodies as u64 > triangles / 256 || !opaque() {
             return None;
@@ -231,7 +272,7 @@ impl Plan {
         use super::traversal_specialization::{rt_camera_eligible, rt_leaf_camera_eligible};
         let reason = match self {
             Self::Disabled => return None,
-            Self::SmallFilm { .. } => BELOW_THRESHOLD,
+            Self::SmallFilm { .. } | Self::BudgetFilm { .. } => BELOW_THRESHOLD,
             Self::Skip(reason) => reason,
             Self::Candidate { bound, .. } if packed == 0 || packed as u64 > bound => "unsupported RT triangle count",
             Self::Candidate { leaves: true, .. } if !rt_leaf_camera_eligible(camera) => LEAF_CAMERA,
@@ -245,7 +286,7 @@ impl Plan {
 
 fn vertices(geometry: &[u8], limit: u32) -> Result<Vec<u8>> {
     let count = geometry.len() / TRIANGLE_BYTES as usize;
-    if !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) || count == 0 || count > MAX_TRIANGLES as usize || count > (limit / 3) as usize {
+    if !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) || count == 0 || count > (limit / 3) as usize {
         return Err("unsupported RT triangle count".into());
     }
     let mut bytes = Vec::new();
@@ -450,7 +491,7 @@ pub(super) fn prepare(
     let start = Instant::now();
     let limit = gpu.device.limits().max_blas_primitive_count;
     let triangles = geometry.len() / TRIANGLE_BYTES as usize;
-    if triangles > MAX_TRIANGLES as usize || !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) {
+    if (gpu.rt_mode != Mode::Budget && triangles > MAX_TRIANGLES as usize) || !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) {
         return Err("unsupported RT triangle count".into());
     }
     let (source, bytes) = match nodes {
@@ -459,14 +500,14 @@ pub(super) fn prepare(
     };
     let source = source.ok_or("unsupported shader variant")?;
     let (source, fixed_leaf_meta) = if nodes.is_some()
-        && (gpu.rt_mode == Mode::Film || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META").is_some_and(|v| v == "1"))
+        && (matches!(gpu.rt_mode, Mode::Film | Mode::Budget) || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META").is_some_and(|v| v == "1"))
         && let Some(specialized) = rt_shader::fixed_leaf_meta(&source)
     {
         (specialized, true)
     } else {
         (source, false)
     };
-    if gpu.rt_mode == Mode::Film && nodes.is_some() && !fixed_leaf_meta {
+    if matches!(gpu.rt_mode, Mode::Film | Mode::Budget) && nodes.is_some() && !fixed_leaf_meta {
         return Err("unavailable fixed replay for film RT".into());
     }
     let scene = build(gpu, &bytes, nodes.is_some(), check)?;
@@ -500,6 +541,32 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_budget_requires_an_affordable_film_and_a_device_upper_bound() {
+        let n = 300_000_u32;
+        let film = Mode::Budget.plan(false, false, n.into(), n, [].into_iter());
+        assert_eq!(film.reserve(), 0);
+        assert!(film.route(n as usize, &[]).is_none());
+        let work = 7_500_000 + u64::from(n) * 16;
+        assert!(film.extend_film(work - 1, 1, || true).is_none());
+        assert!(film.extend_film(work, 1, || false).is_none());
+        assert!(film.extend_film(work, 5000, || true).is_none());
+        let candidate = film.extend_film(work, 1, || true).unwrap();
+        assert_eq!(candidate.reserve(), (2 << 20) + u64::from(n) * 256);
+        assert!(candidate.route(n as usize + 1, &[]).is_none());
+        for recover in [true, false] {
+            assert!(matches!(Mode::Budget.plan(recover, false, n.into(), n - 1, [].into_iter()), Plan::Skip(_)));
+            assert!(matches!(Mode::Budget.plan(recover, false, n.into(), 3 * n - 1, [4096].into_iter()), Plan::Skip(_)));
+        }
+        let glass = Mode::Budget.plan(false, false, n.into(), 3 * n, [4096].into_iter());
+        assert_eq!(glass.reserve(), 0);
+        assert_eq!(glass.extend_film(work, 3, || false), Some(Plan::Candidate { leaves: false, bound: n.into() }));
+        assert!(glass.extend_film(work, 3, || true).is_none());
+        assert!(matches!(Mode::Budget.plan(false, true, 4096, u32::MAX, [].into_iter()), Plan::Skip(_)));
+        assert!(matches!(Mode::Budget.plan(false, false, 4096, u32::MAX, [12].into_iter()), Plan::Skip(_)));
+        assert!(matches!(Mode::Film.plan(false, false, n.into(), u32::MAX, [].into_iter()), Plan::Skip(_)));
+    }
 
     #[test]
     fn rt_auto_film_extension_is_only_for_an_unreserved_opaque_film() {
