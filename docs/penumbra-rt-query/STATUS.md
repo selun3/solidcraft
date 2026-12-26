@@ -1,5 +1,4 @@
-
-## Report what the job prepared
+# Report what the job prepared
 
 In the experimental desktop build, poll `render.status` with the full job
 ID returned by `render.start`. The optional top-level field
