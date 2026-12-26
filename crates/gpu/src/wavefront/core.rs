@@ -1480,11 +1480,7 @@ impl Run {
         check("route")?;
         let rt = if let Some(leaves) = rt_plan.route(triangle_count, &camera) {
             let attempt = rt_host::prepare(&gpu, &geo, leaves.then_some(node.as_slice()), &source, binding_count, retain, check);
-            resolve_rt_setup(attempt, cancel, |error| {
-                gpu.ensure_available()?;
-                rt_host::fallback(error);
-                Ok(())
-            })?
+            resolve_rt_setup(attempt, cancel, |error| rt_host::fallback_if_available(&gpu, error))?
         } else {
             None
         };
