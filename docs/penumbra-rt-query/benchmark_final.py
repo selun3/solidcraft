@@ -21,6 +21,8 @@ from build_final import shader_sources, verify_shaders
 
 
 THRESHOLD = "below automatic RT work threshold"
+FILM_GUARD = "unavailable fixed replay for film RT"
+LEAF_META = "PERF_ROUTE,leaf_fixed_meta"
 
 
 def require(condition, message):
@@ -61,8 +63,8 @@ def environment(profile, arm, traversal="triangle"):
                SOLIDCRAFT_UPDATE_CHECK="0", PENUMBRA_BENCH_DIAGNOSTICS="1")
     if arm in ("B", "U"):
         env["SOLIDCRAFT_EXPERIMENTAL_RT"] = "1"
-        if traversal in ("leaves", "auto"):
-            env["SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"] = "1" if traversal == "leaves" else "auto"
+        if traversal in ("leaves", "auto", "film"):
+            env["SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"] = "1" if traversal == "leaves" else traversal
     for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
                 "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
         folder = profile / key
@@ -78,8 +80,15 @@ def route(arm, log, traversal="triangle", *, tagged=False, expect=None):
     if traversal == "leaves":
         suffix = ",traversal=leaves"
     lines = [line for line in log.splitlines() if "PERF_ROUTE,rt_" in line]
+    if traversal == "film":
+        marks = [line for line in log.splitlines() if LEAF_META in line]
+        fixed = arm == "B" and expect == "leaves"
+        require(marks == ([LEAF_META] if fixed else []), "unexpected fixed replay diagnostics")
+        if fixed:
+            require(len(lines) == 1 and log.index(LEAF_META) < log.index(lines[0]),
+                    "fixed replay must precede the single leaf query")
     if arm == "U":
-        require(traversal == "auto" and expect in ("triangles", "leaves")
+        require(traversal in ("auto", "film") and expect in ("triangles", "leaves")
                 and lines == ["PERF_ROUTE,rt_fallback,no benchmark token"],
                 "the ordinary CLI must refuse RT exactly once for lack of a token")
         return []
@@ -87,7 +96,7 @@ def route(arm, log, traversal="triangle", *, tagged=False, expect=None):
         require(not lines, "baseline entered an RT route")
     else:
         require(lines, "no RT diagnostic")
-    if traversal == "auto" and arm == "B":
+    if traversal in ("auto", "film") and arm == "B":
         require(len(lines) == 1, "expected exactly one automatic RT decision")
         if expect == "threshold":
             require(lines == ["PERF_ROUTE,rt_fallback," + THRESHOLD], "wrong threshold fallback")
@@ -127,12 +136,14 @@ def auto_receipt(data, png_size):
     return dict(plan=plan, master=master, settings={k: preflight[k] for k in ("options", "request", "resolved")})
 
 
-def compare_auto(baseline, actual, arm, expect, setup):
+def compare_auto(baseline, actual, arm, expect, setup, *, film=False):
     require(actual["settings"] == baseline["settings"], "Final settings changed")
     require(actual["master"] == baseline["master"], "linear master changed")
     plan = baseline["plan"].copy()
     count = plan["triangles"]
     charge = 0
+    if film:
+        require(actual["master"] is not None, "film comparison needs a linear master")
     if arm == "U":
         require(not setup and actual["master"] is not None, "token control requires a linear master and no query")
     if arm == "B":
@@ -140,6 +151,14 @@ def compare_auto(baseline, actual, arm, expect, setup):
             require(not setup and count < 65_536, "invalid threshold refusal")
         else:
             minimum = 65_536 if expect == "leaves" else 8_192
+            if film and expect == "leaves" and count < minimum:
+                minimum = 1024
+                settings = actual["settings"]
+                request, resolved = settings["request"], settings["resolved"]
+                w, h, samples = request["width"], request["height"], settings["options"].get("samples")
+                require(all(type(x) is int and x > 0 for x in (w, h, samples))
+                        and (w, h) == (resolved["width"], resolved["height"])
+                        and w*h*samples >= 7_500_000, "ineligible full-film sample count")
             require(minimum <= count <= 262_144 and len(setup) == 1 and setup[0]["triangles"] == count,
                     "ineligible or changed triangle count")
             charge = (2 << 20) + 256 * count
@@ -167,9 +186,9 @@ def run(args):
     require(args.rounds >= 1 and args.timeout > 0 and 0 <= args.max_busy <= 100
             and args.idle_timeout >= 0, "invalid measurement settings")
     expect = getattr(args, "expect", None)
-    automatic = args.traversal == "auto"
+    automatic = args.traversal in ("auto", "film")
     require((expect in ("triangles", "leaves", "threshold")) if automatic else expect is None,
-            "--expect is required and only valid for --traversal auto")
+            "--expect is required and only valid for --traversal auto or film")
     control = getattr(args, "check_token_gate", False)
     binaries = {"A": args.baseline.resolve(strict=True), "B": args.probe.resolve(strict=True)}
     if control:
@@ -185,7 +204,7 @@ def run(args):
     try:
         sources = shader_sources(args.source)
         tagged = "rt_leaves.wgsl" in sources
-        if args.traversal in ("leaves", "auto") and not tagged:
+        if args.traversal in ("leaves", "auto", "film") and not tagged:
             raise ValueError("the selected composer does not include rt_leaves.wgsl")
         shaders = verify_shaders([binaries["A"], binaries["B"]], sources)
         if automatic:
@@ -193,6 +212,10 @@ def run(args):
             with binaries["B"].open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as probe:
                 if THRESHOLD not in host.read_text() or probe.find(THRESHOLD.encode()) < 0:
                     raise ValueError("the checkout and probe must support automatic RT selection")
+                if args.traversal == "film":
+                    for tag in (FILM_GUARD, LEAF_META):
+                        if tag not in host.read_text() or probe.find(tag.encode()) < 0:
+                            raise ValueError("the checkout and probe must support full-film selection")
     except (OSError, ValueError) as error:
         raise ValueError(f"{error}. Set --source to the exact checkout used to build both CLIs") from error
     work = args.output.resolve()
@@ -245,7 +268,7 @@ def run(args):
             receipt = auto_receipt(data, len(png))
             if i == 0:
                 baseline = receipt
-            charge = compare_auto(baseline, receipt, arm, expect, setup)
+            charge = compare_auto(baseline, receipt, arm, expect, setup, film=args.traversal == "film")
             decision = {"A": "ordinary", "U": "no benchmark token", "B": expect}[arm]
             row.update(route=decision, admission=receipt["plan"],
                        rt_reserve_bytes=charge, linear_master=receipt["master"])
@@ -271,12 +294,12 @@ def main():
     parser.add_argument("--lock-fd", type=int, action="append", required=True)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[2],
                         help="checkout supplying the expected shaders (default: this script's checkout)")
-    parser.add_argument("--traversal", choices=("triangle", "leaves", "auto"), default="triangle",
+    parser.add_argument("--traversal", choices=("triangle", "leaves", "auto", "film"), default="triangle",
                         help="RT probe geometry (leaves requires an AABB-capable --source and both matching CLIs)")
     parser.add_argument("--expect", choices=("triangles", "leaves", "threshold"),
-                        help="required only with --traversal auto, including for a measured threshold refusal")
+                        help="required with --traversal auto or film, including for a measured threshold refusal")
     parser.add_argument("--check-token-gate", action="store_true",
-                        help="replace timing with ordinary, missing-token and positive query controls (auto, linear EXR)")
+                        help="replace timing with ordinary, missing-token and positive query controls (auto or film, linear EXR)")
     parser.add_argument("--setup", required=True)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--max-busy", type=int, default=12)

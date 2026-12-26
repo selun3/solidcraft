@@ -155,6 +155,39 @@ button, cancel, repeat and export. Verify the rt_query diagnostic in stderr
 and compare exported images with an ordinary launch. Close the test app
 before releasing the lock.
 
+## Check the full-film policy
+
+Use a separate source checkout and matching executables with the experimental
+`film` selector. This harness does not add the selector to the renderer. Pick
+a saved tiled Final with a linear master. For example, an opaque 4,096-triangle
+mesh at 1000 × 625 and 12 spp exercises the exact lower sample bound when
+rendered without supersampling, adaptive sampling or volumes. The equivalent
+999 × 625 test should stay on ordinary Penumbra.
+
+~~~bash
+python3 -B "$tools/benchmark_final.py" --source "$FILM_SOURCE" --traversal film \
+  --baseline "$FILM_OUT/standard" --probe "$FILM_OUT/probe" \
+  --scene "$SCENE" --setup "$SHOT" --output "$FILM_OUT/film-control" \
+  --gpu-busy "$GPU_BUSY" --lock-fd "$LOCK_FD" --expect leaves --check-token-gate
+~~~
+
+For a refusal, use another output directory, omit `--check-token-gate` and
+specify `--expect threshold`. The latter runs the ordinary timing sequence.
+For a positive mesh glass control use `--expect triangles`. The token
+control requires ordinary A, ordinary U requesting RT without the token,
+and experimental B with the selected query. Never use these three samples
+as a timing comparison.
+
+Only a leaf query in film mode can report the fixed replay marker. Require
+it once, before the query, even for large opaque jobs. For 1,024 to 65,535
+triangles require at least 7,500,000 primary samples over the full output.
+The admission delta must be exactly 2 MiB plus 256 bytes per triangle.
+The operator chooses the expected branch from the scene. The receipts do
+not independently prove the average mesh density, every eligibility flag,
+or which individual rays used hardware. Ordinary automatic selection keeps
+its 65,536-triangle opaque minimum. Compare both modes against the same
+ordinary reference before using the results.
+
 ## Boundaries
 
 Packed geometry is reused across tiles of one run. A new run can rebuild
