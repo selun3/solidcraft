@@ -25,6 +25,7 @@ struct Drag {
 
 pub(super) enum Action {
     Pass,
+    Hover,
     Hold,
     Select(f64),
     Resize(usize, f64),
@@ -155,11 +156,13 @@ impl Track<'_> {
             }
             if over && drag.is_none() && !hit.dragged() {
                 hit.clone().backing_on_hover_text(format!("{} · {:.3}–{:.3} s · {length:.2} f", m.name, m.step / FPS, end / FPS));
-                if hit.clicked() {
+                // Enter and Space also generate a synthetic click. Only a
+                // pointer click selects the caption under the pointer.
+                if hit.clicked_by(egui::PointerButton::Primary) {
                     hit.request_focus();
                     action = Action::Select(m.step);
                 } else {
-                    action = Action::Hold;
+                    action = Action::Hover;
                 }
             }
         }
@@ -186,6 +189,61 @@ mod tests {
         }))
         .unwrap()
     }
+    #[test]
+    fn caption_lane_hover_preserves_keyboard_navigation_at_the_playhead() {
+        use super::super::{Lane, LaneEvent, key_lane, key_lane_left_inset};
+        use egui::{Event, Key, Modifiers, PointerButton, Rect};
+
+        let ctx = crate::fonts::test_context();
+        let study = study();
+        let track = Track { study: &study, revision: 1, editable: true, snap: true };
+        let axis = TimeAxis { last: 24., range: Default::default() };
+        let keys = [(2.5, 0.), (4., 0.), (12., 0.)];
+        let mut text = String::new();
+        let mut frame = |cursor: f64, mut events: Vec<Event>, modifiers: Modifiers, edit: bool| {
+            let mut action = None;
+            let mut row = Rect::NOTHING;
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 160.));
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            let input = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| {
+                    action = key_lane(ui, 600., axis, cursor, &[&keys], "Markers", Lane::Marker(Some(2.5), track), Some(&mut row)).or(action);
+                    let field = ui.text_edit_singleline(&mut text);
+                    if edit {
+                        field.request_focus();
+                    }
+                });
+            });
+            (action, row)
+        };
+        let none = Modifiers::NONE;
+        let (_, row) = frame(0., vec![], none, false);
+        let t = Tokens::get();
+        let left = row.left() + key_lane_left_inset(row.width(), &t);
+        let pos = egui::pos2(axis.x(left, row.right() - t.space_12, 5.), grip_area(row, row, &t).unwrap().center().y);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: none };
+        frame(0., vec![Event::PointerMoved(pos), button(true)], none, false);
+        assert!(matches!(frame(0., vec![button(false)], none, false).0, Some(LaneEvent::Key(2.5))));
+        // Leave the pointer over the first caption while the playhead moves.
+        frame(2.5, vec![], none, false);
+        let press = |key, modifiers| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
+        assert!(matches!(frame(2.5, press(Key::ArrowRight, none), none, false).0, Some(LaneEvent::Seek(4.))));
+        assert!(matches!(frame(4., press(Key::Enter, none), none, false).0, Some(LaneEvent::Key(4.))));
+        let shift = Modifiers::SHIFT;
+        assert!(matches!(frame(4., press(Key::ArrowRight, shift), shift, false).0, Some(LaneEvent::Key(12.))));
+        assert!(matches!(frame(12., press(Key::ArrowLeft, none), none, false).0, Some(LaneEvent::Seek(11.))));
+        assert!(matches!(frame(11., press(Key::Space, none), none, false).0, Some(LaneEvent::Key(12.))));
+        frame(11., vec![], none, true);
+        // The text field requests focus after painting. Give it a focused
+        // pass to register its arrow filter before sending the edit keys.
+        let editor = ctx.memory(|m| m.focused()).unwrap();
+        frame(11., vec![], none, false);
+        assert!(frame(11., press(Key::ArrowLeft, none), none, false).0.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+        assert!(frame(11., press(Key::Enter, none), none, false).0.is_none());
+    }
+
     #[test]
     fn caption_lane_grip_stays_inside_compact_scroll_clip_below_diamonds() {
         let t = Tokens::get();
