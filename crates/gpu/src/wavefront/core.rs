@@ -542,6 +542,7 @@ pub(super) struct BondDiagnosticHit {
 
 #[path = "pipeline_cache.rs"]
 mod pipeline_cache;
+mod queue_reset;
 #[path = "rt_bounds.rs"]
 mod rt_bounds;
 #[path = "rt_host.rs"]
@@ -1043,6 +1044,7 @@ pub(super) struct Run {
     batch_limit: u32,
     timestamp_profile: Option<gpu_timestamps::Profile>,
     sparse_tail: Option<sparse_tail::SparseTail>,
+    intersect_reset: bool,
     // The device flag only requests conversion. Every reader of this
     // buffer must use the node layout that was actually uploaded.
     threaded_active: bool,
@@ -1473,6 +1475,18 @@ impl Run {
         } else {
             source
         };
+        // Change source before pipeline lookup and optional RT composition.
+        // On RT setup fallback the ordinary pipeline must carry the same reset.
+        let (source, intersect_reset) = if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_QUEUE_RESET").is_some_and(|v| v == "1")
+            && let Some(direct) = queue_reset::shader(&source, pixels, gpu.sparse_tail, adaptive.is_some())
+        {
+            if std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some() {
+                eprintln!("PERF_ROUTE,intersect_reset");
+            }
+            (std::borrow::Cow::Owned(direct), true)
+        } else {
+            (source, false)
+        };
         let binding_count = 8 + u32::from(caustic_data.is_some() || texture_data.is_some()) + u32::from(hdr_data.is_some());
         // Retention is diagnostic-only; a cache hit requires exact generated
         // shader source and layout, on this same healthy Device.
@@ -1632,6 +1646,7 @@ impl Run {
             batch_limit,
             timestamp_profile,
             sparse_tail,
+            intersect_reset,
             threaded_active,
             opaque_trace,
             analytic_trace,
@@ -1815,7 +1830,9 @@ impl Run {
         }
         for b in 0..self.depth {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
-            encoder.clear_buffer(next, 0, Some(4));
+            if !self.intersect_reset {
+                encoder.clear_buffer(next, 0, Some(4));
+            }
             let indirect = self.sparse_tail.as_ref().and_then(|s| s.prepare(&mut encoder, b));
             dispatch(&mut encoder, bind, &self.pipelines.intersect, indirect);
             // Shade reads this incoming queue and only appends to outgoing.
