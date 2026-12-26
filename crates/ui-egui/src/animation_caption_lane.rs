@@ -231,6 +231,12 @@ mod tests {
         assert!(matches!(frame(2.5, press(Key::ArrowRight, none), none, false).0, Some(LaneEvent::Seek(4.))));
         assert!(matches!(frame(4., press(Key::Enter, none), none, false).0, Some(LaneEvent::Key(4.))));
         let shift = Modifiers::SHIFT;
+        let quick_jump = || {
+            let mut events = press(Key::ArrowRight, shift);
+            events.push(Event::ModifiersChanged(none));
+            events
+        };
+        assert!(matches!(frame(4., quick_jump(), shift, false).0, Some(LaneEvent::Key(12.))));
         assert!(matches!(frame(4., press(Key::ArrowRight, shift), shift, false).0, Some(LaneEvent::Key(12.))));
         assert!(matches!(frame(12., press(Key::ArrowLeft, none), none, false).0, Some(LaneEvent::Seek(11.))));
         assert!(matches!(frame(11., press(Key::Space, none), none, false).0, Some(LaneEvent::Key(12.))));
@@ -239,6 +245,8 @@ mod tests {
         // pass to register its arrow filter before sending the edit keys.
         let editor = ctx.memory(|m| m.focused()).unwrap();
         frame(11., vec![], none, false);
+        assert!(frame(11., quick_jump(), shift, false).0.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
         assert!(frame(11., press(Key::ArrowLeft, none), none, false).0.is_none());
         assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
         assert!(frame(11., press(Key::Enter, none), none, false).0.is_none());

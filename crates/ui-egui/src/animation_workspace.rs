@@ -564,6 +564,27 @@ impl TimeAxis {
     }
 }
 
+// A modifier may be released before egui paints this frame. Read it at
+// key-down, keeping one step per frame and opposing arrows neutral.
+fn timeline_arrow(events: &[egui::Event]) -> (i32, egui::Modifiers) {
+    let mut left = None;
+    let mut right = None;
+    for event in events {
+        if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
+            match key {
+                egui::Key::ArrowLeft => left = Some(*modifiers),
+                egui::Key::ArrowRight => right = Some(*modifiers),
+                _ => {}
+            }
+        }
+    }
+    match (left, right) {
+        (Some(mods), None) => (-1, mods),
+        (None, Some(mods)) => (1, mods),
+        _ => (0, egui::Modifiers::NONE),
+    }
+}
+
 fn key_lane(
     ui: &mut egui::Ui,
     width: f32,
@@ -855,11 +876,9 @@ fn key_lane(
         return Some(LaneEvent::Seek(step_at(p.x).round().clamp(0.0, last)));
     }
     if hit.has_focus() && ui.is_enabled() {
-        let (movement, key_jump) = ui.input(|input| {
-            (i32::from(input.key_pressed(egui::Key::ArrowRight)) - i32::from(input.key_pressed(egui::Key::ArrowLeft)), input.modifiers.shift)
-        });
+        let (movement, mods) = ui.input(|input| timeline_arrow(&input.events));
         if movement != 0 {
-            return if key_jump {
+            return if mods.shift {
                 adjacent_key(tracks, cursor, last, movement > 0).map(if track { LaneEvent::Key } else { LaneEvent::Seek })
             } else {
                 Some(LaneEvent::Seek((cursor.round() + f64::from(movement)).clamp(0.0, last)))
@@ -958,14 +977,9 @@ fn time_navigator(app: &SolveApp, ui: &mut egui::Ui, width: f32, range: &mut Tim
             }
         }
     }
-    if hit.has_focus() {
-        let (direction, mods, fit) = ui.input(|i| {
-            (
-                i32::from(i.key_pressed(egui::Key::ArrowRight)) - i32::from(i.key_pressed(egui::Key::ArrowLeft)),
-                i.modifiers,
-                i.key_pressed(egui::Key::Home),
-            )
-        });
+    if hit.has_focus() && ui.is_enabled() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(hit.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+        let ((direction, mods), fit) = ui.input(|i| (timeline_arrow(&i.events), i.key_pressed(egui::Key::Home)));
         let delta = f64::from(direction) * range.span() * 0.1;
         if fit {
             range.fit();
@@ -3890,6 +3904,48 @@ mod tests {
         assert_eq!(frame_at(241.0, 528, false), (241, 528));
         assert_eq!(frame_at(3599.0, 3600, false), (3599, 3600));
         assert_eq!(frame_at(100_000.0, 100_000, false), (120, 120));
+    }
+
+    #[test]
+    fn navigator_uses_arrow_press_modifiers_only_while_focused() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let h = crate::scenario::Harness::new();
+        let ctx = crate::fonts::test_context();
+        let mut range = TimelineRange::default();
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 160.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                time_navigator(&h.app, ui, 600., &mut range);
+            });
+            range
+        };
+        let arrow = |key, modifiers| {
+            vec![
+                Event::ModifiersChanged(modifiers),
+                Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+                Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+                Event::ModifiersChanged(Modifiers::NONE),
+            ]
+        };
+        let before = frame(vec![]);
+        assert_eq!(frame(arrow(Key::ArrowRight, Modifiers::SHIFT)), before);
+        let pos = egui::pos2(300., Tokens::get().control_height * 0.5);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![]);
+        let start = frame(arrow(Key::ArrowRight, Modifiers::SHIFT));
+        assert!((start.start() - 0.1).abs() < 1e-9 && start.end() == 1.);
+        let end = frame(arrow(Key::ArrowLeft, Modifiers::CTRL));
+        assert_eq!(end.start(), start.start());
+        assert!((end.end() - 0.91).abs() < 1e-9);
+        let pan = frame(arrow(Key::ArrowLeft, Modifiers::NONE));
+        assert!((pan.start() - 0.019).abs() < 1e-9 && (pan.span() - end.span()).abs() < 1e-9);
     }
 
     #[test]
