@@ -567,31 +567,19 @@ pub(crate) fn start_outputs(
                 let host = shared.map_or_else(|| await_video_host(&receiver, &worker), Ok)?;
                 worker.wait_at_boundary()?;
                 source.register_render_job_host(host).map_err(|e| e.to_string())?;
-                // Check profile compatibility before publishing any file. A preset
-                // can modify its scratch document, so give each row a fresh copy.
                 if prepared.len() > 1 {
-                    for (_, opts, profile) in &prepared {
-                        worker.wait_at_boundary()?;
-                        let request = plan(&mut source.scratch(), opts, camera, *profile)?;
-                        let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|e| e.to_string())?;
-                        setup.validate().map_err(|e| e.to_string())?;
-                        let study = source.animation_study(&selection).map_err(|e| e.to_string())?;
-                        check_shadow_views(&setup, study, span, &worker)?;
-                        if let Some(study) = study.filter(|s| !s.light_muted && !s.light_keys.is_empty()) {
-                            let base = serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| e.to_string())?;
-                            frame_lighting(&base, study.light_keys[0])?;
-                        }
-                    }
+                    preflight_profiles(&source, &prepared, &selection, span, camera, &worker)?;
                 }
                 for (index, range) in groups.into_iter().enumerate() {
                     let start = range.start;
                     let group = prepared.get(range.clone()).ok_or("Missing video group.")?;
                     let (path, opts, _) = group.first().ok_or("Missing video destination.")?;
                     let targets = Targets {
+                        first_index: start,
                         first: Path::new(path),
                         companion: group.get(1).map(|row| Path::new(&row.0)),
-                        published: &|offset| {
-                            let _ = events.send(OutputEvent::Published(start + offset));
+                        published: &|row| {
+                            let _ = events.send(OutputEvent::Published(row));
                         },
                     };
                     worker.begin_output(index * per_output);
@@ -612,6 +600,45 @@ pub(crate) fn start_outputs(
         .map_err(|e| e.to_string())?;
     app.animation_workspace_state.video = Some(Task { control, total, rx, pending_host });
     Ok(updates)
+}
+
+// Receipts use zero-based row indices. Diagnostics use the same one-based
+// numbering as the path checks, even when two files share a render pass.
+fn output_error(index: usize, profile: VideoProfile, cause: impl std::fmt::Display) -> String {
+    let format = match profile {
+        VideoProfile::SceneMp4 => "MP4",
+        VideoProfile::CoverageWebm => "WebM",
+        VideoProfile::CoverageMov => "MOV",
+    };
+    format!("Video output {} ({format}): {cause}", index + 1)
+}
+
+fn preflight_profiles(
+    source: &solidcraft_engine::Session,
+    prepared: &[(String, Options, VideoProfile)],
+    selection: &Value,
+    span: ExportSpan,
+    camera: solidcraft_viewport::Camera,
+    worker: &JobControl,
+) -> Result<()> {
+    // A preset can modify its scratch document. Give each row a fresh copy.
+    let validate = |opts: &Options, profile| -> Result<()> {
+        let request = plan(&mut source.scratch(), opts, camera, profile)?;
+        let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|e| e.to_string())?;
+        setup.validate().map_err(|e| e.to_string())?;
+        let study = source.animation_study(selection).map_err(|e| e.to_string())?;
+        check_shadow_views(&setup, study, span, worker)?;
+        if let Some(study) = study.filter(|s| !s.light_muted && !s.light_keys.is_empty()) {
+            let base = serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| e.to_string())?;
+            frame_lighting(&base, study.light_keys[0])?;
+        }
+        Ok(())
+    };
+    for (index, (_, opts, profile)) in prepared.iter().enumerate() {
+        worker.wait_at_boundary()?;
+        validate(opts, *profile).map_err(|e| output_error(index, *profile, e))?;
+    }
+    Ok(())
 }
 
 fn await_video_host(receiver: &mpsc::Receiver<Result<VideoHost>>, worker: &JobControl) -> Result<VideoHost> {
@@ -994,6 +1021,7 @@ fn frame_lighting(base: &GpuJob, key: solidcraft_engine::doc::study_light::Light
 }
 
 struct Targets<'a> {
+    first_index: usize,
     first: &'a Path,
     companion: Option<&'a Path>,
     published: &'a dyn Fn(usize),
@@ -1034,7 +1062,7 @@ fn encode(
     camera: solidcraft_viewport::Camera,
     control: &JobControl,
 ) -> Result<()> {
-    encode_group(source, motion, Targets { first: path, companion: None, published: &|_| {} }, span, options, camera, control)
+    encode_group(source, motion, Targets { first_index: 0, first: path, companion: None, published: &|_| {} }, span, options, camera, control)
 }
 
 // Resolve exactly the views that reach Penumbra. At the start of a
@@ -1070,6 +1098,33 @@ fn check_shadow_views(
     Ok(())
 }
 
+fn publish_group(
+    targets: &Targets<'_>,
+    first: &StagedVideo<'_>,
+    companion: Option<&StagedVideo<'_>>,
+    frames: usize,
+    control: &JobControl,
+) -> Result<()> {
+    let files = || std::iter::once(first).chain(companion).enumerate();
+    // Validate the entire encoder result first. Publication is atomic per
+    // file. A late collision cannot revoke a receipt or replace a new file.
+    for (offset, file) in files() {
+        let index = targets.first_index + offset;
+        let metadata = std::fs::metadata(&file.staged).map_err(|e| output_error(index, file.profile, e))?;
+        if metadata.len() == 0 || control.snapshot().done != frames {
+            return Err(output_error(index, file.profile, "The video is incomplete."));
+        }
+    }
+    for (offset, file) in files() {
+        control.check_cancelled()?;
+        let index = targets.first_index + offset;
+        std::fs::hard_link(&file.staged, file.path)
+            .map_err(|e| output_error(index, file.profile, format_args!("Could not publish the video: {e}")))?;
+        (targets.published)(index);
+    }
+    Ok(())
+}
+
 fn encode_group(
     source: &mut solidcraft_engine::Session,
     motion: &Value,
@@ -1082,25 +1137,40 @@ fn encode_group(
     let started = Instant::now();
     let trace = std::env::var_os("SOLIDCRAFT_VIDEO_TIMING").is_some_and(|v| v == "1");
     let frames = span.output_frames();
-    let profile = validate(targets.first, options.size, frames)?;
-    let mut request = plan(source, options, camera, profile)?;
-    let camera_study = source.animation_study(motion).map_err(|e| e.to_string())?.cloned();
-    let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|e| e.to_string())?;
-    check_shadow_views(&setup, camera_study.as_ref(), span, control)?;
+    let validate_row = |index, path: &Path| {
+        validate(path, options.size, frames).map_err(|e| match VideoProfile::from_path(path) {
+            Ok(profile) => output_error(index, profile, e),
+            Err(_) => e,
+        })
+    };
+    let profile = validate_row(targets.first_index, targets.first)?;
+    let first_error = |e: String| output_error(targets.first_index, profile, e);
+    let mut request = plan(source, options, camera, profile).map_err(first_error)?;
+    let camera_study = source.animation_study(motion).map_err(|e| output_error(targets.first_index, profile, e))?.cloned();
+    let setup: RenderSetup = serde_json::from_value(request["settings"].clone()).map_err(|e| output_error(targets.first_index, profile, e))?;
+    check_shadow_views(&setup, camera_study.as_ref(), span, control).map_err(first_error)?;
     let fixed_camera = setup.camera;
     if options.environment.is_some() {
-        fit_studio_ground(source, motion, span, &mut request, control)?;
+        fit_studio_ground(source, motion, span, &mut request, control).map_err(first_error)?;
     }
     let animated = if let Some(study) = camera_study.as_ref().filter(|s| !s.light_muted && !s.light_keys.is_empty()) {
-        let base: GpuJob = serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| e.to_string())?;
+        let base: GpuJob =
+            serde_json::from_value(request["settings"]["job"]["options"].clone()).map_err(|e| output_error(targets.first_index, profile, e))?;
         // Reject a full rig before starting the encoder.
-        frame_lighting(&base, study.light_keys[0])?;
+        frame_lighting(&base, study.light_keys[0]).map_err(first_error)?;
         Some((study, base))
     } else {
         None
     };
-    let first = StagedVideo::new(targets.first, profile)?;
-    let companion = targets.companion.map(|path| StagedVideo::new(path, validate(path, options.size, frames)?)).transpose()?;
+    let first = StagedVideo::new(targets.first, profile).map_err(first_error)?;
+    let companion = targets
+        .companion
+        .map(|path| {
+            let index = targets.first_index + 1;
+            let profile = validate_row(index, path)?;
+            StagedVideo::new(path, profile).map_err(|e| output_error(index, profile, e))
+        })
+        .transpose()?;
     let files = || std::iter::once(&first).chain(companion.iter());
     let log_path = first.workspace.0.join("encoder.log");
     let log = std::fs::File::create_new(&log_path).map_err(|e| e.to_string())?;
@@ -1225,18 +1295,7 @@ fn encode_group(
         return Err(format!("FFmpeg did not encode the video: {}", detail.trim()));
     }
     control.check_cancelled()?;
-    for file in files() {
-        if std::fs::metadata(&file.staged).map_err(|e| e.to_string())?.len() == 0 || control.snapshot().done != frames {
-            return Err("The video is incomplete.".into());
-        }
-    }
-    // Validate the entire encoder result first. Publication is atomic per
-    // file. A late collision cannot revoke a receipt or replace a new file.
-    for (index, file) in files().enumerate() {
-        control.check_cancelled()?;
-        std::fs::hard_link(&file.staged, file.path).map_err(|e| format!("Could not publish the video: {e}"))?;
-        (targets.published)(index);
-    }
+    publish_group(&targets, &first, companion.as_ref(), frames, control)?;
     if trace {
         // Total includes pose evaluation, pauses and publication. Drain includes
         // the polling interval and is independent of per-frame input writes.
@@ -2229,6 +2288,53 @@ mod tests {
     }
 
     #[test]
+    fn video_profile_preflight_identifies_the_incompatible_row_and_profile() {
+        let (mut source, motion, camera, opts) = shadow_video_fixture();
+        let scene = solidcraft_engine::product_scene::extract(&source).unwrap();
+        let surface = json!({"id":"SURF-001","body_index":0,"body_name":scene.meshes[0].name,"scale":0.25});
+        command(&mut source, "render.library.surface.bind", &json!({"name":"Shadow","surface":surface})).unwrap();
+        let doc = source.doc.clone();
+        let span = ExportSpan::new(16, Some(5..9)).unwrap();
+        for (profile, label) in [(VideoProfile::CoverageWebm, "WebM"), (VideoProfile::CoverageMov, "MOV")] {
+            let rows = [("a.mp4".into(), opts.clone(), VideoProfile::SceneMp4), (format!("b.{}", profile.extension()), opts.clone(), profile)];
+            let result = preflight_profiles(&source, &rows, &motion, span, camera, &JobControl::default());
+            let error = result.unwrap_err();
+            assert!(error.starts_with(&format!("Video output 2 ({label}):")) && error.contains("surface maps"), "{error}");
+        }
+        assert!(Arc::ptr_eq(&doc, &source.doc));
+    }
+
+    #[test]
+    fn video_publication_uses_absolute_row_after_a_late_companion_collision() {
+        let folder = Workspace::new(&std::env::temp_dir()).unwrap();
+        let mov = folder.0.join("movie.mov");
+        let webm = folder.0.join("movie.webm");
+        let control = JobControl::default();
+        control.complete_frame(0, 0.1);
+        let (tx, rx) = mpsc::channel();
+        {
+            // The first pass already took row zero. Reverse the usual pair order.
+            let targets = Targets { first_index: 1, first: &mov, companion: Some(&webm), published: &|row| tx.send(row).unwrap() };
+            let first = StagedVideo::new(&mov, VideoProfile::CoverageMov).unwrap();
+            let second = StagedVideo::new(&webm, VideoProfile::CoverageWebm).unwrap();
+            std::fs::write(&first.staged, b"complete").unwrap();
+            std::fs::write(&second.staged, b"").unwrap();
+            let error = publish_group(&targets, &first, Some(&second), 1, &control).unwrap_err();
+            assert!(error.contains("Video output 3 (WebM)") && error.contains("incomplete"), "{error}");
+            assert!(!mov.exists() && rx.try_recv().is_err());
+            std::fs::write(&second.staged, b"complete").unwrap();
+            std::fs::write(&webm, b"occupied").unwrap();
+            let result = publish_group(&targets, &first, Some(&second), 1, &control);
+            control.cancelled.store(true, Ordering::Release);
+            let failure = control.finish(result.map(|()| String::new()));
+            assert!(matches!(failure, Err(VideoError::Failed(e)) if e.contains("Video output 3 (WebM)") && e.contains("publish")));
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1]);
+        assert_eq!(std::fs::read(mov).unwrap(), b"complete");
+        assert_eq!(std::fs::read(webm).unwrap(), b"occupied");
+    }
+
+    #[test]
     fn video_outputs_reject_late_path_collision_before_requesting_a_host() {
         let mut h = crate::scenario::Harness::new();
         let (_, selection, camera, options) = swinging_studio_fixture();
@@ -2318,7 +2424,7 @@ mod tests {
                             assert!(published.is_empty());
                         }
                         "partial" => {
-                            assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("publish")));
+                            assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("Video output 2 (MOV)") && e.contains("publish")));
                             assert_eq!(published, [0]);
                             assert_eq!(std::fs::read(&rows[1].path).unwrap(), b"occupied");
                         }
@@ -2538,15 +2644,21 @@ mod tests {
                         verify_events(&events, &starts, &published, &result);
                         match name {
                             "rejected" => {
-                                assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("backdrop")));
+                                assert!(
+                                    matches!(result, Err(VideoError::Failed(e)) if e.contains("Video output 2 (WebM)") && e.contains("backdrop"))
+                                );
                                 assert!(published.is_empty());
                             }
                             "horizontal" => {
-                                assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("Frame 6: the shadow catcher")));
+                                assert!(
+                                    matches!(result, Err(VideoError::Failed(e)) if e.contains("Video output 2 (WebM)") && e.contains("Frame 6: the shadow catcher"))
+                                );
                                 assert!(published.is_empty());
                             }
                             "mapped" => {
-                                assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("surface maps")));
+                                assert!(
+                                    matches!(result, Err(VideoError::Failed(e)) if e.contains("Video output 2 (WebM)") && e.contains("surface maps"))
+                                );
                                 assert!(published.is_empty());
                             }
                             "cancelled" => {
