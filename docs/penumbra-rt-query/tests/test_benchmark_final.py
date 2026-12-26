@@ -146,7 +146,7 @@ class Pilot(unittest.TestCase):
             self.assertEqual(cmd[6].name, f"{i:03}-control-{arm}.png")
             self.assertEqual(Path(env["HOME"]), self.args.output / f"profile-{arm}" / "HOME")
             self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT"), None if arm == "A" else "1")
-            self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"), None if arm == "A" else "auto")
+            self.assertEqual(env.get("SOLIDCRAFT_EXPERIMENTAL_RT_LEAVES"), None if arm == "A" else self.args.traversal)
             self.assertEqual(env["PENUMBRA_BENCH_DIAGNOSTICS"], "1")
             result = self.automatic_response(cmd, arm == "B")
             if arm == "U":
@@ -246,6 +246,79 @@ class Pilot(unittest.TestCase):
 
             with self.subTest(fault=fault), self.assertRaises(RuntimeError):
                 self.token_gate(change)
+
+    def test_film_gate_includes_exact_budget_and_fixed_replay(self):
+        self.automatic_build()
+        self.args.traversal = "film"
+        self.args.expect = "leaves"
+        for path in (self.shaders / "rt_host.rs", self.args.probe):
+            with path.open("a") as stream:
+                stream.write("# " + bench.FILM_GUARD + " " + bench.LEAF_META + "\n")
+
+        def small(arm, result):
+            data = json.loads(result.stdout)
+            p = data["preflight"]
+            p["options"]["samples"] = 12
+            for item in (p["request"], p["resolved"], data["export"]["frame"]):
+                item.update(width=1000, height=625)
+            plan = p["admission"]
+            plan["triangles"] = 4096
+            if arm == "B":
+                result.stderr = (bench.LEAF_META + "\n").encode() + result.stderr.replace(b"65536", b"4096")
+                for k in ("preparation_bytes", "estimated_total_bytes"):
+                    plan[k] -= (65536 - 4096)*256
+                plan["host_memory"]["required_bytes"] = plan["estimated_total_bytes"]
+            result.stdout = json.dumps(data).encode()
+
+        report = self.token_gate(small)
+        self.assertEqual([r["rt_reserve_bytes"] for r in report["controls"]], [0, 0, 3145728])
+        self.assertEqual(report["traversal"], "film")
+
+    def test_film_requires_compatible_probe_before_start(self):
+        self.automatic_build()
+        self.args.traversal = "film"
+        self.args.expect = "leaves"
+        with patch.object(bench.subprocess, "run") as process, self.assertRaisesRegex(ValueError, "full-film"):
+            bench.run(self.args)
+        process.assert_not_called()
+
+    def test_film_requires_one_exact_marker_only_for_leaves(self):
+        leaf = "PERF_ROUTE,rt_query,triangles=1024,pack_build_fence_us=2,setup_us=4,traversal=leaves"
+        mark = bench.LEAF_META
+        fallback = "PERF_ROUTE,rt_fallback," + bench.THRESHOLD
+        for arm, route, log in [
+            ("B", "leaves", leaf), ("B", "leaves", leaf+"\n"+mark),
+            ("B", "leaves", "\n".join([mark, mark, leaf])), ("B", "threshold", mark+"\n"+fallback),
+            ("B", "triangles", mark+"\n"+leaf.replace("leaves", "triangles")),
+            ("A", "leaves", mark), ("U", "leaves", mark+"\nPERF_ROUTE,rt_fallback,no benchmark token"),
+        ]:
+            with self.subTest(arm=arm, route=route, log=log), self.assertRaises(RuntimeError):
+                bench.route(arm, log, "film", expect=route)
+        self.assertEqual(bench.route("B", fallback, "film", expect="threshold"), [])
+
+    def test_film_does_not_weaken_auto_or_accept_short_or_inconsistent_jobs(self):
+        for count, width, samples, film, valid in [
+            (1024, 1000, 12, True, True), (1024, 1000, 12, False, False),
+            (1023, 1000, 12, True, False), (1024, 999, 12, True, False),
+            (1024, 1000, True, True, False), (1024, 1001, 12, True, False),
+            (65536, 1000, 1, True, True),
+        ]:
+            settings = dict(request=dict(width=width, height=625), resolved=dict(width=min(width, 1000), height=625),
+                            options=dict(samples=samples))
+            plan = dict(triangles=count, preparation_bytes=0, estimated_total_bytes=10)
+            base = dict(plan=plan, master={"bytes": 1}, settings=settings)
+            charge = 2097152 + count*256
+            actual = dict(base, plan=dict(plan, preparation_bytes=charge, estimated_total_bytes=10+charge))
+            with self.subTest(count=count, width=width, samples=samples, film=film):
+                args = (base, actual, "B", "leaves", [dict(triangles=count)])
+                if valid:
+                    self.assertEqual(bench.compare_auto(*args, film=film), charge)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        bench.compare_auto(*args, film=film)
+        empty = dict(base, master=None)
+        with self.assertRaisesRegex(RuntimeError, "linear master"):
+            bench.compare_auto(empty, empty, "A", "leaves", [], film=True)
 
     def test_auto_pilots(self):
         self.automatic_build()
