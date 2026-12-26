@@ -33,11 +33,14 @@ pub(crate) struct Options {
     pub(crate) shot: Option<String>,
 }
 
-struct StopGuard(Child);
+struct StopGuard {
+    child: Child,
+    signalled: bool,
+}
 impl Drop for StopGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -46,10 +49,10 @@ impl Drop for StopGuard {
 struct EncoderLease<'a>(&'a JobControl);
 impl<'a> EncoderLease<'a> {
     fn attach(control: &'a JobControl, child: Child) -> Result<(Self, std::process::ChildStdin)> {
-        let mut guard = StopGuard(child);
-        let input = guard.0.stdin.take().ok_or("FFmpeg input unavailable.")?;
+        let mut guard = StopGuard { child, signalled: false };
+        let input = guard.child.stdin.take().ok_or("FFmpeg input unavailable.")?;
         let mut slot = control.encoder.lock().unwrap_or_else(|e| e.into_inner());
-        check(&control.cancelled)?;
+        control.check_cancelled()?;
         if slot.is_some() {
             return Err("Video encoder already active.".into());
         }
@@ -57,10 +60,27 @@ impl<'a> EncoderLease<'a> {
         Ok((Self(control), input))
     }
 
+    // Synchronize with the signal sender before attributing a broken pipe
+    // to our own stop request. A normal encoder error still wins.
+    fn interrupted(&self) -> bool {
+        let mut slot = self.0.encoder.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.as_mut().is_some_and(|guard| guard.signalled) {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(guard) = slot.as_mut()
+            && let Ok(Some(status)) = guard.child.try_wait()
+        {
+            use std::os::unix::process::ExitStatusExt;
+            return status.signal() == Some(9);
+        }
+        true
+    }
+
     fn try_wait(&self) -> Result<Option<std::process::ExitStatus>> {
         let mut slot = self.0.encoder.lock().unwrap_or_else(|e| e.into_inner());
-        let child = slot.as_mut().ok_or("Video encoder unavailable.")?;
-        child.0.try_wait().map_err(|e| e.to_string())
+        let guard = slot.as_mut().ok_or("Video encoder unavailable.")?;
+        guard.child.try_wait().map_err(|e| e.to_string())
     }
 }
 impl Drop for EncoderLease<'_> {
@@ -112,6 +132,7 @@ struct Telemetry {
 #[derive(Default)]
 struct JobControl {
     cancelled: AtomicBool,
+    cancel_observed: AtomicBool,
     pause_requested: AtomicBool,
     status: Mutex<Telemetry>,
     encoder: Mutex<Option<StopGuard>>,
@@ -134,15 +155,25 @@ impl JobControl {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    // Only the worker acknowledges cancellation. A late click cannot turn
+    // a file collision, host failure or completed publication into a cancel.
+    fn check_cancelled(&self) -> Result<()> {
+        check(&self.cancelled).inspect_err(|_| self.cancel_observed.store(true, Ordering::Relaxed))
+    }
+
+    fn finish(&self, result: Result<String>) -> VideoResult {
+        result.map_err(|message| if self.cancel_observed.load(Ordering::Relaxed) { VideoError::Cancelled } else { VideoError::Failed(message) })
+    }
+
     fn wait_at_boundary(&self) -> Result<()> {
-        check(&self.cancelled)?;
+        self.check_cancelled()?;
         while self.requested() {
             self.record(|s| s.parked = true);
-            check(&self.cancelled)?;
+            self.check_cancelled()?;
             std::thread::sleep(POLL);
         }
         self.record(|s| s.parked = false);
-        check(&self.cancelled)
+        self.check_cancelled()
     }
 
     fn begin_output(&self, completed_frames: usize) {
@@ -179,10 +210,29 @@ struct PendingHost {
     transfer: mpsc::Sender<Result<VideoHost>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VideoError {
+    Cancelled,
+    Failed(String),
+}
+
+pub(crate) type VideoResult = std::result::Result<String, VideoError>;
+
+/// Ordered per request. A pair starts together and publishes individually.
+/// The range and indexes refer to the original zero-based list. Only a
+/// Published event confirms a file. Finished carries the task result (the
+/// last path on success). A disconnect before Finished is a worker failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OutputEvent {
+    Started(Range<usize>),
+    Published(usize),
+    Finished(VideoResult),
+}
+
 pub(crate) struct Task {
     control: Arc<JobControl>,
     total: usize,
-    rx: mpsc::Receiver<Result<String>>,
+    rx: mpsc::Receiver<VideoResult>,
     pending_host: Option<PendingHost>,
 }
 impl Task {
@@ -193,7 +243,7 @@ impl Task {
     pub(crate) fn cancel(&self) {
         self.control.cancelled.store(true, Ordering::Release);
         if let Some(guard) = self.control.encoder.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            let _ = guard.0.kill();
+            guard.signalled |= guard.child.kill().is_ok();
         }
     }
 
@@ -204,10 +254,10 @@ impl Task {
     pub(crate) fn progress(&self) -> Progress {
         progress(&self.control, self.total)
     }
-    pub(crate) fn poll(&self) -> Option<Result<String>> {
+    pub(crate) fn poll(&self) -> Option<VideoResult> {
         match self.rx.try_recv() {
             Ok(outcome) => Some(outcome),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Penumbra video worker stopped.".into())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(VideoError::Failed("Penumbra video worker stopped.".into()))),
             Err(mpsc::TryRecvError::Empty) => None,
         }
     }
@@ -424,15 +474,15 @@ pub(crate) struct VideoRequest {
     pub(crate) pair_starts: Vec<usize>,
 }
 
-/// Run through the app's existing task and pending-host lifecycle. Each event
-/// identifies a zero-based output that was successfully published. A client
-/// may keep the receiver after the task is drained, or discard it.
+/// Run through the app's existing task and pending-host lifecycle. Reading
+/// the event stream is optional and never consumes the app's completion.
+/// At most eight starts, eight file receipts and one terminal event.
 pub(crate) fn start_outputs(
     app: &mut SolveApp,
     request: VideoRequest,
     rows: &[outputs::Output],
     request_host: impl FnOnce(&mut SolveApp) -> std::result::Result<VideoHost, &'static str>,
-) -> Result<mpsc::Receiver<usize>> {
+) -> Result<mpsc::Receiver<OutputEvent>> {
     if app.animation_workspace_state.video.is_some() {
         return Err("Video export already active.".into());
     }
@@ -463,12 +513,12 @@ pub(crate) fn start_outputs(
     let control = Arc::new(JobControl::default());
     let worker = control.clone();
     let (tx, rx) = mpsc::channel();
-    let (published, receipts) = mpsc::channel();
+    let (events, updates) = mpsc::channel();
     solidcraft_engine::kernel::kernel_thread("penumbra-video")
         .spawn(move || {
             let outcome = solidcraft_engine::io::vfs::scoped(scope, || {
-                worker.wait_at_boundary()?;
                 let host = shared.map_or_else(|| await_video_host(&receiver, &worker), Ok)?;
+                worker.wait_at_boundary()?;
                 source.register_render_job_host(host).map_err(|e| e.to_string())?;
                 // Check profile compatibility before publishing any file. A preset
                 // can modify its scratch document, so give each row a fresh copy.
@@ -488,17 +538,18 @@ pub(crate) fn start_outputs(
                 }
                 for (index, range) in groups.into_iter().enumerate() {
                     let start = range.start;
-                    let group = prepared.get(range).ok_or("Missing video group.")?;
+                    let group = prepared.get(range.clone()).ok_or("Missing video group.")?;
                     let (path, opts, _) = group.first().ok_or("Missing video destination.")?;
                     let targets = Targets {
                         first: Path::new(path),
                         companion: group.get(1).map(|row| Path::new(&row.0)),
                         published: &|offset| {
-                            let _ = published.send(start + offset);
+                            let _ = events.send(OutputEvent::Published(start + offset));
                         },
                     };
                     worker.begin_output(index * per_output);
                     worker.wait_at_boundary()?;
+                    let _ = events.send(OutputEvent::Started(range));
                     if prepared.len() == 1 {
                         encode_group(&mut source, &selection, targets, span, opts, camera, &worker)?;
                     } else {
@@ -507,26 +558,24 @@ pub(crate) fn start_outputs(
                 }
                 prepared.pop().map(|row| row.0).ok_or_else(|| "Video export has no outputs.".to_owned())
             });
+            let outcome = worker.finish(outcome);
+            let _ = events.send(OutputEvent::Finished(outcome.clone()));
             let _ = tx.send(outcome);
         })
         .map_err(|e| e.to_string())?;
     app.animation_workspace_state.video = Some(Task { control, total, rx, pending_host });
-    Ok(receipts)
+    Ok(updates)
 }
 
 fn await_video_host(receiver: &mpsc::Receiver<Result<VideoHost>>, worker: &JobControl) -> Result<VideoHost> {
     loop {
-        worker.wait_at_boundary()?;
         match receiver.recv_timeout(POLL) {
-            Ok(outcome) => {
-                worker.wait_at_boundary()?;
-                return outcome;
-            }
+            Ok(outcome) => return outcome,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                check(&worker.cancelled)?;
+                worker.check_cancelled()?;
                 return Err("Penumbra video preparation stopped.".into());
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => worker.check_cancelled()?,
         }
     }
 }
@@ -544,7 +593,8 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         app.animation_workspace_state.video = None;
         match result {
             Ok(path) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
-            Err(error) => app.set_status(error, true),
+            Err(VideoError::Cancelled) => {}
+            Err(VideoError::Failed(error)) => app.set_status(error, true),
         }
         ctx.request_repaint();
     } else if app.animation_workspace_state.video.is_some() {
@@ -686,7 +736,7 @@ fn fit_studio_ground(source: &solidcraft_engine::Session, motion: &Value, span: 
             },
         )
         .map_err(|error| error.to_string())?;
-    check(&control.cancelled)?;
+    control.check_cancelled()?;
     if swept.is_empty() {
         return Ok(());
     }
@@ -718,7 +768,7 @@ fn png(
     if progress.start == 0.0 {
         control.wait_at_boundary()?;
     } else {
-        check(&control.cancelled)?;
+        control.check_cancelled()?;
     }
     // Pause waits for a completed frame on this render host; do not
     // charge time spent waiting at the frame boundary to the estimate.
@@ -787,7 +837,9 @@ fn wait_for_frame(
             // Terminal status can precede the drop of the work lease. Waiting
             // for terminal status again would return immediately and spin.
             while !wait_release() {}
-            check(&control.cancelled)?;
+            if state.phase != Phase::Failed {
+                control.check_cancelled()?;
+            }
             if state.phase != Phase::Completed {
                 return Err(error.map_or_else(|| "Penumbra did not complete the frame.".into(), |e| e.to_string()));
             }
@@ -815,11 +867,11 @@ fn blend_coverage(a: &mut [u8], b: &[u8], weight: u32) {
 
 // A display-referred dissolve between the two finished Penumbra pictures.
 // Keep the original PNG channel layout throughout the FFmpeg image pipe.
-fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, stop: &AtomicBool) -> Result<Vec<u8>> {
+fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, control: &JobControl) -> Result<Vec<u8>> {
     use image::{ImageEncoder, ImageFormat, codecs::png::PngEncoder};
-    check(stop)?;
+    control.check_cancelled()?;
     let a = image::load_from_memory_with_format(outgoing, ImageFormat::Png).map_err(|e| e.to_string())?;
-    check(stop)?;
+    control.check_cancelled()?;
     let b = image::load_from_memory_with_format(incoming, ImageFormat::Png).map_err(|e| e.to_string())?;
     let (w, h, color) = (a.width(), a.height(), a.color());
     if !matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgba8) || (w, h, color) != (b.width(), b.height(), b.color()) {
@@ -831,7 +883,7 @@ fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, stop: &AtomicBool) -> Re
     let mut pixels = a.into_bytes();
     let weight = (mix * 65536.0).round() as u32;
     for (lhs, rhs) in pixels.chunks_mut(65536).zip(b.as_bytes().chunks(65536)) {
-        check(stop)?;
+        control.check_cancelled()?;
         if color == image::ColorType::Rgba8 {
             for (x, y) in lhs.chunks_exact_mut(4).zip(rhs.chunks_exact(4)) {
                 blend_coverage(x, y, weight);
@@ -842,10 +894,10 @@ fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, stop: &AtomicBool) -> Re
             }
         }
     }
-    check(stop)?;
+    control.check_cancelled()?;
     let mut result = Vec::new();
     PngEncoder::new(&mut result).write_image(&pixels, w, h, color.into()).map_err(|e| e.to_string())?;
-    check(stop)?;
+    control.check_cancelled()?;
     Ok(result)
 }
 
@@ -961,7 +1013,7 @@ fn check_shadow_views(
     let Some(RenderJob::GpuPath { options, .. }) = &setup.job else { return Ok(()) };
     let Some(receiver) = options.shadow_catcher else { return Ok(()) };
     for i in span.output() {
-        check(&control.cancelled)?;
+        control.check_cancelled()?;
         let fraction = i as f64 / (span.solver_pose_count() - 1) as f64;
         let (first, next) = frame_views(study, fraction, setup.camera);
         if !receiver.admits_camera(&first) || next.is_some_and(|(camera, _)| !receiver.admits_camera(&camera)) {
@@ -1034,7 +1086,7 @@ fn encode_group(
         motion,
         span.solver_pose_count(),
         span.output(),
-        || control.cancelled(),
+        || control.check_cancelled().is_err(),
         |i, pose| {
             let fraction = i as f64 / (span.solver_pose_count() - 1) as f64;
             let (first, dual) = frame_views(camera_study.as_ref(), fraction, fixed_camera);
@@ -1056,7 +1108,7 @@ fn encode_group(
                 drop(frame);
                 let (next, seconds) = render(&mut request, incoming, 0.5..1.0).map_err(fail)?;
                 let start = Instant::now();
-                dissolved = dissolve(&outgoing, next.png(), mix, &control.cancelled).map_err(fail)?;
+                dissolved = dissolve(&outgoing, next.png(), mix, control).map_err(fail)?;
                 elapsed += seconds + start.elapsed().as_secs_f64();
                 dissolved.as_slice()
             } else {
@@ -1070,7 +1122,12 @@ fn encode_group(
             // FFmpeg runs concurrently. This is the caller's pipe latency,
             // including backpressure, not the encoder's CPU time.
             let writing = Instant::now();
-            input.write_all(picture).map_err(|e| fail(format!("FFmpeg input: {e}")))?;
+            if let Err(e) = input.write_all(picture) {
+                if e.kind() == std::io::ErrorKind::BrokenPipe && child.interrupted() {
+                    control.check_cancelled().map_err(fail)?;
+                }
+                return Err(fail(format!("FFmpeg input: {e}")));
+            }
             let output_index = span.output_index(i).ok_or_else(|| solidcraft_engine::EngineError::Other("Frame outside export range.".into()))?;
             let write_time = writing.elapsed();
             render_time += elapsed;
@@ -1094,21 +1151,20 @@ fn encode_group(
     );
     let closing = Instant::now();
     drop(input);
-    check(&control.cancelled)?;
-    if let Err(e) = rendered {
-        return Err(e.to_string());
-    }
+    rendered.map_err(|e| e.to_string())?;
     control.record(|s| s.encoding = true);
     let result = loop {
-        check(&control.cancelled)?;
-        match child.try_wait()? {
-            Some(result) => break result,
-            None => std::thread::sleep(POLL),
+        if let Some(result) = child.try_wait()? {
+            break result;
         }
+        control.check_cancelled()?;
+        std::thread::sleep(POLL);
     };
     let drain = closing.elapsed();
-    check(&control.cancelled)?;
     if !result.success() {
+        if child.interrupted() {
+            control.check_cancelled()?;
+        }
         use std::io::Read;
         let mut detail = String::new();
         if let Ok(file) = std::fs::File::open(&log_path) {
@@ -1116,6 +1172,7 @@ fn encode_group(
         }
         return Err(format!("FFmpeg did not encode the video: {}", detail.trim()));
     }
+    control.check_cancelled()?;
     for file in files() {
         if std::fs::metadata(&file.staged).map_err(|e| e.to_string())?.len() == 0 || control.snapshot().done != frames {
             return Err("The video is incomplete.".into());
@@ -1124,7 +1181,7 @@ fn encode_group(
     // Validate the entire encoder result first. Publication is atomic per
     // file. A late collision cannot revoke a receipt or replace a new file.
     for (index, file) in files().enumerate() {
-        check(&control.cancelled)?;
+        control.check_cancelled()?;
         std::fs::hard_link(&file.staged, file.path).map_err(|e| format!("Could not publish the video: {e}"))?;
         (targets.published)(index);
     }
@@ -1172,8 +1229,9 @@ mod tests {
         task.cancel();
         task.cancel();
         assert!(writer.join().unwrap().is_err());
-        let status = control.encoder.lock().unwrap().as_mut().unwrap().0.wait().unwrap();
+        let status = control.encoder.lock().unwrap().as_mut().unwrap().child.wait().unwrap();
         assert!(!status.success(), "encoder exited naturally instead of being stopped");
+        assert!(lease.interrupted());
         drop(lease);
         assert!(control.encoder.lock().unwrap().is_none());
         assert!(control.cancelled());
@@ -1271,15 +1329,17 @@ mod tests {
         };
         let a = encode_pixel([10, 0, 40, 255]);
         let b = encode_pixel([110, 200, 0, 255]);
-        let png = dissolve(&a, &b, 0.25, &AtomicBool::new(false)).unwrap();
+        let png = dissolve(&a, &b, 0.25, &JobControl::default()).unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().as_bytes(), &[35, 50, 30, 255]);
         let clear = encode_pixel([255, 0, 0, 0]);
-        let png = dissolve(&a, &clear, 0.5, &AtomicBool::new(false)).unwrap();
+        let png = dissolve(&a, &clear, 0.5, &JobControl::default()).unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().as_bytes(), &[10, 0, 40, 128]);
         for bad in [f64::NAN, -0.01, 1.01] {
-            assert!(dissolve(&a, &b, bad, &AtomicBool::new(false)).is_err());
+            assert!(dissolve(&a, &b, bad, &JobControl::default()).is_err());
         }
-        assert!(dissolve(&[], &[], 0.5, &AtomicBool::new(true)).unwrap_err().contains("cancelled"));
+        let stopped = JobControl { cancelled: AtomicBool::new(true), ..JobControl::default() };
+        assert!(dissolve(&[], &[], 0.5, &stopped).unwrap_err().contains("cancelled"));
+        assert!(stopped.cancel_observed.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1888,7 +1948,101 @@ mod tests {
         });
     }
 
-    fn wait_export_result(app: &SolveApp) -> Result<String> {
+    #[test]
+    fn late_cancel_keeps_a_failed_frame_and_an_already_failed_host() {
+        use solidcraft_engine::render::job::{Phase, Progress};
+        let control = JobControl::default();
+        let result = wait_for_frame(
+            &control,
+            0.0..1.0,
+            || Ok((Progress { phase: Phase::Failed, done: 0, total: 1 }, None)),
+            || panic!("terminal job"),
+            || {
+                control.cancelled.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(matches!(control.finish(result.map(|_| String::new())), Err(VideoError::Failed(_))));
+        let control = JobControl::default();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("Host error".to_owned())).unwrap();
+        control.pause_requested.store(true, Ordering::Release);
+        control.cancelled.store(true, Ordering::Release);
+        let result = await_video_host(&rx, &control).map(|_| String::new());
+        assert_eq!(control.finish(result), Err(VideoError::Failed("Host error".into())));
+    }
+
+    #[test]
+    fn output_stream_survives_the_app_draining_a_cold_cancellation() {
+        let (source, selection, camera, options) = swinging_studio_fixture();
+        let mut h = crate::scenario::Harness::new();
+        h.app.session = source;
+        let temp = Workspace::new(&std::env::temp_dir()).unwrap();
+        let path = temp.0.join("cold.mp4");
+        let row = outputs::Output { path: path.to_string_lossy().into_owned(), size: (160, 90), profile: VideoProfile::SceneMp4 };
+        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options, camera, pair_starts: vec![] };
+        let events = start_outputs(&mut h.app, request, &[row], |_| Err("render.gpu_path_preparing")).unwrap();
+        h.app.animation_workspace_state.video.as_ref().unwrap().cancel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.app.animation_workspace_state.video.is_some() {
+            tick(&mut h.app, &h.ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [OutputEvent::Finished(Err(VideoError::Cancelled))]);
+        assert!(!matches!(h.app.status, Some((_, _, true))));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_a_worker_acknowledged_cancel_is_silent() {
+        for case in ["cancelled", "failure", "disconnected"] {
+            let mut h = crate::scenario::Harness::new();
+            let (tx, rx) = mpsc::channel();
+            let control = Arc::new(JobControl::default());
+            let task = Task { control: control.clone(), total: 1, rx, pending_host: None };
+            task.cancel();
+            if case == "cancelled" {
+                let error = control.wait_at_boundary().unwrap_err();
+                tx.send(control.finish(Err(error))).unwrap();
+            } else if case == "failure" {
+                tx.send(control.finish(Err("File collision".into()))).unwrap();
+                assert_eq!(control.finish(Ok("saved".into())), Ok("saved".into()));
+            }
+            drop(tx);
+            h.app.animation_workspace_state.video = Some(task);
+            h.app.status = None;
+            tick(&mut h.app, &h.ctx);
+            assert!(h.app.animation_workspace_state.video.is_none());
+            match case {
+                "cancelled" => assert!(h.app.status.is_none()),
+                "failure" => assert!(matches!(&h.app.status, Some((s, _, true)) if s.contains("File collision"))),
+                _ => assert!(matches!(&h.app.status, Some((_, _, true)))),
+            }
+        }
+    }
+
+    fn publications(events: &[OutputEvent]) -> Vec<usize> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                OutputEvent::Published(index) => Some(*index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn verify_events(events: &[OutputEvent], starts: &[Range<usize>], published: &[usize], result: &VideoResult) {
+        let mut expected = Vec::new();
+        for range in starts {
+            expected.push(OutputEvent::Started(range.clone()));
+            expected.extend(range.clone().filter(|i| published.contains(i)).map(OutputEvent::Published));
+        }
+        expected.push(OutputEvent::Finished(result.clone()));
+        assert_eq!(events, expected);
+    }
+
+    fn wait_export_result(app: &SolveApp) -> VideoResult {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let task = app.animation_workspace_state.video.as_ref().expect("export task");
@@ -1940,9 +2094,11 @@ mod tests {
                 });
                 let message = wait_export_result(&h.app).unwrap_err();
                 match case {
-                    "warming cancel" => assert!(message.contains("cancelled")),
-                    "changed source" | "changed document" => assert!(message.contains("animation source changed")),
-                    "host failed" => assert_eq!(message, h.app.tr_by_id("render.gpu_path_crashed")),
+                    "warming cancel" => assert_eq!(message, VideoError::Cancelled),
+                    "changed source" | "changed document" => {
+                        assert!(matches!(message, VideoError::Failed(e) if e.contains("animation source changed")))
+                    }
+                    "host failed" => assert_eq!(message, VideoError::Failed(h.app.tr_by_id("render.gpu_path_crashed").to_owned())),
                     _ => panic!("unexpected case: {case}"),
                 }
             }
@@ -2017,6 +2173,7 @@ mod tests {
             let started = Instant::now();
             let receipts = start_outputs(&mut h.app, request, &rows, crate::render_workspace::request_animation_video_host).unwrap();
             let interrupt = matches!(name, "partial" | "cancelled");
+            let mut events = Vec::new();
             let mut interrupted = false;
             let mut done = 0;
             loop {
@@ -2031,7 +2188,8 @@ mod tests {
                     task.set_paused(true);
                     if task.progress().paused {
                         assert!(task.control.encoder.lock().unwrap().is_some());
-                        assert!(receipts.try_recv().is_err());
+                        events.extend(receipts.try_iter());
+                        assert_eq!(events, [OutputEvent::Started(0..2)]);
                         assert!(rows.iter().all(|row| !Path::new(&row.path).exists()));
                         if name == "partial" {
                             std::fs::File::create_new(&rows[1].path).unwrap().write_all(b"occupied").unwrap();
@@ -2044,16 +2202,19 @@ mod tests {
                 }
                 if let Some(result) = task.poll() {
                     let elapsed = started.elapsed();
-                    let published = receipts.try_iter().collect::<Vec<_>>();
+                    events.extend(receipts.try_iter());
+                    let published = publications(&events);
+                    let starts = if pair_coverage { std::iter::once(0..2).collect() } else { vec![0..1, 1..2] };
+                    verify_events(&events, &starts, &published, &result);
                     assert_eq!(interrupted, interrupt);
                     assert!(task.control.encoder.lock().unwrap().is_none());
                     match name {
                         "cancelled" => {
-                            assert!(result.unwrap_err().contains("cancelled"));
+                            assert_eq!(result, Err(VideoError::Cancelled));
                             assert!(published.is_empty());
                         }
                         "partial" => {
-                            assert!(result.unwrap_err().contains("publish"));
+                            assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("publish")));
                             assert_eq!(published, [0]);
                             assert_eq!(std::fs::read(&rows[1].path).unwrap(), b"occupied");
                         }
@@ -2118,7 +2279,8 @@ mod tests {
             let receipts = start_outputs(&mut h.app, request, &rows, crate::render_workspace::request_animation_video_host).unwrap();
             let deadline = Instant::now() + Duration::from_secs(240);
             let mut last = 0;
-            let mut published = Vec::new();
+            let mut events = Vec::new();
+            let published;
             let mut cancelled = false;
             loop {
                 crate::render_workspace::sync_backend(&mut h.app);
@@ -2128,22 +2290,28 @@ mod tests {
                 assert_eq!(progress.total, if name == "independent" { 24 } else { 16 });
                 assert!((last..=progress.total).contains(&progress.done));
                 last = progress.done;
-                published.extend(receipts.try_iter());
+                events.extend(receipts.try_iter());
                 if name == "cancelled" && !cancelled && last >= 9 {
                     task.set_paused(true);
                     if task.progress().paused {
                         assert!(task.control.encoder.lock().unwrap().is_some());
-                        assert_eq!(published, [0, 1, 2]);
+                        assert_eq!(publications(&events), [0, 1, 2]);
                         task.cancel();
                         cancelled = true;
                     }
                 }
                 if let Some(result) = task.poll() {
-                    published.extend(receipts.try_iter());
+                    events.extend(receipts.try_iter());
+                    published = publications(&events);
+                    let mut starts = if name == "independent" { (0..6).map(|i| i..i + 1).collect::<Vec<_>>() } else { vec![0..1, 1..3, 3..5, 5..6] };
+                    if cancelled {
+                        starts.pop();
+                    }
+                    verify_events(&events, &starts, &published, &result);
                     assert!(task.control.encoder.lock().unwrap().is_none());
                     if name == "cancelled" {
                         assert!(cancelled);
-                        assert!(result.unwrap_err().contains("cancelled"));
+                        assert_eq!(result, Err(VideoError::Cancelled));
                         assert_eq!(published, [0, 1, 2]);
                     } else {
                         assert_eq!(result.unwrap(), rows[5].path);
@@ -2235,7 +2403,8 @@ mod tests {
                 };
                 let mut before_cancel = None;
                 let mut done = 0;
-                let mut published = Vec::new();
+                let mut events = Vec::new();
+                let published;
                 loop {
                     crate::render_workspace::sync_backend(&mut h.app);
                     poll_host(&mut h.app, &h.ctx);
@@ -2244,8 +2413,8 @@ mod tests {
                     assert_eq!(progress.total, group.len() * 4);
                     assert!(progress.done >= done);
                     done = progress.done;
-                    published.extend(receipts.try_iter());
-                    if name == "cancelled" && before_cancel.is_none() && published == [0] && (5..=8).contains(&done) {
+                    events.extend(receipts.try_iter());
+                    if name == "cancelled" && before_cancel.is_none() && publications(&events) == [0] && (5..=8).contains(&done) {
                         task.set_paused(true);
                         if task.progress().paused {
                             assert!(task.control.encoder.lock().unwrap().is_some());
@@ -2254,22 +2423,30 @@ mod tests {
                         }
                     }
                     if let Some(result) = task.poll() {
-                        published.extend(receipts.try_iter());
+                        events.extend(receipts.try_iter());
+                        published = publications(&events);
+                        let count = match name {
+                            "rejected" | "mapped" | "horizontal" => 0,
+                            "cancelled" => 2,
+                            _ => group.len(),
+                        };
+                        let starts: Vec<_> = (0..count).map(|i| i..i + 1).collect();
+                        verify_events(&events, &starts, &published, &result);
                         match name {
                             "rejected" => {
-                                assert!(result.unwrap_err().contains("backdrop"));
+                                assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("backdrop")));
                                 assert!(published.is_empty());
                             }
                             "horizontal" => {
-                                assert!(result.unwrap_err().contains("Frame 6: the shadow catcher"));
+                                assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("Frame 6: the shadow catcher")));
                                 assert!(published.is_empty());
                             }
                             "mapped" => {
-                                assert!(result.unwrap_err().contains("surface maps"));
+                                assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("surface maps")));
                                 assert!(published.is_empty());
                             }
                             "cancelled" => {
-                                assert!(result.unwrap_err().contains("cancelled"));
+                                assert_eq!(result, Err(VideoError::Cancelled));
                                 let original = before_cancel.as_ref().unwrap();
                                 assert_eq!(original, &first_file());
                                 assert!(task.control.encoder.lock().unwrap().is_none());
