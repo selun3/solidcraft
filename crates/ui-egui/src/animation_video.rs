@@ -1139,7 +1139,9 @@ fn publish_group(
         let receipt = if targets.verify_files {
             control.check_cancelled()?;
             let reader = std::fs::File::open(&file.staged).map_err(|e| output_error(index, file.profile, e))?;
-            Some(receipt::measure(reader, metadata.len(), || control.wait_at_boundary()).map_err(|e| output_error(index, file.profile, e))?)
+            // Resume is disabled while finishing an encoding. A pause
+            // racing the last frame belongs to the next group, if any.
+            Some(receipt::measure(reader, metadata.len(), || control.check_cancelled()).map_err(|e| output_error(index, file.profile, e))?)
         } else {
             None
         };
@@ -2340,6 +2342,40 @@ mod tests {
             assert!(error.starts_with(&format!("Video output 2 ({label}):")) && error.contains("surface maps"), "{error}");
         }
         assert!(Arc::ptr_eq(&doc, &source.doc));
+    }
+
+    #[test]
+    fn video_receipt_does_not_park_during_finalization_on_a_late_pause() {
+        let control = JobControl::default();
+        control.complete_frame(0, 0.1);
+        control.record(|s| s.encoding = true);
+        control.pause_requested.store(true, Ordering::Release);
+        let folder = Workspace::new(&std::env::temp_dir()).unwrap();
+        let path = folder.0.join(VideoProfile::SceneMp4.filename());
+        let first = StagedVideo::new(&path, VideoProfile::SceneMp4).unwrap();
+        std::fs::write(&first.staged, b"complete").unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                let targets = Targets {
+                    first_index: 0,
+                    first: &path,
+                    companion: None,
+                    verify_files: true,
+                    published: &|row, receipt| tx.send((row, receipt)).unwrap(),
+                };
+                publish_group(&targets, &first, None, 1, &control)
+            });
+            let receipt = rx.recv_timeout(Duration::from_secs(3));
+            if receipt.is_err() {
+                control.pause_requested.store(false, Ordering::Release);
+            }
+            job.join().unwrap().unwrap();
+            let (index, file) = receipt.unwrap();
+            assert_eq!((index, file.unwrap().bytes), (0, 8));
+        });
+        assert!(control.requested() && !control.snapshot().parked);
+        assert_eq!(std::fs::read(path).unwrap(), b"complete");
     }
 
     #[test]
