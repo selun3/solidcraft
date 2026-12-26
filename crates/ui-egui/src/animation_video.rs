@@ -37,6 +37,30 @@ struct StopGuard {
     child: Child,
     signalled: bool,
 }
+impl StopGuard {
+    fn check_exit(&mut self, input_open: bool) -> Result<()> {
+        if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())?
+            && (input_open || !status.success())
+            && !self.interrupted_by_us(status)
+        {
+            return Err(format!("FFmpeg exited before video publication: {status}"));
+        }
+        Ok(())
+    }
+
+    fn interrupted_by_us(&self, status: std::process::ExitStatus) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            self.signalled && status.signal() == Some(9)
+        }
+        #[cfg(not(unix))]
+        {
+            self.signalled && !status.success()
+        }
+    }
+}
+
 impl Drop for StopGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -52,7 +76,12 @@ impl<'a> EncoderLease<'a> {
         let mut guard = StopGuard { child, signalled: false };
         let input = guard.child.stdin.take().ok_or("FFmpeg input unavailable.")?;
         let mut slot = control.encoder.lock().unwrap_or_else(|e| e.into_inner());
-        control.check_cancelled()?;
+        // There is no attached encoder to poll yet. We already hold its slot.
+        if let Err(cancel) = check(&control.cancelled) {
+            guard.check_exit(true)?;
+            control.cancel_observed.store(true, Ordering::Relaxed);
+            return Err(cancel);
+        }
         if slot.is_some() {
             return Err("Video encoder already active.".into());
         }
@@ -67,12 +96,10 @@ impl<'a> EncoderLease<'a> {
         if !slot.as_mut().is_some_and(|guard| guard.signalled) {
             return false;
         }
-        #[cfg(unix)]
         if let Some(guard) = slot.as_mut()
             && let Ok(Some(status)) = guard.child.try_wait()
         {
-            use std::os::unix::process::ExitStatusExt;
-            return status.signal() == Some(9);
+            return guard.interrupted_by_us(status);
         }
         true
     }
@@ -155,10 +182,25 @@ impl JobControl {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    // A paused producer no longer writes to the pipe, so it cannot discover
+    // a dead encoder through BrokenPipe. Poll only while paused or stopping.
+    fn check_encoder(&self, input_open: bool) -> Result<()> {
+        let mut slot = self.encoder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(guard) = slot.as_mut() {
+            guard.check_exit(input_open)?;
+        }
+        Ok(())
+    }
+
     // Only the worker acknowledges cancellation. A late click cannot turn
     // a file collision, host failure or completed publication into a cancel.
     fn check_cancelled(&self) -> Result<()> {
-        check(&self.cancelled).inspect_err(|_| self.cancel_observed.store(true, Ordering::Relaxed))
+        if let Err(cancel) = check(&self.cancelled) {
+            self.check_encoder(false)?;
+            self.cancel_observed.store(true, Ordering::Relaxed);
+            return Err(cancel);
+        }
+        Ok(())
     }
 
     fn finish(&self, result: Result<String>) -> VideoResult {
@@ -169,7 +211,10 @@ impl JobControl {
         self.check_cancelled()?;
         while self.requested() {
             self.record(|s| s.parked = true);
-            self.check_cancelled()?;
+            if let Err(error) = self.check_encoder(true).and_then(|()| self.check_cancelled()) {
+                self.record(|s| s.parked = false);
+                return Err(error);
+            }
             std::thread::sleep(POLL);
         }
         self.record(|s| s.parked = false);
@@ -242,7 +287,9 @@ impl Task {
 
     pub(crate) fn cancel(&self) {
         self.control.cancelled.store(true, Ordering::Release);
-        if let Some(guard) = self.control.encoder.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(guard) = self.control.encoder.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && !matches!(guard.child.try_wait(), Ok(Some(_)))
+        {
             guard.signalled |= guard.child.kill().is_ok();
         }
     }
@@ -1086,7 +1133,7 @@ fn encode_group(
         motion,
         span.solver_pose_count(),
         span.output(),
-        || control.check_cancelled().is_err(),
+        || control.cancelled(),
         |i, pose| {
             let fraction = i as f64 / (span.solver_pose_count() - 1) as f64;
             let (first, dual) = frame_views(camera_study.as_ref(), fraction, fixed_camera);
@@ -1151,6 +1198,11 @@ fn encode_group(
     );
     let closing = Instant::now();
     drop(input);
+    // The pose visitor only accepts a boolean. Resolve the cause on the
+    // worker while the encoder status is still available.
+    if matches!(&rendered, Err(solidcraft_engine::EngineError::Cancelled(_))) {
+        control.check_cancelled()?;
+    }
     rendered.map_err(|e| e.to_string())?;
     control.record(|s| s.encoding = true);
     let result = loop {
@@ -1235,6 +1287,58 @@ mod tests {
         drop(lease);
         assert!(control.encoder.lock().unwrap().is_none());
         assert!(control.cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encoder_failure_before_boundary_cancel_keeps_the_exit_status() {
+        let control = Arc::new(JobControl::default());
+        let task = Task { control: control.clone(), total: 1, rx: mpsc::channel().1, pending_host: None };
+        let child = Command::new("sh").args(["-c", "exit 17"]).stdin(Stdio::piped()).spawn().unwrap();
+        let (_lease, _input) = EncoderLease::attach(&control, child).unwrap();
+        let status = control.encoder.lock().unwrap().as_mut().unwrap().child.wait().unwrap();
+        assert_eq!(status.code(), Some(17));
+        task.cancel();
+        let result = control.finish(control.wait_at_boundary().map(|()| String::new()));
+        assert!(matches!(result, Err(VideoError::Failed(e)) if e.contains("17")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paused_video_notices_encoder_exit_and_distinguishes_a_live_cancel() {
+        for cancel in [false, true] {
+            let control = Arc::new(JobControl::default());
+            let task = Task { control: control.clone(), total: 1, rx: mpsc::channel().1, pending_host: None };
+            let child = Command::new("sh").args(["-c", "read line; exit 17"]).stdin(Stdio::piped()).spawn().unwrap();
+            let (_lease, mut input) = EncoderLease::attach(&control, child).unwrap();
+            task.set_paused(true);
+            let worker = control.clone();
+            let (tx, rx) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let result = worker.finish(worker.wait_at_boundary().map(|()| String::new()));
+                let _ = tx.send(result);
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !control.snapshot().parked && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let parked = control.snapshot().parked;
+            if cancel {
+                task.cancel();
+            } else {
+                input.write_all(b"finish\n").unwrap();
+            }
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            task.set_paused(false);
+            thread.join().unwrap();
+            assert!(parked);
+            assert!(!control.snapshot().parked);
+            if cancel {
+                assert_eq!(result.unwrap(), Err(VideoError::Cancelled));
+            } else {
+                assert!(matches!(result.unwrap(), Err(VideoError::Failed(e)) if e.contains("17")));
+            }
+        }
     }
 
     #[cfg(unix)]
