@@ -6,6 +6,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use wgpu as w;
 
+#[path = "rt_vram.rs"]
+mod rt_vram;
+
 const MAX_TRIANGLES: u32 = 262_144;
 static TOKEN: OnceLock<w::ExperimentalFeatures> = OnceLock::new();
 
@@ -260,6 +263,25 @@ impl Plan {
         self.extend_film(samples, scene.meshes.len(), || !scene.has_transmission())
     }
 
+    pub(in super::super) fn check_vram(self, gpu: &Device, film: u64) -> Self {
+        if gpu.rt_mode != Mode::Budget || self.reserve() == 0 {
+            return self;
+        }
+        let free = rt_vram::available(&gpu.info);
+        if diagnostics() {
+            eprintln!("PERF_VRAM,free={free:?},film={film},optional={}", self.reserve());
+        }
+        self.with_available(film, free)
+    }
+
+    fn with_available(self, film: u64, free: Option<u64>) -> Self {
+        match free {
+            Some(bytes) if film.checked_add(self.reserve()).is_some_and(|need| need <= bytes) => self,
+            Some(_) => Self::Skip("insufficient free VRAM for optional RT"),
+            None => Self::Skip("optional RT VRAM telemetry unavailable"),
+        }
+    }
+
     pub(in super::super) fn reserve(self) -> u64 {
         // Packed vertices, upload, build scratch and both acceleration structures.
         match self {
@@ -493,6 +515,12 @@ pub(super) fn prepare(
     let triangles = geometry.len() / TRIANGLE_BYTES as usize;
     if (gpu.rt_mode != Mode::Budget && triangles > MAX_TRIANGLES as usize) || !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) {
         return Err("unsupported RT triangle count".into());
+    }
+    // The full film was checked at admission. Recheck the incremental
+    // charge against current free memory immediately before allocating.
+    let candidate = Plan::Candidate { leaves: nodes.is_some(), bound: triangles as u64 };
+    if let Plan::Skip(reason) = candidate.check_vram(gpu, 0) {
+        return Err(reason.into());
     }
     let (source, bytes) = match nodes {
         Some(tree) => (rt_shader::compose_leaves(source, bindings), rt_bounds::boxes(tree, triangles, limit)?),
@@ -929,4 +957,16 @@ mod tests {
         assert_eq!(got.max_blas_primitive_count, 1234);
         assert_eq!(got.max_storage_buffers_per_shader_stage, base.max_storage_buffers_per_shader_stage);
     }
+}
+
+#[test]
+fn rt_vram_optional_charge_rechecks_pressure_without_overflow() {
+    let plan = Plan::Candidate { leaves: true, bound: 327680 };
+    let need = plan.reserve() + 100;
+    assert_eq!(plan.with_available(100, Some(need)), plan);
+    for free in [None, Some(0), Some(need - 1)] {
+        assert!(matches!(plan.with_available(100, free), Plan::Skip(_)));
+    }
+    assert!(matches!(plan.with_available(u64::MAX, Some(u64::MAX)), Plan::Skip(_)));
+    assert!(matches!(plan.with_available(0, Some(plan.reserve() - 1)), Plan::Skip(_)));
 }
