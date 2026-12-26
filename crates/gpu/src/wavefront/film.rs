@@ -488,6 +488,7 @@ impl TiledExecutor {
             if plan.scale == 1 && options.adaptive.is_none() && options.volume.is_none() {
                 let samples = pixels * u64::from(options.samples);
                 if let Some(extra) = self.base.rt_plan(scene, a.triangle_count()).film_extension(scene, samples) {
+                    let extra = extra.check_vram(&self.base.gpu, a.estimated_total_bytes);
                     let (route, charge) = reserve_film_rt(extra, a.estimated_total_bytes, self.memory_limit_bytes());
                     trace.extra_rt = Some(route);
                     a.preparation_bytes += charge;
