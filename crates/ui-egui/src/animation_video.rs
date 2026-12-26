@@ -4,8 +4,11 @@
 mod export_range;
 #[path = "animation_video_outputs.rs"]
 pub(crate) mod outputs;
+#[path = "animation_video_receipt.rs"]
+mod receipt;
 use crate::SolveApp;
 use export_range::{ExportSpan, MAX_MP4_FRAMES};
+pub(crate) use receipt::FileReceipt;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{GpuJob, RenderJob, RenderSetup};
 use solidcraft_engine::render::job::{JobError, Progress as RenderProgress};
@@ -270,7 +273,12 @@ pub(crate) type VideoResult = std::result::Result<String, VideoError>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OutputEvent {
     Started(Range<usize>),
-    Published(usize),
+    /// The optional digest covers the staged file just before linking it.
+    /// Recheck the file before trusting a path that may since have changed.
+    Published {
+        index: usize,
+        receipt: Option<FileReceipt>,
+    },
     Finished(VideoResult),
 }
 
@@ -500,7 +508,7 @@ fn open_picker_with(
             return;
         }
         let row = outputs::Output { path, size: options.size, profile };
-        let request = VideoRequest { selection, frames, output, options, camera, pair_starts: vec![] };
+        let request = VideoRequest { selection, frames, output, options, camera, pair_starts: vec![], verify_files: false };
         if let Err(e) = start_outputs(app, request, &[row], request_host) {
             app.set_status(e, true);
         }
@@ -519,6 +527,9 @@ pub(crate) struct VideoRequest {
     /// finish before publication. Progress counts input frames once per
     /// pass. Each file retains its own index and publication receipt.
     pub(crate) pair_starts: Vec<usize>,
+    /// Read each encoded file once to identify its bytes in Published.
+    /// The single-file picker does not consume receipts and skips this I/O.
+    pub(crate) verify_files: bool,
 }
 
 /// Run through the app's existing task and pending-host lifecycle. Reading
@@ -533,7 +544,7 @@ pub(crate) fn start_outputs(
     if app.animation_workspace_state.video.is_some() {
         return Err("Video export already active.".into());
     }
-    let VideoRequest { selection, frames, output, options, camera, pair_starts } = request;
+    let VideoRequest { selection, frames, output, options, camera, pair_starts, verify_files } = request;
     let span = ExportSpan::new(frames, output)?;
     let per_output = span.output_frames();
     let mut prepared = outputs::preflight(rows, per_output, &options)?;
@@ -578,8 +589,9 @@ pub(crate) fn start_outputs(
                         first_index: start,
                         first: Path::new(path),
                         companion: group.get(1).map(|row| Path::new(&row.0)),
-                        published: &|row| {
-                            let _ = events.send(OutputEvent::Published(row));
+                        verify_files,
+                        published: &|index, receipt| {
+                            let _ = events.send(OutputEvent::Published { index, receipt });
                         },
                     };
                     worker.begin_output(index * per_output);
@@ -1024,7 +1036,8 @@ struct Targets<'a> {
     first_index: usize,
     first: &'a Path,
     companion: Option<&'a Path>,
-    published: &'a dyn Fn(usize),
+    verify_files: bool,
+    published: &'a dyn Fn(usize, Option<FileReceipt>),
 }
 
 struct StagedVideo<'a> {
@@ -1062,7 +1075,15 @@ fn encode(
     camera: solidcraft_viewport::Camera,
     control: &JobControl,
 ) -> Result<()> {
-    encode_group(source, motion, Targets { first_index: 0, first: path, companion: None, published: &|_| {} }, span, options, camera, control)
+    encode_group(
+        source,
+        motion,
+        Targets { first_index: 0, first: path, companion: None, verify_files: false, published: &|_, _| {} },
+        span,
+        options,
+        camera,
+        control,
+    )
 }
 
 // Resolve exactly the views that reach Penumbra. At the start of a
@@ -1106,21 +1127,30 @@ fn publish_group(
     control: &JobControl,
 ) -> Result<()> {
     let files = || std::iter::once(first).chain(companion).enumerate();
+    let mut receipts = Vec::with_capacity(2);
     // Validate the entire encoder result first. Publication is atomic per
     // file. A late collision cannot revoke a receipt or replace a new file.
     for (offset, file) in files() {
         let index = targets.first_index + offset;
         let metadata = std::fs::metadata(&file.staged).map_err(|e| output_error(index, file.profile, e))?;
-        if metadata.len() == 0 || control.snapshot().done != frames {
+        if !metadata.is_file() || metadata.len() == 0 || control.snapshot().done != frames {
             return Err(output_error(index, file.profile, "The video is incomplete."));
         }
+        let receipt = if targets.verify_files {
+            control.check_cancelled()?;
+            let reader = std::fs::File::open(&file.staged).map_err(|e| output_error(index, file.profile, e))?;
+            Some(receipt::measure(reader, metadata.len(), || control.wait_at_boundary()).map_err(|e| output_error(index, file.profile, e))?)
+        } else {
+            None
+        };
+        receipts.push(receipt);
     }
-    for (offset, file) in files() {
+    for ((offset, file), receipt) in files().zip(receipts) {
         control.check_cancelled()?;
         let index = targets.first_index + offset;
         std::fs::hard_link(&file.staged, file.path)
             .map_err(|e| output_error(index, file.profile, format_args!("Could not publish the video: {e}")))?;
-        (targets.published)(index);
+        (targets.published)(index, receipt);
     }
     Ok(())
 }
@@ -1295,6 +1325,9 @@ fn encode_group(
         return Err(format!("FFmpeg did not encode the video: {}", detail.trim()));
     }
     control.check_cancelled()?;
+    // The encoder has exited successfully. A pause during verification
+    // must not mistake it for a process that died with an open input.
+    drop(child);
     publish_group(&targets, &first, companion.as_ref(), frames, control)?;
     if trace {
         // Total includes pose evaluation, pauses and publication. Drain includes
@@ -2143,7 +2176,7 @@ mod tests {
         let temp = Workspace::new(&std::env::temp_dir()).unwrap();
         let path = temp.0.join("cold.mp4");
         let row = outputs::Output { path: path.to_string_lossy().into_owned(), size: (160, 90), profile: VideoProfile::SceneMp4 };
-        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options, camera, pair_starts: vec![] };
+        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options, camera, pair_starts: vec![], verify_files: true };
         let events = start_outputs(&mut h.app, request, &[row], |_| Err("render.gpu_path_preparing")).unwrap();
         h.app.animation_workspace_state.video.as_ref().unwrap().cancel();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2189,17 +2222,22 @@ mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                OutputEvent::Published(index) => Some(*index),
+                OutputEvent::Published { index, .. } => Some(*index),
                 _ => None,
             })
             .collect()
     }
 
-    fn verify_events(events: &[OutputEvent], starts: &[Range<usize>], published: &[usize], result: &VideoResult) {
+    fn verify_events(rows: &[outputs::Output], events: &[OutputEvent], starts: &[Range<usize>], published: &[usize], result: &VideoResult) {
         let mut expected = Vec::new();
         for range in starts {
             expected.push(OutputEvent::Started(range.clone()));
-            expected.extend(range.clone().filter(|i| published.contains(i)).map(OutputEvent::Published));
+            expected.extend(range.clone().filter(|i| published.contains(i)).map(|index| {
+                use sha2::{Digest, Sha256};
+                let data = std::fs::read(&rows[index].path).unwrap();
+                let receipt = FileReceipt { bytes: data.len() as u64, sha256: Sha256::digest(&data).into() };
+                OutputEvent::Published { index, receipt: Some(receipt) }
+            }));
         }
         expected.push(OutputEvent::Finished(result.clone()));
         assert_eq!(events, expected);
@@ -2314,7 +2352,16 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         {
             // The first pass already took row zero. Reverse the usual pair order.
-            let targets = Targets { first_index: 1, first: &mov, companion: Some(&webm), published: &|row| tx.send(row).unwrap() };
+            let targets = Targets {
+                first_index: 1,
+                first: &mov,
+                companion: Some(&webm),
+                verify_files: false,
+                published: &|row, receipt| {
+                    assert!(receipt.is_none());
+                    tx.send(row).unwrap()
+                },
+            };
             let first = StagedVideo::new(&mov, VideoProfile::CoverageMov).unwrap();
             let second = StagedVideo::new(&webm, VideoProfile::CoverageWebm).unwrap();
             std::fs::write(&first.staged, b"complete").unwrap();
@@ -2341,7 +2388,8 @@ mod tests {
         let folder = Workspace::new(&std::env::temp_dir()).unwrap();
         let path = folder.0.join("movie.mp4").to_string_lossy().into_owned();
         let row = || outputs::Output { path: path.clone(), size: options.size, profile: VideoProfile::SceneMp4 };
-        let request = VideoRequest { selection, frames: 16, output: Some(5..9), options: options.clone(), camera, pair_starts: vec![] };
+        let request =
+            VideoRequest { selection, frames: 16, output: Some(5..9), options: options.clone(), camera, pair_starts: vec![], verify_files: true };
         assert!(start_outputs(&mut h.app, request, &[row(), row()], |_| panic!("unexpected host")).is_err());
         assert!(h.app.animation_workspace_state.video.is_none());
         assert!(!Path::new(&path).exists());
@@ -2379,7 +2427,15 @@ mod tests {
             }
             let pair_coverage = name != "baseline" && !name.ends_with("-A");
             let pair_starts = if pair_coverage { vec![0] } else { vec![] };
-            let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: options.clone(), camera, pair_starts };
+            let request = VideoRequest {
+                selection: motion.clone(),
+                frames: 16,
+                output: Some(5..9),
+                options: options.clone(),
+                camera,
+                pair_starts,
+                verify_files: true,
+            };
             let started = Instant::now();
             let receipts = start_outputs(&mut h.app, request, &rows, crate::render_workspace::request_animation_video_host).unwrap();
             let interrupt = matches!(name, "partial" | "cancelled");
@@ -2415,7 +2471,7 @@ mod tests {
                     events.extend(receipts.try_iter());
                     let published = publications(&events);
                     let starts = if pair_coverage { std::iter::once(0..2).collect() } else { vec![0..1, 1..2] };
-                    verify_events(&events, &starts, &published, &result);
+                    verify_events(&rows, &events, &starts, &published, &result);
                     assert_eq!(interrupted, interrupt);
                     assert!(task.control.encoder.lock().unwrap().is_none());
                     match name {
@@ -2485,7 +2541,15 @@ mod tests {
             ]
             .map(|(file, size, profile)| outputs::Output { path: folder.join(file).to_string_lossy().into_owned(), size, profile });
             let pair_starts = if name == "independent" { vec![] } else { vec![1, 3] };
-            let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: options.clone(), camera, pair_starts };
+            let request = VideoRequest {
+                selection: motion.clone(),
+                frames: 16,
+                output: Some(5..9),
+                options: options.clone(),
+                camera,
+                pair_starts,
+                verify_files: true,
+            };
             let receipts = start_outputs(&mut h.app, request, &rows, crate::render_workspace::request_animation_video_host).unwrap();
             let deadline = Instant::now() + Duration::from_secs(240);
             let mut last = 0;
@@ -2517,7 +2581,7 @@ mod tests {
                     if cancelled {
                         starts.pop();
                     }
-                    verify_events(&events, &starts, &published, &result);
+                    verify_events(&rows, &events, &starts, &published, &result);
                     assert!(task.control.encoder.lock().unwrap().is_none());
                     if name == "cancelled" {
                         assert!(cancelled);
@@ -2599,7 +2663,15 @@ mod tests {
                 } else if name == "horizontal" {
                     opts.shot = Some("Horizontal".into());
                 }
-                let request = VideoRequest { selection: motion.clone(), frames: 16, output: Some(5..9), options: opts, camera, pair_starts: vec![] };
+                let request = VideoRequest {
+                    selection: motion.clone(),
+                    frames: 16,
+                    output: Some(5..9),
+                    options: opts,
+                    camera,
+                    pair_starts: vec![],
+                    verify_files: true,
+                };
                 let receipts = start_outputs(&mut h.app, request, group, crate::render_workspace::request_animation_video_host).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(240);
                 let first_file = || {
@@ -2641,7 +2713,7 @@ mod tests {
                             _ => group.len(),
                         };
                         let starts: Vec<_> = (0..count).map(|i| i..i + 1).collect();
-                        verify_events(&events, &starts, &published, &result);
+                        verify_events(group, &events, &starts, &published, &result);
                         match name {
                             "rejected" => {
                                 assert!(
