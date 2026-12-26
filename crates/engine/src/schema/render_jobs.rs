@@ -248,6 +248,16 @@ pub enum JobPhase {
     Failed,
 }
 
+/// The traversal bound by an executor after preparing this job's scene.
+/// A ray query can replay ambiguous intersections in compute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparedTraversal {
+    ComputeBvh,
+    RayQueryTriangles,
+    RayQueryLeaves,
+}
+
 /// A job's progress.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct JobProgress {
@@ -305,6 +315,10 @@ pub struct JobState {
     pub request: Map<String, Value>,
     /// The backend and executor the request resolved to, and their limits.
     pub resolved: Map<String, Value>,
+    /// Absent until a reporting executor has prepared a traversal for this
+    /// job. This does not measure work submitted or the fraction of RT hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_traversal: Option<PreparedTraversal>,
     /// Its options, as the render crate gives them. Left out for a job that takes none: a CPU
     /// ray-traced or raster job, whose settings are in `request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

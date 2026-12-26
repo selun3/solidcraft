@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Admission, AlphaConvention, CancelToken, ColourEncoding, ErrorCode, FrameInfo, ImageExecutor, ImageRequest, ImageTask, ImageWork, Integrator,
-    JobError, JobId, JobOptions, NativeMemoryPolicy, Phase, Progress, Result, TaskPoll,
+    JobError, JobId, JobOptions, NativeMemoryPolicy, Phase, PreparedTraversal, Progress, Result, TaskPoll,
 };
 use crate::{
     Availability, ExecutorDescriptor, ExecutorId, ProductScene, RenderFormat, RenderLimits, RenderMode, RenderOperation, RenderProfile, ScratchLayout,
@@ -558,6 +558,10 @@ pub enum JobEnvironmentInfo {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct JobStatus {
+    /// The registered executor's prepared traversal, if reported. Retained
+    /// even if the job is later cancelled. This is not a completion signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepared_traversal: Option<PreparedTraversal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denoise_diagnostics: Option<super::DenoiseDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -627,6 +631,7 @@ struct Data {
     preview: Option<Arc<RenderPreview>>,
 }
 struct Record {
+    prepared_traversal: std::sync::OnceLock<PreparedTraversal>,
     work_released: AtomicBool,
     can_pause: bool,
     preview_unavailable_reason: Option<&'static str>,
@@ -730,6 +735,7 @@ impl JobHandle {
     pub fn status(&self) -> Result<JobStatus> {
         let mut data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
         let status = JobStatus {
+            prepared_traversal: self.0.prepared_traversal.get().copied(),
             denoise_diagnostics: data.denoise_diagnostics,
             denoise_mask: data.frame.as_ref().and_then(|frame| frame.denoise_mask_info().cloned()),
             preview_retention_skips: data.preview_retention_skips,
@@ -1623,7 +1629,11 @@ impl Running {
                 super::regrade::RegradeTask::new(source, presentation, work.handle.0.cancel.clone()).and_then(TaskSlot::new).map(WorkTask::Regrade)
             } else if let Some(executor) = work.executor {
                 let request = work.request.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing registered executor request"))?;
-                executor.begin(work.scene, request, options, work.handle.0.cancel.clone()).map(WorkTask::Registered)
+                let task = executor.begin(work.scene, request, options, work.handle.0.cancel.clone())?;
+                if let Some(traversal) = task.prepared_traversal() {
+                    let _ = work.handle.0.prepared_traversal.set(traversal);
+                }
+                Ok(WorkTask::Registered(task))
             } else {
                 // CPU textures are work-owned just like registered resources. The
                 // public/status request has already had those Arcs removed.
@@ -2883,6 +2893,7 @@ impl ImageHost {
             host: _,
         } = prepared;
         let handle = JobHandle(Arc::new(Record {
+            prepared_traversal: std::sync::OnceLock::new(),
             work_released: AtomicBool::new(false),
             can_pause: self.kind() == HostKind::NativeWorker,
             preview_unavailable_reason: self.0.executor.as_ref().and_then(|executor| executor.preview_unavailable_reason(options)),
@@ -3032,6 +3043,7 @@ impl ImageHost {
             ._reservation
             .settle()?;
         let mut handle = JobHandle(Arc::new(Record {
+            prepared_traversal: std::sync::OnceLock::new(),
             work_released: AtomicBool::new(false),
             can_pause: self.kind() == HostKind::NativeWorker,
             preview_unavailable_reason: None,
@@ -3180,6 +3192,63 @@ mod retained_request_tests {
     use super::*;
     #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
     use solidcraft_geom::MeshGeom;
+
+    #[test]
+    fn prepared_traversal_is_per_job_and_survives_cancellation_only_after_begin() {
+        use PreparedTraversal::{ComputeBvh, RayQueryLeaves, RayQueryTriangles};
+        struct Pending(PreparedTraversal);
+        impl ImageWork for Pending {
+            fn prepared_traversal(&self) -> Option<PreparedTraversal> {
+                Some(self.0)
+            }
+            fn step(&mut self, _: usize) -> Result<TaskPoll> {
+                Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+            }
+        }
+        struct Executor(Mutex<VecDeque<PreparedTraversal>>);
+        impl ImageExecutor for Executor {
+            fn descriptor(&self) -> Result<ExecutorDescriptor> {
+                CpuExecutor.descriptor()
+            }
+            fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
+                options.validate()?;
+                admit(scene, request)
+            }
+            fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, _: CancelToken) -> Result<Box<dyn ImageWork>> {
+                let route = self.0.lock().unwrap().pop_front().ok_or_else(|| JobError::new(ErrorCode::Internal, "preparation failed"))?;
+                Ok(Box::new(Pending(route)))
+            }
+        }
+        let host = ImageHost::cooperative_with(Arc::new(Executor(Mutex::new(VecDeque::from([RayQueryLeaves, ComputeBvh, RayQueryTriangles])))));
+        let submit = |serial| {
+            let image = ImageRequest { integrator: Integrator::Raster, raytrace: None, ..request() };
+            let scene = ProductScene { meshes: Vec::new(), bounds: solidcraft_geom::Aabb3::EMPTY };
+            host.submit(JobId { session: 905, serial, generation: 1 }, 1, scene, image).unwrap()
+        };
+        let wire = |job: &JobHandle| serde_json::to_value(job.status().unwrap()).unwrap();
+        let mut retained = Vec::new();
+        for (serial, route, label) in
+            [(1, RayQueryLeaves, "ray_query_leaves"), (2, ComputeBvh, "compute_bvh"), (3, RayQueryTriangles, "ray_query_triangles")]
+        {
+            let job = submit(serial);
+            assert!(wire(&job).get("prepared_traversal").is_none());
+            assert!(host.pump(1).unwrap());
+            assert_eq!(job.status().unwrap().prepared_traversal, Some(route));
+            assert_eq!(wire(&job)["prepared_traversal"], label);
+            job.cancel().unwrap();
+            assert!(!host.pump(1).unwrap());
+            retained.push((job, route));
+        }
+        let failed = submit(4);
+        assert!(!host.pump(1).unwrap());
+        assert_eq!(failed.status().unwrap().progress.phase, Phase::Failed);
+        assert!(wire(&failed).get("prepared_traversal").is_none());
+        for (job, route) in retained {
+            let status = job.status().unwrap();
+            assert_eq!(status.progress.phase, Phase::Cancelled);
+            assert_eq!(status.prepared_traversal, Some(route));
+        }
+    }
 
     #[test]
     fn retained_native_options_charge_actual_single_capacity_only_for_structural_nondefaults() {
@@ -3344,6 +3413,7 @@ mod retained_request_tests {
             )
             .unwrap();
         assert_eq!(original.wait_timeout(std::time::Duration::from_secs(60)).unwrap().progress.phase, Phase::Completed);
+        assert!(original.status().unwrap().prepared_traversal.is_none());
         assert!(original.0.options.is_none(), "CPU transport options retain their existing request lease, not a second native options slot");
         let original_frame = original.frame().unwrap().unwrap();
         let presentation = super::super::presentation::Presentation { exposure_ev: 1.0, ..Default::default() };
@@ -3353,6 +3423,7 @@ mod retained_request_tests {
         Arc::get_mut(&mut host.0).unwrap()._worker.take().unwrap().join().unwrap();
         let frame = derivative.frame().unwrap().unwrap();
         assert_eq!(frame.linear_exr().unwrap(), original_frame.linear_exr().unwrap());
+        assert!(derivative.status().unwrap().prepared_traversal.is_none());
         assert_eq!(derivative.status().unwrap().options.exposure_ev, 1.0);
         let option_bytes = derivative.0.options().unwrap().retained_bytes().unwrap();
         let request_bytes = option_bytes + ImageRequest::fixed_cpu_metadata_bytes();

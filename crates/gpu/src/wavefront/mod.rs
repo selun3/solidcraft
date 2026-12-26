@@ -44,7 +44,7 @@ use solidcraft_render::{
     RenderProfile, ScratchLayout,
     job::{
         Admission, CancelToken, ErrorCode, ImageExecutor, ImageHost, ImageRequest, ImageWork, ImageWorkPreview, Integrator, JobError, JobOptions,
-        Phase, PngTask, Progress, Result, TaskPoll, linear_exr::ExrTask, presentation::Presentation,
+        Phase, PngTask, PreparedTraversal, Progress, Result, TaskPoll, linear_exr::ExrTask, presentation::Presentation,
     },
 };
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
@@ -2757,11 +2757,24 @@ impl ImageExecutor for Executor {
         )
         .map_err(core_setup_error)?;
         cancel.check()?;
-        Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
+        Ok(Box::new(Work {
+            prepared_traversal: run.prepared_traversal,
+            run: Some(run),
+            request,
+            options: o,
+            cancel,
+            exr: None,
+            exr_bytes: None,
+            png: None,
+            checkpoint: None,
+            preview: None,
+        }))
     }
 }
 
 struct Work {
+    // The encoder outlives the GPU run.
+    prepared_traversal: PreparedTraversal,
     run: Option<Run>,
     request: ImageRequest,
     options: JobOptions,
@@ -2787,6 +2800,10 @@ fn encode_png(request: &ImageRequest, options: JobOptions, linear: &[[f32; 4]], 
     PngTask::new(request, rgba, cancel.clone())
 }
 impl ImageWork for Work {
+    fn prepared_traversal(&self) -> Option<PreparedTraversal> {
+        Some(self.prepared_traversal)
+    }
+
     fn diagnostic_queue_empty(&self) -> Option<bool> {
         self.run.as_ref()?.diagnostic_queue_empty()
     }
