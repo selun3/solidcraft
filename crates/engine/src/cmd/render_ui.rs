@@ -212,6 +212,31 @@ pub(crate) struct BatchTarget {
     output: Option<BatchOutput>,
 }
 
+// Check only what the batch snapshot can establish. The final executor
+// still checks the posed geometry, product opacity and receiver clearance.
+fn check_batch_shadow(
+    settings: &solidcraft_doc::render_settings::RenderSetup,
+    runtime: Option<solidcraft_render::job::ShadowCatcher>,
+    target: &BatchTarget,
+    index: usize,
+) -> Result<()> {
+    use solidcraft_doc::render_settings::RenderJob;
+    let panel = match &settings.job {
+        Some(RenderJob::GpuPath { options, .. }) => options.shadow_catcher,
+        None => runtime,
+        _ => None,
+    };
+    let Some(panel) = panel else { return Ok(()) };
+    let error = |why: &str| bad("render.batch", format!("row {}, shot {}: shadow catcher requires {why}", index + 1, target.name));
+    if !settings.surfaces.is_empty() {
+        return Err(error("untextured bodies. Remove the surface maps or disable the shadow catcher."));
+    }
+    if !panel.admits_camera(&target.camera) {
+        return Err(error("a downward view from above the receiver."));
+    }
+    Ok(())
+}
+
 /// Make only one transient saved request at a time, in the same order as
 /// the camera rows. Both native passes use the same immutable document.
 pub(crate) fn saved_batch_rows<'a>(
@@ -251,6 +276,7 @@ pub(crate) fn saved_batch_rows<'a>(
             }
             settings.validate().map_err(|why| error(why.to_string()))?;
         }
+        check_batch_shadow(&settings, None, target, i)?;
         Ok(json!({"settings":settings,"experimental_executor":"wavefront_v2"}))
     })
 }
@@ -307,6 +333,15 @@ pub(crate) fn batch_inputs(s: &Session, params: &Value) -> Result<(Option<Value>
     // A batch never replaces an active job; malformed replace values must still refuse.
     if request.get("replace").is_some_and(|value| value != &json!(false)) {
         return Err(bad("render.batch", "replace must be false or omitted"));
+    }
+    // A shared setup contributes one receiver but every shot replaces
+    // its camera. Check the same cameras that shot_params will install.
+    let runtime = match (settings.job.as_ref(), request.get("shadow_catcher")) {
+        (None, Some(value)) => serde::Deserialize::deserialize(value).map_err(|e| bad("render.batch", format!("invalid shadow catcher: {e}")))?,
+        _ => None,
+    };
+    for (i, target) in targets.iter().enumerate() {
+        check_batch_shadow(&settings, runtime, target, i)?;
     }
     request.insert("settings".into(), json!(settings));
     Ok((Some(Value::Object(request)), targets))
@@ -732,6 +767,74 @@ fn render_results_batch_outputs_scene_omits_only_its_own_saved_shadow_catcher_in
         assert_eq!((s.revision, s.undo.len(), s.redo.len(), s.is_dirty()), before);
         rows.reverse();
     }
+}
+
+#[cfg(test)]
+fn assert_shadow_batch_rejected(s: &mut Session, input: Value, row: &str, reason: &str) {
+    use crate::render_preparation::batch;
+    let doc = s.doc.clone();
+    let before = (s.revision, s.undo.len(), s.redo.len(), s.is_dirty());
+    let direct = s.execute("render.batch", &input).unwrap_err();
+    s.render_batch_ready().unwrap();
+    let claim = batch::claim(s, &mut Some(input), &mut None, Default::default()).unwrap();
+    let mut prepared = batch::prepare(claim);
+    let native = batch::finish_retained(s, &mut prepared).unwrap_err();
+    for error in [direct, native] {
+        let message = error.to_string();
+        assert!(message.contains(row) && message.contains("shadow catcher") && message.contains(reason), "{message}");
+    }
+    s.render_batch_ready().unwrap();
+    assert_eq!((s.render_queue_state().running, s.render_queue_state().waiting), (0, 0));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &doc));
+    assert_eq!((s.revision, s.undo.len(), s.redo.len(), s.is_dirty()), before);
+}
+
+#[cfg(test)]
+#[test]
+fn render_results_batch_outputs_check_shadow_against_each_effective_camera_before_start() {
+    let mut s = batch_fixture(2);
+    let panel = json!({"center_mm":[0,0,-10],"half_extent_mm":[25,25]});
+    let job = json!({"method":"gpu_path","transparent_background":true,"options":{"shadow_catcher":panel}});
+    for (name, pitch) in [("Shot 00", 0.5), ("Shot 01", 0.0)] {
+        let camera = solidcraft_viewport::Camera { pitch, ..Default::default() };
+        s.execute("render.settings.set", &json!({"name":name,"set":{"mode":"final","camera":camera,"job":job}})).unwrap();
+    }
+    let scene = json!({"shot":"Shot 01","width":16,"height":9,"background":"scene"});
+    let (_, targets) = batch_inputs(&s, &json!({"outputs":[scene]})).unwrap();
+    let cancel = Default::default();
+    assert!(saved_batch_rows(&s, &targets, &cancel).next().unwrap().is_ok());
+    let transparent = json!({"shot":"Shot 01","width":9,"height":16,"background":"transparent"});
+    let runtime = json!({"settings":{"mode":"final"},"progressive":true,"transparent_background":true,
+        "experimental_executor":"wavefront_v2","shadow_catcher":panel});
+    for input in [
+        json!({"outputs":[scene,transparent]}),
+        json!({"saved_settings":true}),
+        json!({"request":{"setup":"Shot 00","experimental_executor":"wavefront_v2"}}),
+        json!({"request":runtime}),
+    ] {
+        assert_shadow_batch_rejected(&mut s, input, "row 2, shot Shot 01", "downward");
+    }
+}
+
+#[cfg(all(test, feature = "bundled-render-library"))]
+#[test]
+fn render_results_batch_outputs_validate_maps_only_for_rows_retaining_the_receiver() {
+    let mut s = batch_fixture(1);
+    s.execute("solid.box", &json!({"length":10,"width":20,"height":5,"body_name":"Coupon"})).unwrap();
+    let panel = json!({"center_mm":[0,0,-10],"half_extent_mm":[25,25]});
+    let job = json!({"method":"gpu_path","transparent_background":true,"options":{"shadow_catcher":panel}});
+    let surface = json!({"id":"SURF-001","body_index":0,"body_name":"Coupon"});
+    s.execute("render.library.surface.bind", &json!({"name":"Shot 00","set":{"mode":"final","job":job},"surface":surface})).unwrap();
+    let row = json!({"shot":"Shot 00","width":16,"height":9});
+    let mut scene = row.clone();
+    scene["background"] = json!("scene");
+    let (_, targets) = batch_inputs(&s, &json!({"outputs":[scene]})).unwrap();
+    let cancel = Default::default();
+    let checked = saved_batch_rows(&s, &targets, &cancel).next().unwrap().unwrap();
+    assert_eq!(checked["settings"]["surfaces"].as_array().unwrap().len(), 1);
+    assert!(checked["settings"]["job"]["options"].get("shadow_catcher").is_none());
+    assert_shadow_batch_rejected(&mut s, json!({"outputs":[scene,row]}), "row 2, shot Shot 00", "surface maps");
+    assert_shadow_batch_rejected(&mut s, json!({"saved_settings":true}), "row 1, shot Shot 00", "surface maps");
 }
 
 #[cfg(test)]
