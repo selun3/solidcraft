@@ -696,6 +696,7 @@ impl TiledExecutor {
         }
         Ok(Box::new(TiledWork {
             filter,
+            prepared_traversal: run.prepared_traversal,
             run: Some(run),
             studio,
             sun,
@@ -954,6 +955,7 @@ struct FilterState {
 }
 struct TiledWork {
     filter: Option<FilterState>,
+    prepared_traversal: PreparedTraversal,
     run: Option<Run>,
     studio: Studio,
     sun: V3,
@@ -1066,6 +1068,10 @@ impl TiledWork {
     }
 }
 impl ImageWork for TiledWork {
+    fn prepared_traversal(&self) -> Option<PreparedTraversal> {
+        Some(self.prepared_traversal)
+    }
+
     fn diagnostic_queue_empty(&self) -> Option<bool> {
         self.run.as_ref()?.diagnostic_queue_empty()
     }

@@ -210,7 +210,7 @@ impl ImageExecutor for Automatic {
         cancel.check()?;
         let layout = self.plan(&scene, &request, options)?.0;
         let info = &self.whole.gpu.info;
-        log::info!("engine=Penumbra executor={EXECUTOR_ID} gpu={:?} backend={:?} layout={layout:?} traversal=compute-bvh", info.name, info.backend);
+        log::info!("engine=Penumbra executor={EXECUTOR_ID} gpu={:?} backend={:?} layout={layout:?}", info.name, info.backend);
         match layout {
             Film::Whole => self.whole.begin(scene, request, options, cancel),
             Film::Tiled => self.tiled_for(options).begin_progressive(scene, request, options, cancel),

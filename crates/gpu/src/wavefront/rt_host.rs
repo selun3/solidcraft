@@ -1,6 +1,7 @@
 //! Optional Vulkan traversal for the isolated full-image benchmark.
 //! Keep the original buffers and shader available for a setup fallback.
 use super::{Device, Pipelines, Result, TRIANGLE_BYTES, finish_setup_scopes, rt_bounds, rt_shader};
+use solidcraft_render::job::PreparedTraversal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -493,11 +494,21 @@ fn wait_for_build(device: &w::Device, submitted: w::SubmissionIndex) -> Result<w
 }
 
 pub(super) struct Prepared {
+    pub(super) traversal: PreparedTraversal,
     pub(super) scene: w::Tlas,
     pub(super) fixed_leaf_meta: bool,
     pub(super) source: String,
     pub(super) pipelines: Arc<Pipelines>,
     pub(super) miss: bool,
+}
+
+fn query_inputs(geometry: &[u8], nodes: Option<&[u8]>, source: &str, bindings: u32, limit: u32) -> Result<(String, Vec<u8>, PreparedTraversal)> {
+    let triangles = geometry.len() / TRIANGLE_BYTES as usize;
+    let (shader, bytes, traversal) = match nodes {
+        Some(tree) => (rt_shader::compose_leaves(source, bindings), rt_bounds::boxes(tree, triangles, limit)?, PreparedTraversal::RayQueryLeaves),
+        None => (rt_shader::compose(source, bindings), vertices(geometry, limit)?, PreparedTraversal::RayQueryTriangles),
+    };
+    Ok((shader.ok_or("unsupported shader variant")?, bytes, traversal))
 }
 
 pub(super) fn prepare(
@@ -522,11 +533,7 @@ pub(super) fn prepare(
     if let Plan::Skip(reason) = candidate.check_vram(gpu, 0) {
         return Err(reason.into());
     }
-    let (source, bytes) = match nodes {
-        Some(tree) => (rt_shader::compose_leaves(source, bindings), rt_bounds::boxes(tree, triangles, limit)?),
-        None => (rt_shader::compose(source, bindings), vertices(geometry, limit)?),
-    };
-    let source = source.ok_or("unsupported shader variant")?;
+    let (source, bytes, traversal) = query_inputs(geometry, nodes, source, bindings, limit)?;
     let (source, fixed_leaf_meta) = if nodes.is_some()
         && (matches!(gpu.rt_mode, Mode::Film | Mode::Budget) || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META").is_some_and(|v| v == "1"))
         && let Some(specialized) = rt_shader::fixed_leaf_meta(&source)
@@ -563,7 +570,7 @@ pub(super) fn prepare(
             start.elapsed().as_micros()
         );
     }
-    Ok(Prepared { scene, fixed_leaf_meta, source, pipelines, miss })
+    Ok(Prepared { scene, traversal, fixed_leaf_meta, source, pipelines, miss })
 }
 
 #[cfg(test)]
@@ -922,6 +929,24 @@ mod tests {
         assert!(!gpu.available());
         assert!(checked_setup::<()>(&view, || panic!("setup on retired device")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn rt_prepared_traversal_matches_the_shader_and_upload() {
+        let geometry = [0; TRIANGLE_BYTES as usize];
+        let mut leaf = [0; 32];
+        leaf[28] = 1;
+        let base = super::super::SHADER;
+        let (source, bytes, traversal) = query_inputs(&geometry, Some(&leaf), base, 8, 3).unwrap();
+        assert_eq!(traversal, PreparedTraversal::RayQueryLeaves);
+        assert!(source.contains("fn rt_opaque("));
+        assert_eq!(bytes.len(), 24);
+        let (source, bytes, traversal) = query_inputs(&geometry, None, base, 8, 3).unwrap();
+        assert_eq!(traversal, PreparedTraversal::RayQueryTriangles);
+        assert!(source.contains("fn rt_candidate("));
+        assert_eq!(bytes.len(), 36);
+        assert!(query_inputs(&geometry, Some(&[]), base, 8, 3).is_err());
+        assert!(query_inputs(&geometry, None, "", 8, 3).is_err());
     }
 
     #[test]
