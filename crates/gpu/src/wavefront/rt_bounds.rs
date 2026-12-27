@@ -14,13 +14,14 @@ fn read_bounds(node: &[u8; NODE_BYTES as usize]) -> Result<[f32; 6]> {
     Ok(bounds)
 }
 
-pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>> {
+pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32, mut check: impl FnMut() -> Result<()>) -> Result<Vec<u8>> {
     let (nodes, rest) = tree.as_chunks::<{ NODE_BYTES as usize }>();
     if !rest.is_empty() || nodes.is_empty() || nodes.len() > triangles || nodes.len() > limit as usize {
         return Err("unsupported RT node count".into());
     }
     // Match the ray-origin guard in rt_leaves.wgsl. Only the provisional
     // hardware boxes expand. Penumbra rechecks the unmodified leaf.
+    check()?;
     let extent = read_bounds(&nodes[0])?.iter().fold(1.0_f32, |s, x| s.max(x.abs()));
     let pad = (16.0 * extent) * 8.0e-6;
     let mut bytes = Vec::new();
@@ -29,7 +30,10 @@ pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>
     // this order partition the packed triangles from left to right, even
     // when the tree came from the layout cache or a refit.
     let mut next = 0;
-    for node in nodes {
+    for (i, node) in nodes.iter().enumerate() {
+        if i != 0 && i.is_multiple_of(super::rt_host::PACK_BLOCK) {
+            check()?;
+        }
         let mut b = read_bounds(node)?;
         let count = u32::from_le_bytes(node[28..32].try_into()?) as usize;
         if count == 0 {
@@ -62,6 +66,10 @@ pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>
 mod tests {
     use super::super::{build_layout, parallel_layout::tests::fixture};
     use super::*;
+
+    fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>> {
+        super::boxes(tree, triangles, limit, || Ok(()))
+    }
 
     fn tree_with_ranges(ranges: &[(u32, u32)]) -> Vec<u8> {
         let mut tree = vec![0_u8; ranges.len() * 32];
