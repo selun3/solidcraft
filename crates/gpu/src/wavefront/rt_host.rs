@@ -452,7 +452,7 @@ fn build(gpu: &Device, candidate: Plan, bytes: &[u8], leaves: bool, check: impl 
         index_count: None,
         flags: w::AccelerationStructureGeometryFlags::empty(),
     };
-    before_rt_buffers(check, || candidate.check_vram(gpu, 0))?;
+    before_rt_buffers(&check, || candidate.check_vram(gpu, 0))?;
     let (verts, blas, mut tlas) = checked_setup(gpu, || {
         let verts = device.create_buffer(&w::BufferDescriptor {
             label: Some("Penumbra packed query geometry"),
