@@ -867,19 +867,14 @@ fn png(
         control,
         progress,
         || {
-            // The native host signals terminal state. The timeout keeps progress
-            // and cancellation responsive even when the host has nothing to say.
             #[cfg(not(target_arch = "wasm32"))]
-            let status = match job.wait_timeout(POLL) {
-                Err(error) if error.code == solidcraft_engine::render::job::ErrorCode::TimedOut => job.status(),
-                other => other,
-            };
+            let snapshot = job.wait_progress_timeout(POLL);
             #[cfg(target_arch = "wasm32")]
-            let status = {
+            let snapshot = {
                 std::thread::sleep(POLL);
-                job.status()
+                job.status().map(|s| (s.progress, s.error))
             };
-            status.map(|s| (s.progress, s.error)).map_err(|e| e.to_string())
+            snapshot.map_err(|e| e.to_string())
         },
         || {
             let _ = job.cancel();
