@@ -321,17 +321,19 @@ fn vertices(geometry: &[u8], limit: u32, mut check: impl FnMut() -> Result<()>) 
     bytes.try_reserve_exact(count * 36)?;
     // Use the *packed* order, after the software BVH permutation. The
     // primitive index must still address the matching shading record.
-    for (i, tri) in geometry.chunks_exact(TRIANGLE_BYTES as usize).enumerate() {
-        if i != 0 && i.is_multiple_of(PACK_BLOCK) {
+    for (block, batch) in geometry.chunks(PACK_BLOCK * TRIANGLE_BYTES as usize).enumerate() {
+        if block != 0 {
             check()?;
         }
-        for v in tri[..48].chunks_exact(16) {
-            for word in v[..12].chunks_exact(4) {
-                if !f32::from_le_bytes(word.try_into()?).is_finite() {
-                    return Err("nonfinite RT vertex".into());
+        for tri in batch.chunks_exact(TRIANGLE_BYTES as usize) {
+            for v in tri[..48].chunks_exact(16) {
+                for word in v[..12].chunks_exact(4) {
+                    if !f32::from_le_bytes(word.try_into()?).is_finite() {
+                        return Err("nonfinite RT vertex".into());
+                    }
                 }
+                bytes.extend_from_slice(&v[..12]);
             }
-            bytes.extend_from_slice(&v[..12]);
         }
     }
     Ok(bytes)

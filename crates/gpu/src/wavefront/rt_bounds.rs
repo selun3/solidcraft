@@ -30,30 +30,32 @@ pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32, mut check: impl F
     // this order partition the packed triangles from left to right, even
     // when the tree came from the layout cache or a refit.
     let mut next = 0;
-    for (i, node) in nodes.iter().enumerate() {
-        if i != 0 && i.is_multiple_of(super::rt_host::PACK_BLOCK) {
+    for (block, batch) in nodes.chunks(super::rt_host::PACK_BLOCK).enumerate() {
+        if block != 0 {
             check()?;
         }
-        let mut b = read_bounds(node)?;
-        let count = u32::from_le_bytes(node[28..32].try_into()?) as usize;
-        if count == 0 {
-            b.copy_within(0..3, 3);
-        } else {
-            let start = u32::from_le_bytes(node[12..16].try_into()?) as usize;
-            if start != next || count > 4 || count > triangles - next {
-                return Err("unsupported RT leaf range or order".into());
+        for node in batch {
+            let mut b = read_bounds(node)?;
+            let count = u32::from_le_bytes(node[28..32].try_into()?) as usize;
+            if count == 0 {
+                b.copy_within(0..3, 3);
+            } else {
+                let start = u32::from_le_bytes(node[12..16].try_into()?) as usize;
+                if start != next || count > 4 || count > triangles - next {
+                    return Err("unsupported RT leaf range or order".into());
+                }
+                next += count;
+                for k in 0..3 {
+                    b[k] -= pad;
+                    b[k + 3] += pad;
+                }
             }
-            next += count;
-            for k in 0..3 {
-                b[k] -= pad;
-                b[k + 3] += pad;
+            for x in b {
+                if !x.is_finite() {
+                    return Err("expanded RT bounds overflowed".into());
+                }
+                bytes.extend_from_slice(&x.to_le_bytes());
             }
-        }
-        for x in b {
-            if !x.is_finite() {
-                return Err("expanded RT bounds overflowed".into());
-            }
-            bytes.extend_from_slice(&x.to_le_bytes());
         }
     }
     if next != triangles {
