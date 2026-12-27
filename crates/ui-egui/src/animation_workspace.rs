@@ -21,6 +21,7 @@ mod camera_editor;
 mod caption_lane;
 #[path = "animation_clip_editor.rs"]
 mod clip_editor;
+pub(crate) use clip_editor::clip_drag_active;
 #[path = "animation_selection.rs"]
 mod key_selection;
 #[path = "animation_marker_editor.rs"]
@@ -3675,6 +3676,41 @@ mod tests {
             click(&mut h, "toolbar:animation.quick.create");
             h.frames(2);
             capture_workspace(&mut h, "SOLIDCRAFT_QUICK_CREATE_EVIDENCE", "quick-orbit", width, height);
+
+            // Escape belongs to the drag. A global selection clear would
+            // invalidate revision-bound clip operations even without a move.
+            let doc = h.app.session.doc.clone();
+            let revision = h.app.session.revision;
+            let undo = h.app.session.undo.len();
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let escape = |pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            for handle in ["move", "start", "end"] {
+                let from = crate::scenario::handle_at(&format!("animation:clip:{}:{handle}", clip.id)).unwrap();
+                let to = from + egui::vec2(if handle == "end" { -48.0 } else { 48.0 }, 0.0);
+                h.frame_with(vec![egui::Event::PointerMoved(from), button(from, true)]);
+                h.frame_with(vec![egui::Event::PointerMoved(to)]);
+                h.frame();
+                assert!(clip_drag_active(&h.ctx), "{handle}");
+                h.frame_with(vec![escape(true), escape(false)]);
+                assert_eq!(h.app.session.revision, revision, "{handle}");
+                h.frame_with(vec![button(to, false)]);
+                h.frames(2);
+                assert!(!clip_drag_active(&h.ctx));
+                assert_eq!(h.app.session.revision, revision);
+                assert_eq!(h.app.session.undo.len(), undo);
+                assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+            }
             let revision = h.app.session.revision;
             h.app
                 .run("motion.study", json!({"study":id,"camera_clip":{"revision":revision,"operation":{"op":"cut","clip":clip.id,"at":start+6.0}}}))
