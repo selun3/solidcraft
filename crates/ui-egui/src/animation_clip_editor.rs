@@ -36,6 +36,12 @@ struct Drag {
     placement: ClipPlacement,
 }
 
+// The toolbar handles shortcuts before the timeline draws. Keep Escape
+// local to a live camera drag, including a release in this input frame.
+pub(crate) fn clip_drag_active(ctx: &egui::Context) -> bool {
+    [ctx.dragged_id(), ctx.drag_stopped_id()].into_iter().flatten().any(|id| ctx.data(|d| d.get_temp::<Drag>(id).is_some()))
+}
+
 pub(super) struct Track<'a> {
     pub study: &'a MotionStudy,
     pub editable: bool,
