@@ -6,6 +6,7 @@ use crate::SolveApp;
 use export_range::{ExportSpan, MAX_MP4_FRAMES};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{GpuJob, RenderJob, RenderSetup};
+use solidcraft_engine::render::job::{JobError, Progress as RenderProgress};
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -490,7 +491,6 @@ fn png(
     control: &JobControl,
     progress: Range<f32>,
 ) -> Result<(Arc<solidcraft_engine::render::job::RenderFrame>, f64)> {
-    use solidcraft_engine::render::job::Phase;
     if progress.start == 0.0 {
         control.wait_at_boundary()?;
     } else {
@@ -503,28 +503,66 @@ fn png(
     let reply = command(&mut owner, "render.start", request)?;
     let id = serde_json::from_value(reply["job"].clone()).map_err(|e| e.to_string())?;
     let job = owner.render_job_handle(id).map_err(|e| e.to_string())?;
+    wait_for_frame(
+        control,
+        progress,
+        || {
+            // The native host signals terminal state. The timeout keeps progress
+            // and cancellation responsive even when the host has nothing to say.
+            #[cfg(not(target_arch = "wasm32"))]
+            let status = match job.wait_timeout(POLL) {
+                Err(error) if error.code == solidcraft_engine::render::job::ErrorCode::TimedOut => job.status(),
+                other => other,
+            };
+            #[cfg(target_arch = "wasm32")]
+            let status = {
+                std::thread::sleep(POLL);
+                job.status()
+            };
+            status.map(|s| (s.progress, s.error)).map_err(|e| e.to_string())
+        },
+        || {
+            let _ = job.cancel();
+        },
+        || job.work_released(),
+    )?;
+    let frame = job.frame().map_err(|e| e.to_string())?.ok_or("Penumbra did not return a frame.")?;
+    Ok((frame, start.elapsed().as_secs_f64()))
+}
+
+fn wait_for_frame(
+    control: &JobControl,
+    progress: Range<f32>,
+    mut wait: impl FnMut() -> Result<(RenderProgress, Option<JobError>)>,
+    mut cancel: impl FnMut(),
+    mut released: impl FnMut() -> bool,
+) -> Result<()> {
+    use solidcraft_engine::render::job::Phase;
     let mut cancelling = false;
     loop {
         if control.cancelled() && !cancelling {
-            let _ = job.cancel();
+            cancel();
             cancelling = true;
         }
-        let status = job.status().map_err(|e| e.to_string())?;
+        let (state, error) = wait()?;
         control.record(|s| {
-            if status.progress.total > 0 {
-                let fraction = (status.progress.done as f64 / status.progress.total as f64).min(0.99) as f32;
+            if state.total > 0 {
+                let fraction = (state.done as f64 / state.total as f64).min(0.99) as f32;
                 s.frame = s.frame.max(progress.start + fraction * (progress.end - progress.start));
             }
         });
-        if status.progress.phase.terminal() && job.work_released() {
-            check(&control.cancelled)?;
-            if status.progress.phase != Phase::Completed {
-                return Err(status.error.map_or_else(|| "Penumbra did not complete the frame.".into(), |e| e.to_string()));
+        if state.phase.terminal() {
+            // Terminal status can precede the drop of the work lease. Waiting
+            // for terminal status again would return immediately and spin.
+            while !released() {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            let frame = job.frame().map_err(|e| e.to_string())?.ok_or("Penumbra did not return a frame.")?;
-            return Ok((frame, start.elapsed().as_secs_f64()));
+            check(&control.cancelled)?;
+            if state.phase != Phase::Completed {
+                return Err(error.map_or_else(|| "Penumbra did not complete the frame.".into(), |e| e.to_string()));
+            }
+            return Ok(());
         }
-        std::thread::sleep(POLL);
     }
 }
 
@@ -780,6 +818,52 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_wait_keeps_the_lease_until_release_even_when_cancelled() {
+        use solidcraft_engine::render::job::{Phase, Progress};
+        for cancelled in [false, true] {
+            let control = JobControl::default();
+            let mut phases = [Phase::Running, Phase::Running, Phase::Completed].into_iter();
+            let mut cancellations = 0;
+            let mut checks = 0;
+            let result = wait_for_frame(
+                &control,
+                0.0..0.5,
+                || {
+                    let phase = phases.next().unwrap();
+                    control.cancelled.store(cancelled, Ordering::Release);
+                    Ok((Progress { phase, done: 1, total: 2 }, None))
+                },
+                || cancellations += 1,
+                || {
+                    checks += 1;
+                    checks == 2
+                },
+            );
+            assert_eq!(control.snapshot().frame, 0.25);
+            assert_eq!(checks, 2);
+            assert_eq!(cancellations, usize::from(cancelled));
+            assert_eq!(result, check(&control.cancelled));
+        }
+    }
+
+    #[test]
+    fn frame_wait_honours_cancel_during_terminal_release() {
+        use solidcraft_engine::render::job::{Phase, Progress};
+        let control = JobControl::default();
+        let result = wait_for_frame(
+            &control,
+            0.0..1.0,
+            || Ok((Progress { phase: Phase::Completed, done: 1, total: 1 }, None)),
+            || panic!("terminal job"),
+            || {
+                control.cancelled.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(result.unwrap_err().contains("cancelled"));
+    }
+
     #[test]
     fn crossfade_blends_final_pixels_and_checks_cancellation_before_decoding() {
         use image::{ImageEncoder, codecs::png::PngEncoder};
