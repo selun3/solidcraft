@@ -509,6 +509,16 @@ fn pose_is_exact(cursor: f64, steps: u32, index: usize, last: usize) -> bool {
     last == steps as usize && (cursor - index as f64).abs() <= 1e-9
 }
 
+// A sampled pose may be ahead of the playhead. A slash would make
+// the second time look like the duration displayed in the transport.
+fn monitor_time(status: &str, timeline: &str, shown: Option<f64>, cursor: f64) -> String {
+    match shown {
+        Some(time) if (time - cursor).abs() <= 1e-9 => format!("{status} · {time:.2} s"),
+        Some(time) => format!("{status} {time:.2} s · {timeline} {cursor:.2} s"),
+        None => format!("{status} · {timeline} {cursor:.2} s"),
+    }
+}
+
 fn key_lane_height(t: &Tokens, track: bool) -> f32 {
     t.control_height + if track { t.space_4 } else { t.space_16 }
 }
@@ -1843,10 +1853,7 @@ fn draw_monitor(
                 target.is_some_and(|t| k.owner == t.owner && k.revision == t.revision && k.clip == t.clip && k.back == t.back && k.last == t.last)
             })
             .map(|(k, _)| f64::from(steps) * k.index as f64 / k.last.max(1) as f64 / FPS);
-        let text = shown_time.map_or_else(
-            || format!("{} · {:.2} s", status, state.cursor / FPS),
-            |shown| format!("{} · {:.2} / {:.2} s", status, shown, state.cursor / FPS),
-        );
+        let text = monitor_time(status, tr!(app, "animation.workspace.timeline"), shown_time, state.cursor / FPS);
         if let Some(caption) = footer_caption {
             let width = row.available_width() * 0.5;
             row.add_sized([width, footer_h], egui::Label::new(text).truncate());
@@ -3096,6 +3103,15 @@ mod tests {
         assert_eq!(bin_population(tracks, 24.0, 0.0, 24.0, 12), 1);
         bins[bin_for(3.2, 0.0, 24.0, 12)] = Some(3.2);
         assert_eq!(pick_representative(&bins, 3.2, 0.3), Some(3.2));
+    }
+
+    #[test]
+    fn monitor_time_distinguishes_the_visible_pose_from_the_playhead() {
+        let cursor = 6.5 / FPS;
+        assert_eq!(monitor_time("Sampled preview", "Timeline", Some(7.0 / FPS), cursor), "Sampled preview 0.29 s · Timeline 0.27 s");
+        assert_eq!(monitor_time("Resolving", "Timeline", Some(0.25), cursor), "Resolving 0.25 s · Timeline 0.27 s");
+        assert_eq!(monitor_time("Calculando", "Línea de tiempo", None, cursor), "Calculando · Línea de tiempo 0.27 s");
+        assert_eq!(monitor_time("Exact frame", "Timeline", Some(0.25), 0.25), "Exact frame · 0.25 s");
     }
 
     #[test]
