@@ -72,8 +72,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     fs::create_dir(&out)?;
     // Narrow bright meridians on a dark field reveal jumps at facet joins.
-    let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 128\n".to_vec();
-    for _ in 0..32 {
+    let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 64 +X 128\n".to_vec();
+    for _ in 0..64 {
         for x in 0..128 {
             hdr.extend(if x % 16 < 3 { [160, 160, 160, 132] } else { [128, 128, 128, 124] });
         }
