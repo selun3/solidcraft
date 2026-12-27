@@ -866,21 +866,7 @@ fn png(
     wait_for_frame(
         control,
         progress,
-        || {
-            // The native host signals terminal state. The timeout keeps progress
-            // and cancellation responsive even when the host has nothing to say.
-            #[cfg(not(target_arch = "wasm32"))]
-            let status = match job.wait_timeout(POLL) {
-                Err(error) if error.code == solidcraft_engine::render::job::ErrorCode::TimedOut => job.status(),
-                other => other,
-            };
-            #[cfg(target_arch = "wasm32")]
-            let status = {
-                std::thread::sleep(POLL);
-                job.status()
-            };
-            status.map(|s| (s.progress, s.error)).map_err(|e| e.to_string())
-        },
+        || job.status().map(|s| (s.progress, s.error)).map_err(|e| e.to_string()),
         || {
             let _ = job.cancel();
         },
@@ -901,7 +887,7 @@ fn png(
 fn wait_for_frame(
     control: &JobControl,
     progress: Range<f32>,
-    mut wait: impl FnMut() -> Result<(RenderProgress, Option<JobError>)>,
+    mut status: impl FnMut() -> Result<(RenderProgress, Option<JobError>)>,
     mut cancel: impl FnMut(),
     mut wait_release: impl FnMut() -> bool,
 ) -> Result<()> {
@@ -912,7 +898,7 @@ fn wait_for_frame(
             cancel();
             cancelling = true;
         }
-        let (state, error) = wait()?;
+        let (state, error) = status()?;
         control.record(|s| {
             if state.total > 0 {
                 let fraction = (state.done as f64 / state.total as f64).min(0.99) as f32;
@@ -931,6 +917,9 @@ fn wait_for_frame(
             }
             return Ok(());
         }
+        // Poll only while work is active. The next iteration sends any
+        // pending cancellation before reading the next progress snapshot.
+        std::thread::sleep(POLL);
     }
 }
 
@@ -953,10 +942,13 @@ fn blend_coverage(a: &mut [u8], b: &[u8], weight: u32) {
 
 // A display-referred dissolve between the two finished Penumbra pictures.
 // Keep the original PNG channel layout throughout the FFmpeg image pipe.
-fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, control: &JobControl) -> Result<Vec<u8>> {
+fn dissolve(outgoing: Vec<u8>, incoming: &[u8], mix: f64, control: &JobControl) -> Result<Vec<u8>> {
     use image::{ImageEncoder, ImageFormat, codecs::png::PngEncoder};
     control.check_cancelled()?;
-    let a = image::load_from_memory_with_format(outgoing, ImageFormat::Png).map_err(|e| e.to_string())?;
+    let a = image::load_from_memory_with_format(&outgoing, ImageFormat::Png).map_err(|e| e.to_string())?;
+    // The caller copied this PNG to release the first render lease. Its
+    // storage need not overlap the second full-size decoded image.
+    drop(outgoing);
     control.check_cancelled()?;
     let b = image::load_from_memory_with_format(incoming, ImageFormat::Png).map_err(|e| e.to_string())?;
     let (w, h, color) = (a.width(), a.height(), a.color());
@@ -980,6 +972,8 @@ fn dissolve(outgoing: &[u8], incoming: &[u8], mix: f64, control: &JobControl) ->
             }
         }
     }
+    // Keep only the blended pixels while allocating the output PNG.
+    drop(b);
     control.check_cancelled()?;
     let mut result = Vec::new();
     PngEncoder::new(&mut result).write_image(&pixels, w, h, color.into()).map_err(|e| e.to_string())?;
@@ -1257,7 +1251,7 @@ fn encode_group(
                 drop(frame);
                 let (next, seconds) = render(&mut request, incoming, 0.5..1.0).map_err(fail)?;
                 let start = Instant::now();
-                dissolved = dissolve(&outgoing, next.png(), mix, control).map_err(fail)?;
+                dissolved = dissolve(outgoing, next.png(), mix, control).map_err(fail)?;
                 elapsed += seconds + start.elapsed().as_secs_f64();
                 dissolved.as_slice()
             } else {
@@ -1527,16 +1521,16 @@ mod tests {
         };
         let a = encode_pixel([10, 0, 40, 255]);
         let b = encode_pixel([110, 200, 0, 255]);
-        let png = dissolve(&a, &b, 0.25, &JobControl::default()).unwrap();
+        let png = dissolve(a.clone(), &b, 0.25, &JobControl::default()).unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().as_bytes(), &[35, 50, 30, 255]);
         let clear = encode_pixel([255, 0, 0, 0]);
-        let png = dissolve(&a, &clear, 0.5, &JobControl::default()).unwrap();
+        let png = dissolve(a.clone(), &clear, 0.5, &JobControl::default()).unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().as_bytes(), &[10, 0, 40, 128]);
         for bad in [f64::NAN, -0.01, 1.01] {
-            assert!(dissolve(&a, &b, bad, &JobControl::default()).is_err());
+            assert!(dissolve(a.clone(), &b, bad, &JobControl::default()).is_err());
         }
         let stopped = JobControl { cancelled: AtomicBool::new(true), ..JobControl::default() };
-        assert!(dissolve(&[], &[], 0.5, &stopped).unwrap_err().contains("cancelled"));
+        assert!(dissolve(Vec::new(), &[], 0.5, &stopped).unwrap_err().contains("cancelled"));
         assert!(stopped.cancel_observed.load(Ordering::Relaxed));
     }
 

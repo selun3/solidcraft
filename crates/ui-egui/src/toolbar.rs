@@ -3970,6 +3970,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::keymap::press(app, "Escape", repeat);
                     continue;
                 }
+                if animation_owns_ribbon(app) && crate::animation_workspace::clip_drag_active(ctx) {
+                    // The lane still needs the key to discard its tentative edit.
+                    // Running select.clear here would advance the document revision.
+                    app.last_escape = None;
+                    continue;
+                }
                 // End navigation before the underlying tool or dialog; sketch double-Escape
                 // handling starts with the next press.
                 if app.viewport.nav_toggle.take().is_some() | app.viewport.nav.take().is_some() {
