@@ -122,6 +122,33 @@ explicit job ID retains the single-job cancellation API. Opening a stage, editor
 or queue readout never starts a batch. The Shots strip reports running and waiting
 counts, and completed shots enter the same retained-result list.
 
+### Tracking an output batch in a native client
+
+Keep row order and the full job ID (`session`, `serial`, `generation`). A saved
+name can occur eight times with identical dimensions. The initial `queued`
+count gives no IDs for future rows. During native preparation, `preparing`
+can be true before a new job exists. Polling may skip a fast job. Reconcile
+the oldest-first retained results against the IDs already present before
+submission, and check each `render.status` by job. If another submission or
+an eviction made the match ambiguous, report an incomplete batch. Never
+infer a missing ID or export whichever frame happens to be selected.
+
+The plan captures the cameras and settings. Each native row takes the
+current scene and revision **when claimed**. A change during preparation
+invalidates that capture at commit. A change between claims may give later
+frames a newer `scene_generation` while keeping the original shot camera.
+Compare each frame with the intended revision before grouping a set.
+A retained frame can be stale and still exportable by its original ID.
+
+A missing Penumbra host refuses the first output before a job is submitted.
+Retry after host registration with a fresh request. Cancelling the active
+job drops the remaining rows. A retry is a new batch with new IDs. Earlier
+completed frames may still occupy the eight-result ring. Queue inactivity
+does not establish memory release. The native worker must retire the plan,
+and the job's work-release barrier covers work buffers only. Frames and
+metadata can stay funded while the session or other handles retain them.
+Keep waits and retirement off the UI thread.
+
 ## Stage bar and docks
 
 Render uses an 88 pt two-row stage bar alongside a 104 × 88 pt workspace selector.

@@ -180,12 +180,28 @@ fn divider(_: &mut Session, params: &Value) -> Result<Value> {
 /// Keep the initial native claim bounded before transferring input to the worker.
 /// Explicit outputs fit in one retained result ring, even for repeated shots.
 pub(crate) fn batch_count(s: &Session, params: &Value) -> Result<usize> {
+    // Serde also accepts positional structs. With schema checks off, an array
+    // could hide outputs from this count and bypass both mode and row limits.
+    // A native claim still sees null for the ordinary no-arguments command.
+    if !params.is_null() && !params.is_object() {
+        return Err(bad("render.batch", "parameters must be an object"));
+    }
     let Some(outputs) = params.get("outputs") else { return Ok(s.doc.render.setups.len()) };
     if params.get("request").is_some() || params.get("saved_settings").is_some() {
         return Err(bad("render.batch", "outputs cannot be combined with request or saved_settings"));
     }
     match outputs.as_array() {
-        Some(rows) if (1..=8).contains(&rows.len()) => Ok(rows.len()),
+        Some(rows) if (1..=8).contains(&rows.len()) => {
+            for (i, row) in rows.iter().enumerate() {
+                if !row.is_object() {
+                    return Err(bad("render.batch", format!("row {}: expected an output object", i + 1)));
+                }
+                if row.get("background").is_some_and(|value| !value.is_string()) {
+                    return Err(bad("render.batch", format!("row {}: background must be a string", i + 1)));
+                }
+            }
+            Ok(rows.len())
+        }
         _ => Err(bad("render.batch", "outputs must be an array of 1..8 still images")),
     }
 }
@@ -664,6 +680,33 @@ fn render_results_batch_outputs_snapshot_repeated_shots_in_supplied_order() {
         }
         assert_eq!(payload.shot(i, &cancel).unwrap(), json!({"settings":setup,"experimental_executor":"wavefront_v2"}));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn render_results_batch_outputs_reject_positional_inputs_before_native_claim_or_dispatch() {
+    let mut s = batch_fixture(1);
+    s.param_check = crate::schema::ParamCheck::Off;
+    let doc = s.doc.clone();
+    let revision = s.revision;
+    let row = json!({"shot":"Shot 00","width":8,"height":8});
+    for input in [
+        json!([null, false, vec![row.clone(); 9]]),
+        json!([{}, true, [row]]),
+        json!({"outputs":[row,["Shot 00",8,8,"scene",false]]}),
+        json!({"outputs":[{"shot":"Shot 00","width":8,"height":8,"background":{"transparent":null}}]}),
+    ] {
+        assert!(batch_inputs(&s, &input).is_err(), "{input}");
+        let mut params = Some(input.clone());
+        assert!(crate::render_preparation::batch::claim(&mut s, &mut params, &mut None, Default::default()).is_err());
+        assert_eq!(params.as_ref(), Some(&input));
+        s.render_batch_ready().unwrap();
+    }
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+    assert_eq!(s.revision, revision);
+    assert_eq!(batch_count(&s, &Value::Null).unwrap(), 1);
+    let valid = json!({"outputs":vec![row;8]});
+    assert_eq!(batch_inputs(&s, &valid).unwrap().1.len(), 8);
 }
 
 #[cfg(test)]
