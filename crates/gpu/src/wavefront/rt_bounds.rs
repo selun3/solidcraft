@@ -14,13 +14,14 @@ fn read_bounds(node: &[u8; NODE_BYTES as usize]) -> Result<[f32; 6]> {
     Ok(bounds)
 }
 
-pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>> {
+pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32, mut check: impl FnMut() -> Result<()>) -> Result<Vec<u8>> {
     let (nodes, rest) = tree.as_chunks::<{ NODE_BYTES as usize }>();
     if !rest.is_empty() || nodes.is_empty() || nodes.len() > triangles || nodes.len() > limit as usize {
         return Err("unsupported RT node count".into());
     }
     // Match the ray-origin guard in rt_leaves.wgsl. Only the provisional
     // hardware boxes expand. Penumbra rechecks the unmodified leaf.
+    check()?;
     let extent = read_bounds(&nodes[0])?.iter().fold(1.0_f32, |s, x| s.max(x.abs()));
     let pad = (16.0 * extent) * 8.0e-6;
     let mut bytes = Vec::new();
@@ -29,27 +30,32 @@ pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>
     // this order partition the packed triangles from left to right, even
     // when the tree came from the layout cache or a refit.
     let mut next = 0;
-    for node in nodes {
-        let mut b = read_bounds(node)?;
-        let count = u32::from_le_bytes(node[28..32].try_into()?) as usize;
-        if count == 0 {
-            b.copy_within(0..3, 3);
-        } else {
-            let start = u32::from_le_bytes(node[12..16].try_into()?) as usize;
-            if start != next || count > 4 || count > triangles - next {
-                return Err("unsupported RT leaf range or order".into());
-            }
-            next += count;
-            for k in 0..3 {
-                b[k] -= pad;
-                b[k + 3] += pad;
-            }
+    for (block, batch) in nodes.chunks(super::rt_host::PACK_BLOCK).enumerate() {
+        if block != 0 {
+            check()?;
         }
-        for x in b {
-            if !x.is_finite() {
-                return Err("expanded RT bounds overflowed".into());
+        for node in batch {
+            let mut b = read_bounds(node)?;
+            let count = u32::from_le_bytes(node[28..32].try_into()?) as usize;
+            if count == 0 {
+                b.copy_within(0..3, 3);
+            } else {
+                let start = u32::from_le_bytes(node[12..16].try_into()?) as usize;
+                if start != next || count > 4 || count > triangles - next {
+                    return Err("unsupported RT leaf range or order".into());
+                }
+                next += count;
+                for k in 0..3 {
+                    b[k] -= pad;
+                    b[k + 3] += pad;
+                }
             }
-            bytes.extend_from_slice(&x.to_le_bytes());
+            for x in b {
+                if !x.is_finite() {
+                    return Err("expanded RT bounds overflowed".into());
+                }
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
         }
     }
     if next != triangles {
@@ -62,6 +68,10 @@ pub(super) fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>
 mod tests {
     use super::super::{build_layout, parallel_layout::tests::fixture};
     use super::*;
+
+    fn boxes(tree: &[u8], triangles: usize, limit: u32) -> Result<Vec<u8>> {
+        super::boxes(tree, triangles, limit, || Ok(()))
+    }
 
     fn tree_with_ranges(ranges: &[(u32, u32)]) -> Vec<u8> {
         let mut tree = vec![0_u8; ranges.len() * 32];

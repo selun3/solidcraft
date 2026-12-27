@@ -307,23 +307,33 @@ impl Plan {
     }
 }
 
-fn vertices(geometry: &[u8], limit: u32) -> Result<Vec<u8>> {
+// Bound CPU work between cancellation checks, not the size of the scene.
+// One block reads 576 KiB of packed triangles or 128 KiB of nodes.
+pub(super) const PACK_BLOCK: usize = 4096;
+
+fn vertices(geometry: &[u8], limit: u32, mut check: impl FnMut() -> Result<()>) -> Result<Vec<u8>> {
     let count = geometry.len() / TRIANGLE_BYTES as usize;
     if !geometry.len().is_multiple_of(TRIANGLE_BYTES as usize) || count == 0 || count > (limit / 3) as usize {
         return Err("unsupported RT triangle count".into());
     }
     let mut bytes = Vec::new();
+    check()?;
     bytes.try_reserve_exact(count * 36)?;
     // Use the *packed* order, after the software BVH permutation. The
     // primitive index must still address the matching shading record.
-    for tri in geometry.chunks_exact(TRIANGLE_BYTES as usize) {
-        for v in tri[..48].chunks_exact(16) {
-            for word in v[..12].chunks_exact(4) {
-                if !f32::from_le_bytes(word.try_into()?).is_finite() {
-                    return Err("nonfinite RT vertex".into());
+    for (block, batch) in geometry.chunks(PACK_BLOCK * TRIANGLE_BYTES as usize).enumerate() {
+        if block != 0 {
+            check()?;
+        }
+        for tri in batch.chunks_exact(TRIANGLE_BYTES as usize) {
+            for v in tri[..48].chunks_exact(16) {
+                for word in v[..12].chunks_exact(4) {
+                    if !f32::from_le_bytes(word.try_into()?).is_finite() {
+                        return Err("nonfinite RT vertex".into());
+                    }
                 }
+                bytes.extend_from_slice(&v[..12]);
             }
-            bytes.extend_from_slice(&v[..12]);
         }
     }
     Ok(bytes)
@@ -502,13 +512,25 @@ pub(super) struct Prepared {
     pub(super) miss: bool,
 }
 
-fn query_inputs(geometry: &[u8], nodes: Option<&[u8]>, source: &str, bindings: u32, limit: u32) -> Result<(String, Vec<u8>, PreparedTraversal)> {
+fn query_inputs(
+    geometry: &[u8],
+    nodes: Option<&[u8]>,
+    source: &str,
+    bindings: u32,
+    limit: u32,
+    check: impl Fn(&'static str) -> Result<()>,
+) -> Result<(String, Vec<u8>, PreparedTraversal)> {
     let triangles = geometry.len() / TRIANGLE_BYTES as usize;
-    let (shader, bytes, traversal) = match nodes {
-        Some(tree) => (rt_shader::compose_leaves(source, bindings), rt_bounds::boxes(tree, triangles, limit)?, PreparedTraversal::RayQueryLeaves),
-        None => (rt_shader::compose(source, bindings), vertices(geometry, limit)?, PreparedTraversal::RayQueryTriangles),
-    };
-    Ok((shader.ok_or("unsupported shader variant")?, bytes, traversal))
+    let unsupported = "unsupported shader variant";
+    if let Some(tree) = nodes {
+        let shader = rt_shader::compose_leaves(source, bindings).ok_or(unsupported)?;
+        let bytes = rt_bounds::boxes(tree, triangles, limit, || check("rt_pack_bounds"))?;
+        Ok((shader, bytes, PreparedTraversal::RayQueryLeaves))
+    } else {
+        let shader = rt_shader::compose(source, bindings).ok_or(unsupported)?;
+        let bytes = vertices(geometry, limit, || check("rt_pack_vertices"))?;
+        Ok((shader, bytes, PreparedTraversal::RayQueryTriangles))
+    }
 }
 
 pub(super) fn prepare(
@@ -533,7 +555,7 @@ pub(super) fn prepare(
     if let Plan::Skip(reason) = candidate.check_vram(gpu, 0) {
         return Err(reason.into());
     }
-    let (source, bytes, traversal) = query_inputs(geometry, nodes, source, bindings, limit)?;
+    let (source, bytes, traversal) = query_inputs(geometry, nodes, source, bindings, limit, check)?;
     let (source, fixed_leaf_meta) = if nodes.is_some()
         && (matches!(gpu.rt_mode, Mode::Film | Mode::Budget) || std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT_FIXED_META").is_some_and(|v| v == "1"))
         && let Some(specialized) = rt_shader::fixed_leaf_meta(&source)
@@ -932,21 +954,57 @@ mod tests {
     }
 
     #[test]
+    fn rt_packing_stops_before_reading_the_next_block() {
+        use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
+        let count = PACK_BLOCK + 1;
+        let mut geometry = vec![0; count * TRIANGLE_BYTES as usize];
+        let mut tree = vec![0; count * 32];
+        for (i, node) in tree.chunks_exact_mut(32).enumerate() {
+            node[12..16].copy_from_slice(&(i as u32).to_le_bytes());
+            node[28] = 1;
+        }
+        let base = super::super::SHADER;
+        for (nodes, stride) in [(Some(tree.as_slice()), 24), (None, 36)] {
+            let (_, bytes, _) = query_inputs(&geometry, nodes, base, 8, u32::MAX, |_| Ok(())).unwrap();
+            assert_eq!(bytes.len(), count * stride);
+        }
+        // If either loop reads one more record, validation fails with a different error.
+        geometry[PACK_BLOCK * TRIANGLE_BYTES as usize..][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        tree[PACK_BLOCK * 32..][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        for (nodes, stage) in [(Some(tree.as_slice()), "rt_pack_bounds"), (None, "rt_pack_vertices")] {
+            for stop in [1, 2] {
+                let cancel = CancelToken::default();
+                let calls = std::cell::Cell::new(0);
+                let result = query_inputs(&geometry, nodes, base, 8, u32::MAX, |at| {
+                    assert_eq!(stage, at);
+                    calls.set(calls.get() + 1);
+                    if calls.get() == stop {
+                        cancel.cancel();
+                    }
+                    cancel.check().map_err(Into::into)
+                });
+                assert_eq!(result.unwrap_err().downcast_ref::<JobError>().unwrap().code, ErrorCode::Cancelled);
+                assert_eq!(calls.get(), stop);
+            }
+        }
+    }
+
+    #[test]
     fn rt_prepared_traversal_matches_the_shader_and_upload() {
         let geometry = [0; TRIANGLE_BYTES as usize];
         let mut leaf = [0; 32];
         leaf[28] = 1;
         let base = super::super::SHADER;
-        let (source, bytes, traversal) = query_inputs(&geometry, Some(&leaf), base, 8, 3).unwrap();
+        let (source, bytes, traversal) = query_inputs(&geometry, Some(&leaf), base, 8, 3, |_| Ok(())).unwrap();
         assert_eq!(traversal, PreparedTraversal::RayQueryLeaves);
         assert!(source.contains("fn rt_opaque("));
         assert_eq!(bytes.len(), 24);
-        let (source, bytes, traversal) = query_inputs(&geometry, None, base, 8, 3).unwrap();
+        let (source, bytes, traversal) = query_inputs(&geometry, None, base, 8, 3, |_| Ok(())).unwrap();
         assert_eq!(traversal, PreparedTraversal::RayQueryTriangles);
         assert!(source.contains("fn rt_candidate("));
         assert_eq!(bytes.len(), 36);
-        assert!(query_inputs(&geometry, Some(&[]), base, 8, 3).is_err());
-        assert!(query_inputs(&geometry, None, "", 8, 3).is_err());
+        assert!(query_inputs(&geometry, Some(&[]), base, 8, 3, |_| Ok(())).is_err());
+        assert!(query_inputs(&geometry, None, "", 8, 3, |_| Ok(())).is_err());
     }
 
     #[test]
@@ -957,15 +1015,15 @@ mod tests {
             geo[at..at + 4].copy_from_slice(&(i as f32).to_le_bytes());
             geo[at + 12..at + 16].copy_from_slice(&f32::NAN.to_le_bytes());
         }
-        let bytes = vertices(&geo, 6).unwrap();
+        let bytes = vertices(&geo, 6, || Ok(())).unwrap();
         assert_eq!(bytes.len(), 72);
         for i in 0..6 {
             assert_eq!(bytes[i * 12..i * 12 + 4], (i as f32).to_le_bytes());
         }
-        assert!(vertices(&geo, 5).is_err());
-        assert!(vertices(&geo[1..], 6).is_err());
+        assert!(vertices(&geo, 5, || Ok(())).is_err());
+        assert!(vertices(&geo[1..], 6, || Ok(())).is_err());
         geo[..4].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(vertices(&geo, 6).is_err());
+        assert!(vertices(&geo, 6, || Ok(())).is_err());
     }
 
     #[test]
