@@ -866,21 +866,7 @@ fn png(
     wait_for_frame(
         control,
         progress,
-        || {
-            // The native host signals terminal state. The timeout keeps progress
-            // and cancellation responsive even when the host has nothing to say.
-            #[cfg(not(target_arch = "wasm32"))]
-            let status = match job.wait_timeout(POLL) {
-                Err(error) if error.code == solidcraft_engine::render::job::ErrorCode::TimedOut => job.status(),
-                other => other,
-            };
-            #[cfg(target_arch = "wasm32")]
-            let status = {
-                std::thread::sleep(POLL);
-                job.status()
-            };
-            status.map(|s| (s.progress, s.error)).map_err(|e| e.to_string())
-        },
+        || job.status().map(|s| (s.progress, s.error)).map_err(|e| e.to_string()),
         || {
             let _ = job.cancel();
         },
@@ -901,7 +887,7 @@ fn png(
 fn wait_for_frame(
     control: &JobControl,
     progress: Range<f32>,
-    mut wait: impl FnMut() -> Result<(RenderProgress, Option<JobError>)>,
+    mut status: impl FnMut() -> Result<(RenderProgress, Option<JobError>)>,
     mut cancel: impl FnMut(),
     mut wait_release: impl FnMut() -> bool,
 ) -> Result<()> {
@@ -912,7 +898,7 @@ fn wait_for_frame(
             cancel();
             cancelling = true;
         }
-        let (state, error) = wait()?;
+        let (state, error) = status()?;
         control.record(|s| {
             if state.total > 0 {
                 let fraction = (state.done as f64 / state.total as f64).min(0.99) as f32;
@@ -931,6 +917,9 @@ fn wait_for_frame(
             }
             return Ok(());
         }
+        // Poll only while work is active. The next iteration sends any
+        // pending cancellation before reading the next progress snapshot.
+        std::thread::sleep(POLL);
     }
 }
 
