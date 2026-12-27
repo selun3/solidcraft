@@ -429,7 +429,17 @@ fn encode_upload(device: &w::Device, encoder: &mut w::CommandEncoder, dest: &w::
     Ok(())
 }
 
-fn build(gpu: &Device, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) -> Result<()>) -> Result<w::Tlas> {
+// CPU packing and shader specialization can outlive the earlier VRAM
+// sample. Let cancellation win, then sample again before creating buffers.
+fn before_rt_buffers(check: impl Fn(&'static str) -> Result<()>, refresh: impl FnOnce() -> Plan) -> Result<()> {
+    check("rt_buffers")?;
+    if let Plan::Skip(reason) = refresh() {
+        return Err(reason.into());
+    }
+    Ok(())
+}
+
+fn build(gpu: &Device, candidate: Plan, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) -> Result<()>) -> Result<w::Tlas> {
     let device = &gpu.device;
     let boxes = w::BlasAABBGeometrySizeDescriptor {
         primitive_count: u32::try_from(bytes.len() / 24)?,
@@ -442,7 +452,7 @@ fn build(gpu: &Device, bytes: &[u8], leaves: bool, check: impl Fn(&'static str) 
         index_count: None,
         flags: w::AccelerationStructureGeometryFlags::empty(),
     };
-    check("rt_buffers")?;
+    before_rt_buffers(check, || candidate.check_vram(gpu, 0))?;
     let (verts, blas, mut tlas) = checked_setup(gpu, || {
         let verts = device.create_buffer(&w::BufferDescriptor {
             label: Some("Penumbra packed query geometry"),
@@ -550,7 +560,7 @@ pub(super) fn prepare(
         return Err("unsupported RT triangle count".into());
     }
     // The full film was checked at admission. Recheck the incremental
-    // charge against current free memory immediately before allocating.
+    // charge before spending CPU time on optional geometry.
     let candidate = Plan::Candidate { leaves: nodes.is_some(), bound: triangles as u64 };
     if let Plan::Skip(reason) = candidate.check_vram(gpu, 0) {
         return Err(reason.into());
@@ -567,7 +577,7 @@ pub(super) fn prepare(
     if matches!(gpu.rt_mode, Mode::Film | Mode::Budget) && nodes.is_some() && !fixed_leaf_meta {
         return Err("unavailable fixed replay for film RT".into());
     }
-    let scene = build(gpu, &bytes, nodes.is_some(), check)?;
+    let scene = build(gpu, candidate, &bytes, nodes.is_some(), check)?;
     let build_us = start.elapsed().as_micros();
     let cached = if retain { gpu.pipelines.lookup(&source, bindings) } else { None };
     let miss = cached.is_none();
@@ -1052,4 +1062,28 @@ fn rt_vram_optional_charge_rechecks_pressure_without_overflow() {
     }
     assert!(matches!(plan.with_available(u64::MAX, Some(u64::MAX)), Plan::Skip(_)));
     assert!(matches!(plan.with_available(0, Some(plan.reserve() - 1)), Plan::Skip(_)));
+}
+
+#[test]
+fn rt_vram_refresh_vetoes_pressure_after_packing() {
+    for leaves in [false, true] {
+        let plan = Plan::Candidate { leaves, bound: 524288 };
+        let need = plan.reserve();
+        assert_eq!(plan.with_available(0, Some(need)), plan);
+        let check = |stage| {
+            assert_eq!(stage, "rt_buffers");
+            Ok(())
+        };
+        for (free, reason) in [(Some(need - 1), "insufficient free VRAM for optional RT"), (None, "optional RT VRAM telemetry unavailable")] {
+            let error = before_rt_buffers(check, || plan.with_available(0, free)).unwrap_err();
+            assert_eq!(error.to_string(), reason);
+        }
+        before_rt_buffers(check, || plan.with_available(0, Some(need))).unwrap();
+    }
+}
+
+#[test]
+fn rt_vram_refresh_preserves_cancellation_before_telemetry() {
+    let error = before_rt_buffers(|_| Err("cancelled".into()), || panic!("read VRAM after cancellation")).unwrap_err();
+    assert_eq!(error.to_string(), "cancelled");
 }
