@@ -1020,6 +1020,7 @@ pub(super) struct TileRead {
 }
 
 pub(super) struct Run {
+    pub(super) prepared_traversal: super::PreparedTraversal,
     _rt_scene: Option<wgpu::Tlas>,
     fixed_leaf_meta: bool,
     primitive_buffer: wgpu::Buffer,
@@ -1615,6 +1616,10 @@ impl Run {
         finish_setup_scopes(validation, allocation)?;
         gpu.ensure_available()?;
         check("publish")?;
+        // A query pipeline can still replay individual rays in compute.
+        // A skipped or failed setup has no query scene bound to this run.
+        let prepared_traversal = rt.as_ref().map_or(super::PreparedTraversal::ComputeBvh, |p| p.traversal);
+        log::info!("engine=Penumbra prepared_traversal={prepared_traversal:?}");
         if retain && miss {
             gpu.pipelines.publish(source, binding_count, &pipelines);
         }
@@ -1625,6 +1630,7 @@ impl Run {
             gpu,
             params,
             ordinals,
+            prepared_traversal,
             fixed_leaf_meta: rt.as_ref().is_some_and(|p| p.fixed_leaf_meta),
             _rt_scene: rt.map(|p| p.scene),
             primitive_buffer: triangles,

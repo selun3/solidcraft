@@ -435,6 +435,46 @@ fn replies_match_the_output_schemas() {
 }
 
 #[test]
+fn prepared_traversal_round_trips_only_on_job_replies() {
+    use crate::schema::render_jobs::JobState;
+    use solidcraft_render::job::PreparedTraversal;
+
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+    s.execute("solid.box", &json!({"length":20,"width":10,"height":5})).unwrap();
+    let params = json!({"settings":{"width":16,"height":16}});
+    let preflight = s.execute("render.preflight", &params).unwrap();
+    let job = s.execute("render.start", &params).unwrap();
+    let id: JobId = serde_json::from_value(job["job"].clone()).unwrap();
+    let queue = s.execute("render.status", &json!({})).unwrap();
+    let queued = s.execute("render.status", &json!({"job":id})).unwrap();
+    for reply in [preflight, job, queue, queued] {
+        assert!(reply.get("prepared_traversal").is_none());
+    }
+
+    // Exercise the same render-to-schema conversion as job_state, using a
+    // detached snapshot so that the CPU executor never advertises a GPU path.
+    let mut status = s.render_jobs.status(id).unwrap();
+    let schema = output_schema_for::<JobState>();
+    for (route, name) in [
+        (PreparedTraversal::ComputeBvh, "compute_bvh"),
+        (PreparedTraversal::RayQueryTriangles, "ray_query_triangles"),
+        (PreparedTraversal::RayQueryLeaves, "ray_query_leaves"),
+    ] {
+        status.prepared_traversal = Some(route);
+        let wire = json!(status);
+        let typed: JobState = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(json!(typed), wire);
+        assert_eq!(wire["prepared_traversal"], name);
+        assert!(conforms(schema.as_value(), schema.as_value(), &wire));
+    }
+    let mut unknown = json!(status);
+    unknown["prepared_traversal"] = json!("requested");
+    assert!(serde_json::from_value::<JobState>(unknown).is_err());
+    assert!(s.render_jobs.status(id).unwrap().prepared_traversal.is_none());
+}
+
+#[test]
 fn replaced_jobs_are_reported_in_the_start_output_schema() {
     let mut s = Session::default();
     s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();

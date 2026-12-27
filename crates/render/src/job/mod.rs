@@ -346,8 +346,24 @@ pub struct ImageWorkPreview {
     pub samples_per_pixel: u32,
 }
 
+/// Traversal selected during image preparation, after any executor fallback.
+/// This does not imply that a ray was traced or an image was completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparedTraversal {
+    ComputeBvh,
+    RayQueryTriangles,
+    RayQueryLeaves,
+}
+
 /// One bounded quantum of image work. Implementations check cancellation between quanta.
 pub trait ImageWork: Send {
+    /// Sampled once after a successful begin. Omit when the executor cannot
+    /// report the prepared traversal without waiting for device work.
+    fn prepared_traversal(&self) -> Option<PreparedTraversal> {
+        None
+    }
+
     /// Optional, non-waiting observation of the device queue before native
     /// task teardown. None means unavailable, never evidence of completion.
     fn diagnostic_queue_empty(&self) -> Option<bool> {
