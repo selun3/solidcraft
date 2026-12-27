@@ -408,11 +408,29 @@ fn submit_build<T>(
     check("rt_pipelines")
 }
 
+// Bound the host copy between cancellation checks, not the size of the
+// upload. Both traversal modes still record a single GPU copy.
+const UPLOAD_BLOCK: usize = PACK_BLOCK * 36;
+
+fn stage_upload(bytes: &[u8], mut check: impl FnMut() -> Result<()>, mut copy: impl FnMut(usize, &[u8])) -> Result<()> {
+    for (i, chunk) in bytes.chunks(UPLOAD_BLOCK).enumerate() {
+        check()?;
+        copy(i * UPLOAD_BLOCK, chunk);
+    }
+    check()
+}
+
 // A mapped-at-creation BLAS_INPUT without MAP_WRITE leaves an implicit
 // pending write on the queue until the next submit, even when setup is
 // cancelled. Map the staging buffer directly and put the transfer in the
 // build's command buffer. Dropping that command now drops both sides.
-fn encode_upload(device: &w::Device, encoder: &mut w::CommandEncoder, dest: &w::Buffer, bytes: &[u8]) -> Result<()> {
+fn encode_upload(
+    device: &w::Device,
+    encoder: &mut w::CommandEncoder,
+    dest: &w::Buffer,
+    bytes: &[u8],
+    check: impl FnMut() -> Result<()>,
+) -> Result<()> {
     let size = u64::try_from(bytes.len())?;
     if size == 0 || !size.is_multiple_of(w::COPY_BUFFER_ALIGNMENT) || size != dest.size() {
         return Err("invalid RT geometry upload size".into());
@@ -423,8 +441,12 @@ fn encode_upload(device: &w::Device, encoder: &mut w::CommandEncoder, dest: &w::
         usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
         mapped_at_creation: true,
     });
-    upload.get_mapped_range_mut(..)?.copy_from_slice(bytes);
+    let staged = {
+        let mut view = upload.get_mapped_range_mut(..)?;
+        stage_upload(bytes, check, |start, chunk| view.slice(start..start + chunk.len()).copy_from_slice(chunk))
+    };
     upload.unmap();
+    staged?;
     encoder.copy_buffer_to_buffer(&upload, 0, dest, 0, size);
     Ok(())
 }
@@ -484,7 +506,7 @@ fn build(gpu: &Device, candidate: Plan, bytes: &[u8], leaves: bool, check: impl 
     check("rt_commands")?;
     let commands = checked_setup(gpu, || -> Result<_> {
         let mut encoder = device.create_command_encoder(&Default::default());
-        encode_upload(device, &mut encoder, &verts, bytes)?;
+        encode_upload(device, &mut encoder, &verts, bytes, || check("rt_upload"))?;
         let entry = w::BlasBuildEntry {
             blas: &blas,
             geometry: if leaves {
@@ -891,25 +913,62 @@ mod tests {
     }
 
     #[test]
+    fn rt_upload_checks_before_each_block_and_before_recording() {
+        let bytes: Vec<_> = (0..2 * UPLOAD_BLOCK + 24).map(|i| (i % 251) as u8).collect();
+        for stop in 0..=4 {
+            let mut out = vec![0; bytes.len()];
+            let mut checks = 0;
+            let result = stage_upload(
+                &bytes,
+                || {
+                    checks += 1;
+                    if checks == stop {
+                        return Err("cancelled".into());
+                    }
+                    Ok(())
+                },
+                |start, chunk| out[start..start + chunk.len()].copy_from_slice(chunk),
+            );
+            assert_eq!(result.is_ok(), stop == 0);
+            assert_eq!(checks, if stop == 0 { 4 } else { stop });
+            let n = if stop == 0 { bytes.len() } else { ((stop - 1) * UPLOAD_BLOCK).min(bytes.len()) };
+            assert_eq!(out[..n], bytes[..n]);
+            assert!(out[n..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
     #[ignore = "requires an isolated native GPU queue"]
     fn rt_discarded_upload_is_not_part_of_the_next_submission() -> Result<()> {
         // Read the same destination after a dropped command and then after
         // a real upload. Exercise one AABB and one triangle without RT features.
         let gpu = Device::open_tiled_final()?;
         let device = &gpu.device;
-        for size in [24, 36] {
+        for size in [24, 36, UPLOAD_BLOCK as u64 + 36] {
             let buffer = |usage| device.create_buffer(&w::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
             let dest = buffer(w::BufferUsages::COPY_DST | w::BufferUsages::COPY_SRC);
             let read = buffer(w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ);
             let bytes = vec![0x47; size as usize];
             let mut dropped = device.create_command_encoder(&Default::default());
-            assert!(encode_upload(device, &mut dropped, &dest, &bytes[1..]).is_err());
-            encode_upload(device, &mut dropped, &dest, &bytes)?;
+            assert!(encode_upload(device, &mut dropped, &dest, &bytes[1..], || Ok(())).is_err());
+            encode_upload(device, &mut dropped, &dest, &bytes, || Ok(()))?;
             drop(dropped.finish());
             for upload in [false, true] {
                 let mut encoder = device.create_command_encoder(&Default::default());
-                if upload {
-                    encode_upload(device, &mut encoder, &dest, &bytes)?;
+                if !upload {
+                    // Submit this same encoder after cancellation. Even the
+                    // already staged prefix must be absent from the queue.
+                    let mut checks = 0;
+                    let result = encode_upload(device, &mut encoder, &dest, &bytes, || {
+                        checks += 1;
+                        if checks == 2 {
+                            return Err("cancelled upload".into());
+                        }
+                        Ok(())
+                    });
+                    assert_eq!(result.unwrap_err().to_string(), "cancelled upload");
+                } else {
+                    encode_upload(device, &mut encoder, &dest, &bytes, || Ok(()))?;
                 }
                 encoder.copy_buffer_to_buffer(&dest, 0, &read, 0, size);
                 let submitted = gpu.queue.submit([encoder.finish()]);
