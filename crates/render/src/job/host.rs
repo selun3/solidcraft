@@ -899,16 +899,31 @@ impl JobHandle {
         self.0.notify();
     }
 
-    /// Native application helper; engine status commands remain non-blocking.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn wait_timeout(&self, timeout: std::time::Duration) -> Result<JobStatus> {
+    fn wait_for_terminal(&self, timeout: std::time::Duration) -> Result<std::sync::MutexGuard<'_, Data>> {
         let data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
-        let (data, timed) = self
+        let (data, _) = self
             .0
             .done
             .wait_timeout_while(data, timeout, |d| !d.progress.phase.terminal())
             .map_err(|_| JobError::new(ErrorCode::Internal, "render completion lock poisoned"))?;
-        if timed.timed_out() && !data.progress.phase.terminal() {
+        Ok(data)
+    }
+
+    /// Wait for a terminal phase or return the latest progress at the deadline.
+    /// Native frame consumers need neither the full request nor preview metadata.
+    /// Terminal progress alone does not guarantee that the work lease was released.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_progress_timeout(&self, timeout: std::time::Duration) -> Result<(Progress, Option<JobError>)> {
+        let data = self.wait_for_terminal(timeout)?;
+        Ok((data.progress, data.error.clone()))
+    }
+
+    /// Native application helper; engine status commands remain non-blocking.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_timeout(&self, timeout: std::time::Duration) -> Result<JobStatus> {
+        let data = self.wait_for_terminal(timeout)?;
+        if !data.progress.phase.terminal() {
             return Err(JobError::new(ErrorCode::TimedOut, "render wait timed out"));
         }
         drop(data);
@@ -3661,7 +3676,9 @@ mod retained_request_tests {
         let mut host = ImageHost::for_platform().unwrap();
         let job = host.submit(JobId { session: 3301, serial: 1, generation: 1 }, 1, scene, request).unwrap();
         assert!(job.0.request.textures.is_none(), "Record must never retain a work-only texture Arc");
-        let completed = job.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
+        let observed = job.wait_progress_timeout(std::time::Duration::from_secs(60)).unwrap();
+        let completed = job.wait_timeout(std::time::Duration::ZERO).unwrap();
+        assert_eq!(observed, (completed.progress, completed.error.clone()));
         assert_eq!(completed.progress.phase, Phase::Completed);
         assert_eq!(completed.textures.unwrap().bodies, 1);
         let (scene, request, _) = cpu_map_capture_fixture(false, false);
@@ -3703,6 +3720,10 @@ mod retained_request_tests {
             assert!(weak.upgrade().is_some());
             let work = host.0.shared.queue.lock().unwrap().pop_front().unwrap();
             assert!(work.request.as_ref().unwrap().textures.is_some());
+            let queued = job.status().unwrap();
+            assert!(!queued.progress.phase.terminal());
+            assert_eq!(job.wait_progress_timeout(std::time::Duration::ZERO).unwrap(), (queued.progress, queued.error));
+            assert_eq!(job.wait_timeout(std::time::Duration::ZERO).unwrap_err().code, ErrorCode::TimedOut);
             if mode == "queued_cancel" {
                 job.cancel().unwrap();
                 assert!(!job.work_released());
@@ -3731,6 +3752,7 @@ mod retained_request_tests {
             assert!(job.wait_work_released_timeout(std::time::Duration::ZERO));
             assert!(weak.upgrade().is_none());
             let status = job.status().unwrap();
+            assert_eq!(job.wait_progress_timeout(std::time::Duration::ZERO).unwrap(), (status.progress, status.error.clone()));
             assert_eq!(status.progress.phase, if mode == "failed_decode" { Phase::Failed } else { Phase::Cancelled });
             assert!(job.frame().unwrap().is_none());
             assert!(job.preview().unwrap().is_none());
