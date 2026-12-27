@@ -1030,6 +1030,8 @@ pub(super) struct Run {
     // buffer must use the node layout that was actually uploaded.
     threaded_active: bool,
     shadow_catcher: bool,
+    // Same queue: retiring the newest copy or clear also covers older transfers.
+    tile_transfer: Option<wgpu::SubmissionIndex>,
     opaque_trace: bool,
     analytic_trace: bool,
     pub(super) sample: u32,
@@ -1194,6 +1196,19 @@ fn stratified_studio_shader(source: &str, mode: StudioStrata) -> Option<String> 
     } else {
         panels
     })
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Cancellation can land after readback and before the next trace.
+        // Retire this run's transfer before releasing its buffers and work lease.
+        if let Some(index) = self.tile_transfer.take()
+            && self.gpu.available()
+            && !std::thread::panicking()
+        {
+            let _ = self.wait_for(index, Duration::from_secs(5));
+        }
+    }
 }
 
 impl Run {
@@ -1599,6 +1614,7 @@ impl Run {
             sparse_tail,
             threaded_active,
             shadow_catcher,
+            tile_transfer: None,
             opaque_trace,
             analytic_trace,
             sample: 0,
@@ -1656,15 +1672,21 @@ impl Run {
         }
         self.gpu.queue.write_buffer(&self.params, 0, camera);
         let clear = self.gpu.queue.submit([encoder.finish()]);
-        if !queued {
+        if queued {
+            self.tile_transfer = Some(clear);
+        } else {
             self.wait(clear)?;
+            self.tile_transfer = None;
         }
         self.pixels = pixels;
         self.sample = 0;
         Ok(())
     }
     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
-        if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) }) {
+        self.wait_for(index, Duration::from_secs(30))
+    }
+    fn wait_for(&self, index: wgpu::SubmissionIndex, timeout: Duration) -> Result<()> {
+        if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(timeout) }) {
             self.gpu.healthy.store(false, Ordering::Release);
             return Err(error.into());
         }
@@ -1737,6 +1759,7 @@ impl Run {
         }
         let previous = during(self, timing.as_deref_mut());
         self.wait(last)?;
+        self.tile_transfer = None;
         if let Some(t) = timing.as_deref_mut() {
             t.completed(std::time::Instant::now());
         }
@@ -1871,6 +1894,7 @@ impl Run {
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, bytes);
         let copy = self.gpu.queue.submit([encoder.finish()]);
+        self.tile_transfer = Some(copy.clone());
         let (send, ready) = std::sync::mpsc::channel();
         self.readback.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
             let _ = send.send(r);
