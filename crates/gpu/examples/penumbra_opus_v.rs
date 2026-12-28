@@ -210,14 +210,23 @@ fn export(host: &ImageHost, out: &Path, name: &str, id: u64, scene: ProductScene
 /// This fixture owns its host: after timeout, stop that host instead of admitting
 /// another frame alongside work we could not retire.
 fn wait_or_retire(host: &ImageHost, job: &JobHandle, timeout: Duration) -> job::Result<JobStatus> {
-    let started = Instant::now();
-    while !job.work_released() {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            let stopped = host.close(WORKER_RETIRE_BUDGET);
-            return Err(JobError::new(ErrorCode::TimedOut, format!("render wait timed out; fixture host retired: {stopped}")));
+    #[cfg(not(target_arch = "wasm32"))]
+    let released = job.wait_work_released_timeout(timeout);
+    #[cfg(target_arch = "wasm32")]
+    let released = {
+        let started = Instant::now();
+        while !job.work_released() {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        job.work_released()
+    };
+    if !released {
+        let stopped = host.close(WORKER_RETIRE_BUDGET);
+        return Err(JobError::new(ErrorCode::TimedOut, format!("render wait timed out; fixture host retired: {stopped}")));
     }
     job.status()
 }
@@ -596,6 +605,8 @@ mod qualification_tests {
         assert_eq!(error.code, ErrorCode::TimedOut);
         assert!(job.work_released());
         assert_eq!(job.status()?.progress.phase, Phase::Cancelled);
+        // Once retired, even a zero budget must observe the published result.
+        assert_eq!(wait_or_retire(&host, &job, Duration::ZERO)?.progress.phase, Phase::Cancelled);
         assert!(job.frame()?.is_none());
         Ok(())
     }
