@@ -31,9 +31,9 @@ pub(super) fn fallback(reason: &dyn std::fmt::Display) {
     }
 }
 
-fn negotiated(mut limits: w::Limits, caps: &w::Limits) -> Option<w::Limits> {
+fn negotiated(mut limits: w::Limits, caps: &w::Limits, mode: Mode) -> Option<w::Limits> {
     // wgpu validates the unindexed vertex count against this limit.
-    let requested = if Mode::requested() == Mode::Budget {
+    let requested = if mode == Mode::Budget {
         // Never need more query vertices than the packed binding can address.
         let triangles = limits.max_storage_buffer_binding_size / TRIANGLE_BYTES;
         triangles.saturating_mul(3).min(u64::from(u32::MAX)) as u32
@@ -70,7 +70,7 @@ fn dedicated<A, T>(
     open(fresh)
 }
 
-pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Features) -> Option<(w::Device, w::Queue)> {
+pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Features, mode: Mode) -> Option<(w::Device, w::Queue)> {
     if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_RT").is_none_or(|v| v != "1") {
         return None;
     }
@@ -83,7 +83,7 @@ pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Fea
         fallback(&"unsupported adapter");
         return None;
     }
-    if negotiated(limits.clone(), &adapter.limits()).is_none() {
+    if negotiated(limits.clone(), &adapter.limits(), mode).is_none() {
         fallback(&"adapter limits");
         return None;
     }
@@ -99,7 +99,7 @@ pub(super) fn request(adapter: &w::Adapter, limits: &w::Limits, required: w::Fea
         if !fresh.features().contains(features) {
             return Err("RT features changed".into());
         }
-        let required_limits = negotiated(limits.clone(), &fresh.limits()).ok_or("adapter limits")?;
+        let required_limits = negotiated(limits.clone(), &fresh.limits(), mode).ok_or("adapter limits")?;
         Ok(pollster::block_on(fresh.request_device(&w::DeviceDescriptor {
             label: Some("Penumbra experimental Vulkan queries"),
             required_limits,
@@ -1096,16 +1096,34 @@ mod tests {
     }
 
     #[test]
+    fn rt_negotiation_uses_complete_packed_triangles_and_adapter_capacity() {
+        let mut base = w::Limits::downlevel_defaults();
+        let mut caps = base.clone();
+        caps.max_blas_geometry_count = 1;
+        caps.max_tlas_instance_count = 1;
+        caps.max_acceleration_structures_per_shader_stage = 1;
+        caps.max_blas_primitive_count = u32::MAX;
+        let count = MAX_TRIANGLES + 1;
+        base.max_storage_buffer_binding_size = (u64::from(count) + 1) * TRIANGLE_BYTES - 1;
+        assert_eq!(negotiated(base.clone(), &caps, Mode::Budget).unwrap().max_blas_primitive_count, 3 * count);
+        assert_eq!(negotiated(base.clone(), &caps, Mode::Film).unwrap().max_blas_primitive_count, 3 * MAX_TRIANGLES);
+        caps.max_blas_primitive_count = 3 * count - 1;
+        assert_eq!(negotiated(base.clone(), &caps, Mode::Budget).unwrap().max_blas_primitive_count, 3 * count - 1);
+        base.max_storage_buffer_binding_size = TRIANGLE_BYTES - 1;
+        assert!(negotiated(base, &caps, Mode::Budget).is_none());
+    }
+
+    #[test]
     fn rt_negotiation_requires_both_acceleration_levels_and_keeps_buffers() {
         let base = w::Limits::downlevel_defaults();
         let mut caps = base.clone();
-        assert!(negotiated(base.clone(), &caps).is_none());
+        assert!(negotiated(base.clone(), &caps, Mode::Budget).is_none());
         caps.max_blas_primitive_count = 1234;
         caps.max_blas_geometry_count = 1;
         caps.max_acceleration_structures_per_shader_stage = 1;
-        assert!(negotiated(base.clone(), &caps).is_none());
+        assert!(negotiated(base.clone(), &caps, Mode::Budget).is_none());
         caps.max_tlas_instance_count = 1;
-        let got = negotiated(base.clone(), &caps).unwrap();
+        let got = negotiated(base.clone(), &caps, Mode::Budget).unwrap();
         assert_eq!(got.max_blas_primitive_count, 1234);
         assert_eq!(got.max_storage_buffers_per_shader_stage, base.max_storage_buffers_per_shader_stage);
     }
