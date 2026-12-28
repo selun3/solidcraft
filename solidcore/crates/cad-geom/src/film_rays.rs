@@ -102,6 +102,7 @@ impl FilmRays {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::det::DetMath;
     #[test]
     fn invalid_inputs_never_cull() {
         let mut r = FilmRays {
@@ -126,7 +127,7 @@ mod tests {
         let mut live = 0;
         for perspective in [false, true] {
             for i in 0..24 {
-                let (s, c) = (std::f32::consts::TAU * i as f32 / 24.).sin_cos();
+                let (s, c) = (std::f32::consts::TAU * i as f32 / 24.).det_sin_cos();
                 let eye = [s * 2.4, 0.05, c * 2.4];
                 let right = [c, 0., -s];
                 let back = [s, 0., c];
