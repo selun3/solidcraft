@@ -3,10 +3,15 @@ const MARGIN: f64 = 1.0 / 2048.0;
 
 /// Camera axes including the half-width and half-height of the film at unit depth.
 pub struct FilmRays {
+    /// Camera origin in the same frame as the bounds.
     pub eye: [f64; 3],
+    /// Horizontal film offset from the centre to the right edge.
     pub right: [f64; 3],
+    /// Vertical film offset from the centre to the top edge.
     pub up: [f64; 3],
+    /// Unit vector pointing away from the viewing direction.
     pub back: [f64; 3],
+    /// Use diverging pinhole rays if true, parallel rays otherwise.
     pub perspective: bool,
 }
 impl FilmRays {
