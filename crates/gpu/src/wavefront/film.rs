@@ -311,6 +311,46 @@ fn reserve_film_rt(extra: core::RtPlan, total: u64, limit: u64) -> (core::RtPlan
     }
 }
 
+// Admission, validation and begin each recompute the layout. Keep volatile
+// telemetry out of tile and overlap selection. It can veto a funded route
+// at dispatch, but cannot change the lease or promote a rejected route.
+fn dispatch_film_rt(route: core::RtPlan, admitted: u64, check: impl FnOnce(core::RtPlan, u64) -> core::RtPlan) -> core::RtPlan {
+    let charge = route.reserve();
+    if charge == 0 {
+        return route;
+    }
+    let Some(film) = admitted.checked_sub(charge) else {
+        return core::RtPlan::Skip("insufficient film budget for optional RT");
+    };
+    check(route, film)
+}
+
+#[test]
+fn rt_film_telemetry_only_vetoes_a_funded_route() {
+    use super::core::RtPlan;
+    for leaves in [true, false] {
+        let candidate = RtPlan::Candidate { leaves, bound: 327680 };
+        let film = 128 << 20;
+        let band = 4 << 20;
+        let limit = film + candidate.reserve();
+        let (denied, bytes) = reserve_film_rt(candidate, film, limit - 1);
+        assert_eq!(bytes, 0);
+        assert_eq!(dispatch_film_rt(denied, film, |_, _| panic!("unfunded RT")), denied);
+        let (route, bytes) = reserve_film_rt(candidate, film, limit + band);
+        assert_eq!(route, candidate);
+        let admitted = film + bytes + band;
+        let skipped = RtPlan::Skip("pressure");
+        for available in [None, Some(admitted - 1), Some(admitted)] {
+            let actual = dispatch_film_rt(route, admitted, |plan, ordinary| {
+                assert_eq!(ordinary, film + band);
+                if available.is_some_and(|free| free >= ordinary + plan.reserve()) { plan } else { skipped }
+            });
+            assert_eq!(actual, if available == Some(admitted) { candidate } else { skipped });
+        }
+        assert!(matches!(dispatch_film_rt(route, bytes - 1, |_, _| panic!("invalid charge")), RtPlan::Skip(_)));
+    }
+}
+
 #[test]
 fn rt_auto_film_reservation_keeps_ordinary_work_at_the_memory_limit() {
     use super::core::RtPlan;
@@ -488,7 +528,6 @@ impl TiledExecutor {
             if plan.scale == 1 && options.adaptive.is_none() && options.volume.is_none() {
                 let samples = pixels * u64::from(options.samples);
                 if let Some(extra) = self.base.rt_plan(scene, a.triangle_count()).film_extension(scene, samples) {
-                    let extra = extra.check_vram(&self.base.gpu, a.estimated_total_bytes);
                     let (route, charge) = reserve_film_rt(extra, a.estimated_total_bytes, self.memory_limit_bytes());
                     trace.extra_rt = Some(route);
                     a.preparation_bytes += charge;
@@ -637,7 +676,10 @@ impl TiledExecutor {
         let batch_timing = super::batch_timing::Frame::configured(progressive);
         let diagnostic = !progressive && std::env::var_os("PENUMBRA_BENCH_DIAGNOSTICS").is_some();
         let start = diagnostic.then(std::time::Instant::now);
-        let PlannedFilm { trace, tile, pipeline, .. } = self.planned(&scene, &request, options)?;
+        let PlannedFilm { mut trace, tile, pipeline, admission } = self.planned(&scene, &request, options)?;
+        cancel.check()?;
+        trace.extra_rt =
+            trace.extra_rt.map(|route| dispatch_film_rt(route, admission.estimated_total_bytes, |plan, film| plan.check_vram(&self.base.gpu, film)));
         let FilmTrace { plan, options: local_options, .. } = trace;
         let (run, studio, sun, rgb, glass) = prepare_run(&self.base, &scene, &request, &tile, trace, &cancel)?;
         drop(scene);
