@@ -25,7 +25,7 @@ struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
     color: vec4<f32>, // w is emitted radiance multiplier
     brush: vec4<f32>, // positive w: direction, negative w: turned center; abs(w) is cross roughness squared
-    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0, nb.w passive-stage, nc.w certified receiver-front
+    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored shading corners; na.w holds dielectric F0, nb.w passive-stage, nc.w certified receiver-front
     glass: vec4<f32>, // w>0: closed medium; w<0: recovery sheet (optical depth, -IOR); w=0: opaque coat
 };
 struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
@@ -1285,6 +1285,26 @@ fn surface_normal(t:Triangle,point:vec3<f32>,ng:vec3<f32>,incident:vec3<f32>,bac
     return ng;
 }
 
+// Both camera and straight shadow rays see the same passive sheet.
+// Keep the geometric side even at silhouettes. Choose the optical normal
+// before evaluating Fresnel so a rejected reflection cannot bias transmission.
+fn recovered_sheet_normal(t:Triangle, point:vec3<f32>, d:vec3<f32>)->vec3<f32> {
+    let face=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+    let back=dot(face,d)>=0.0;
+    let ng=select(face,-face,back);
+    // Eight f32 epsilons leave room for dot and reflect roundoff at grazing.
+    let margin=9.5367431640625e-7;
+    if dot(t.na.xyz,t.na.xyz)==0.0 || -dot(ng,d)<=margin {return ng;}
+    let ns=surface_normal(t,point,ng,d,back);
+    if -dot(ns,d)>margin && dot(reflect(d,ns),ng)>margin {return ns;}
+    return ng;
+}
+
+fn recovered_sheet_length(d:vec3<f32>, n:vec3<f32>, eta:f32)->f32 {
+    let ci=clamp(-dot(d,n),0.0,1.0);
+    return 1.0/sqrt(max(1.0e-6,1.0-(1.0-ci*ci)/(eta*eta)));
+}
+
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
@@ -1437,8 +1457,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         // Transmission is straight, reflection is specular; the medium stack
         // is never modified, so open, overlapping and crossed sheets are safe.
         let t=triangles[ray.state.y];
-        let outward=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
-        let n=select(-outward,outward,dot(ray.d.xyz,outward)<0.0);
+        let n=recovered_sheet_normal(t,ray.hit.xyz,ray.d.xyz);
         let eta=-glass.w;
         let f=smooth_interface(ray.d.xyz,n,1.0,eta,0.5).reflectance;
         let reflectance=2.0*f/(1.0+f);
@@ -1447,9 +1466,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if reflected {
             ray.d=vec4(normalize(reflect(ray.d.xyz,n)),1.0);
         } else {
-            let ci=clamp(-dot(ray.d.xyz,n),0.0,1.0);
-            let ct=sqrt(max(1.0e-6,1.0-(1.0-ci*ci)/(eta*eta)));
-            ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(glass.xyz,1.0/ct),1.0);
+            let length_in_sheet=recovered_sheet_length(ray.d.xyz,n,eta);
+            ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(glass.xyz,length_in_sheet),1.0);
             ray.d.w=1.0;
         }
         ray.weight.w=1.0;
@@ -1901,15 +1919,13 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
         if cross_index==crossing_budget {return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);}
         let t=triangles[h.index];
         if RECOVERY_SHEETS && t.glass.w<0.0 && medium==0.0 {
-            let face=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
-            let against=select(-face,face,dot(face,d)<0.0);
+            let next_o=o+d*h.distance;
+            let against=recovered_sheet_normal(t,next_o,d);
             let eta=-t.glass.w;
             let f=smooth_interface(d,against,1.0,eta,0.5).reflectance;
-            let ci=clamp(-dot(d,against),0.0,1.0);
-            let ct=sqrt(max(1.0e-6,1.0-(1.0-ci*ci)/(eta*eta)));
-            result*=(1.0-f)/(1.0+f)*homogeneous_attenuation(t.glass.xyz,1.0/ct);
+            let length_in_sheet=recovered_sheet_length(d,against,eta);
+            result*=(1.0-f)/(1.0+f)*homogeneous_attenuation(t.glass.xyz,length_in_sheet);
             if !any(result>vec3<f32>(0.0)) {return blocked;}
-            let next_o=o+d*h.distance;
             // Do not repeatedly count a numerically stationary interface.
             if all(next_o==o) || h.distance>=remaining {return ShadowVisibility(vec3<f32>(0.0),SHADOW_CROSSING_ERROR);}
             o=next_o;

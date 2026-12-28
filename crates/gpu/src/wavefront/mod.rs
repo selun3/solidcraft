@@ -1489,14 +1489,17 @@ fn lower_scene_profile(
                 }
                 let (finish, sheet) = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or((base, base_sheet));
                 let mut shading = [[0.0; 3]; 3];
-                if finish.ggx_alpha > 0.0 || glass_here.is_some_and(|g| g.alpha == 0.0) {
+                // Keep the original corner identity (including cyclic winding
+                // repairs). Even rough volumes can become independent sheets
+                // after the separation, light or containment proofs below.
+                if sheet.is_some() || finish.ggx_alpha > 0.0 || glass_here.is_some_and(|g| recover || g.alpha == 0.0) {
                     let ng = n.map(|x| x / dot(n, n).sqrt());
                     let authored =
                         corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(UnitVec3::new).map(|normal| vec(normal.vec())));
                     if let [Some(a), Some(b), Some(c)] = authored {
                         let normals = [a, b, c];
                         // Missing, inward or planar normals retain the existing
-                        // geometric fallback rather than reject an opaque job.
+                        // geometric fallback for the entire triangle.
                         if normals.into_iter().all(|v| dot(v, ng) > 0.0) && normals.into_iter().any(|v| dot(v, ng) < 1.0 - 1e-6) {
                             shading = normals;
                         }
@@ -1768,6 +1771,22 @@ fn prepare_scene_geometry(
                 }
             }
             check_optics(&glass)?;
+            if recover {
+                // Lowering emits contiguous occurrences in scene order. Restore
+                // the geometric-only contract for surviving rough boundaries
+                // without scanning unrelated geometry or allocating a sidecar.
+                for g in glass.iter().filter(|g| g.alpha > 0.0) {
+                    let occurrence = g.body + 1;
+                    let first = geometry.partition_point(|t| (t.occurrence as usize) < occurrence);
+                    let count = geometry[first..].partition_point(|t| t.occurrence as usize == occurrence);
+                    for batch in geometry[first..first + count].chunks_mut(1024) {
+                        cancel.check()?;
+                        for t in batch {
+                            t.normals = [[0.0; 3]; 3];
+                        }
+                    }
+                }
+            }
             if recover && geometry.is_empty() {
                 // A zero-area, finite BVH leaf is guaranteed to miss the
                 // determinant test. Keep GPU storage nonempty without adding
@@ -2896,6 +2915,8 @@ impl ImageWork for Work {
 
 #[cfg(test)]
 mod tests {
+    mod recovery_sheet_normals;
+
     #[test]
     fn rough_shell_final_keeps_qualification_boundaries() {
         assert!(supports_rough_shell(Workload::TiledFinal));
