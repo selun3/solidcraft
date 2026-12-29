@@ -4,6 +4,10 @@ use solidcraft_render::{
     lighting::environment::EnvironmentSource,
 };
 
+fn filtered(source: &EnvironmentSource) -> bool {
+    cfg!(feature = "experimental-hdr-reconstruction") && source.hdr_source().is_some()
+}
+
 pub(super) fn admit(gpu: &Device, source: &EnvironmentSource, textures: bool) -> Result<u64> {
     source.validate()?;
     let info = source.info();
@@ -15,7 +19,7 @@ pub(super) fn admit(gpu: &Device, source: &EnvironmentSource, textures: bool) ->
         return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra HDRI table exceeds the native binding envelope"));
     }
     let mut bytes = source.admitted_bytes();
-    if cfg!(feature = "experimental-hdr-reconstruction") {
+    if filtered(source) {
         // Extra proposal pixels and builder state, including alias scratch.
         bytes += u64::from(info.width) * u64::from(info.height) * 64;
     }
@@ -30,12 +34,15 @@ pub(super) fn pack(source: &EnvironmentSource, cancel: &CancelToken) -> Result<V
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(32 + prepared.texels().len() * 32).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
     #[cfg(feature = "experimental-hdr-reconstruction")]
-    let (proposal, poles) = prepared.reconstructed_proposal(cancel)?;
+    let reconstruction = filtered(source).then(|| prepared.reconstructed_proposal(cancel)).transpose()?;
     #[cfg(feature = "experimental-hdr-reconstruction")]
-    let distribution = proposal.texels();
+    let (distribution, poles) = match &reconstruction {
+        Some((proposal, poles)) => (proposal.texels(), *poles),
+        None => (prepared.texels(), [[0.0; 3]; 2]),
+    };
     #[cfg(not(feature = "experimental-hdr-reconstruction"))]
     let (distribution, poles) = (prepared.texels(), [[0.0_f32; 3]; 2]);
-    for v in [w, h, w * h, u32::from(cfg!(feature = "experimental-hdr-reconstruction"))] {
+    for v in [w, h, w * h, u32::from(filtered(source))] {
         buffer.extend_from_slice(&v.to_le_bytes());
     }
     for v in [cos as f32, sin as f32, source_info.intensity as f32, 0.0] {

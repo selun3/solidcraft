@@ -8,6 +8,11 @@ struct HdrMap {
 };
 @group(0) @binding(HDR_BINDING) var<storage,read> hdr_map: HdrMap;
 
+// Blend from the closer endpoint so equal channels remain exact.
+fn hdr_lerp(a:vec3<f32>,b:vec3<f32>,t:f32)->vec3<f32> {
+    return select(a+(b-a)*t,b+(a-b)*(1.0-t),t>0.5);
+}
+
 // One row of texel-centred interpolation, periodic across the seam.
 fn hdr_row(x:f32,row:u32)->vec3<f32> {
     let w=hdr_map.header.x;
@@ -15,7 +20,7 @@ fn hdr_row(x:f32,row:u32)->vec3<f32> {
     let i=u32(floor(u));
     let a=hdr_map.entries[row*w+(i+w-1u)%w].rgb;
     let b=hdr_map.entries[row*w+i%w].rgb;
-    return mix(a,b,fract(u));
+    return hdr_lerp(a,b,fract(u));
 }
 
 fn hdr_filtered(phi:f32,d:vec3<f32>)->vec3<f32> {
@@ -38,7 +43,7 @@ fn hdr_filtered(phi:f32,d:vec3<f32>)->vec3<f32> {
     if toward_pole && j==0u {
         let start=select(0u,hdr_map.header.z-2u,south);
         let polar=vec3<f32>(bitcast<vec2<f32>>(hdr_map.entries[start].pad),bitcast<f32>(hdr_map.entries[start+1u].pad.x));
-        return mix(center,polar,max(0.0,1.0-2.0*dist/dz));
+        return hdr_lerp(center,polar,max(0.0,1.0-2.0*dist/dz));
     }
     if dims.y==1u {return center;}
     let neighbor=select(row+1u,row-1u,toward_pole!=south);
@@ -46,7 +51,7 @@ fn hdr_filtered(phi:f32,d:vec3<f32>)->vec3<f32> {
     let other_dz=2.0*sin(angle)*sin(0.5*step_angle);
     let weight=max(0.0,0.5-dist/min(dz,other_dz));
     if weight==0.0 {return center;}
-    return mix(center,hdr_row(x,neighbor),weight);
+    return hdr_lerp(center,hdr_row(x,neighbor),weight);
 }
 
 fn evaluate_hdr(direction:vec3<f32>)->vec3<f32> {
