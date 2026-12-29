@@ -98,6 +98,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(base, opaque, "background composition altered the lighting/master");
     capture("double-exposure", env(0., 2.)?, true)?;
     if !beauty {
+        // A uniform HDR map exercises the texel filter independently of procedural skies.
+        let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
+        for _ in 0..8 {
+            bytes.extend_from_slice(&[128, 128, 128, 128]);
+        }
+        capture("uniform-hdr", EnvironmentSource::hdr(bytes, 0., 1., true)?, true)?;
         let sky = SkyGradient { zenith: [0.35; 3], horizon: [0.35; 3], ground: [0.35; 3] };
         capture("constant-sky", EnvironmentSource::sky(sky, 0., 1.)?, true)?;
     }
