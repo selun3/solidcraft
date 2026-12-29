@@ -9,13 +9,14 @@ use solidcraft_render::{
     ProductMesh, ProductScene,
     job::{ImageRequest, JobId, JobOptions, Phase},
     lighting::environment::{EnvironmentSource, SkyGradient},
+    transmission::Transmission,
 };
 use solidcraft_viewport::{Camera, surface::OpaqueSurface};
 use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
 
-fn ball(name: &str, x: f64, metal: bool) -> Result<ProductMesh, Box<dyn Error>> {
-    let slices = 40u32;
-    let rings = 20u32;
+fn ball(name: &str, x: f64, metal: bool, closed: bool) -> Result<ProductMesh, Box<dyn Error>> {
+    let slices = if closed { 12u32 } else { 40u32 };
+    let rings = if closed { 6u32 } else { 20u32 };
     let center = Vec3::new(x, 0., 20.);
     let mut m = Mesh::default();
     for j in 0..=rings {
@@ -31,14 +32,15 @@ fn ball(name: &str, x: f64, metal: bool) -> Result<ProductMesh, Box<dyn Error>> 
         for i in 0..slices {
             let a = j * slices + i;
             let b = j * slices + (i + 1) % slices;
-            let c = a + slices;
+            // Share both poles so the optical boundary has no open edges.
+            let c = if closed && j + 1 == rings { rings * slices } else { a + slices };
             let d = b + slices;
             if j > 0 {
                 m.triangles.push([a, c, b]);
                 m.tri_face.push(0);
             }
             if j + 1 < rings {
-                m.triangles.push([b, c, d]);
+                m.triangles.push([if closed && j == 0 { 0 } else { b }, c, d]);
                 m.tri_face.push(0);
             }
         }
@@ -55,12 +57,20 @@ fn ball(name: &str, x: f64, metal: bool) -> Result<ProductMesh, Box<dyn Error>> 
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let mut a = std::env::args_os().skip(1);
-    let hdri = fs::read(a.next().ok_or("usage: penumbra_hdri HDR NEW_DIR [beauty]")?)?;
+    let hdri = fs::read(a.next().ok_or("usage: penumbra_hdri HDR NEW_DIR [beauty|glass]")?)?;
     let out = a.next().ok_or("missing output directory")?;
-    let beauty = a.next().is_some();
+    let mode = a.next();
+    let glass = mode.as_deref() == Some(std::ffi::OsStr::new("glass"));
+    let beauty = mode.is_some() && !glass;
     let out = Path::new(&out);
     fs::create_dir(out)?;
-    let meshes = vec![ball("White matte", -27., false)?, ball("Polished steel", 27., true)?];
+    let mut meshes = vec![ball("White matte", -27., false, false)?, ball("Polished steel", 27., true, glass)?];
+    if glass {
+        let ball = &mut meshes[1];
+        ball.name = "Clear glass".into();
+        ball.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0., solidcraft_viewport::surface::MIN_ROUGHNESS, 1.52)?);
+        ball.transmission = Some(Transmission::new(Vec3::new(0.001, 0.002, 0.003), None)?);
+    }
     let bounds = meshes.iter().fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
     let scene = ProductScene { meshes, bounds };
     let (width, height) = if beauty { (720, 432) } else { (126, 76) };
@@ -76,7 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         raytrace: None,
         camera: Camera { target: Vec3::new(0., 0., 20.), yaw: 0.0, pitch: 1.04, distance: 146., fov: 0.68, ..Default::default() },
     };
-    let o = JobOptions { samples: if beauty { 192 } else { 72 }, max_depth: 3, linear_exr: true, ..Default::default() };
+    let o = JobOptions { samples: if beauty { 192 } else { 72 }, max_depth: if glass { 8 } else { 3 }, linear_exr: true, ..Default::default() };
     let host = wavefront::host()?;
     let mut i = 0;
     let mut capture = |k: &str, env: EnvironmentSource, transparent: bool| -> Result<Vec<u8>, Box<dyn Error>> {
@@ -92,6 +102,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(linear)
     };
     let env = |r, i| EnvironmentSource::hdr(hdri.clone(), r, i, false);
+    if glass {
+        // Sweep across the seam with fixed geometry, camera and sample sequence.
+        for frame in 0..=12 {
+            let angle = (f64::from(frame) - 6.) * std::f64::consts::TAU / 512.;
+            capture(&format!("glass-{frame:02}"), env(angle, 1.)?, false)?;
+        }
+        return Ok(());
+    }
     let base = capture("original", env(0., 1.)?, true)?;
     assert_ne!(base, capture("rotated-90", env(std::f64::consts::FRAC_PI_2, 1.)?, true)?);
     let opaque = capture("solid-backdrop", env(0., 1.)?, false)?;
