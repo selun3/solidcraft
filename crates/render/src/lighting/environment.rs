@@ -648,3 +648,6 @@ mod cache_tests {
         assert!(cache.get(&oversized_key).is_none());
     }
 }
+
+#[cfg(feature = "experimental-hdr-reconstruction")]
+mod reconstruction;
