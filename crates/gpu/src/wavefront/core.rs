@@ -702,7 +702,9 @@ impl Device {
             }
             wgpu::Features::empty()
         };
-        let rt = if tiled_final { rt_host::request(adapter, &limits, required_features) } else { None };
+        // Negotiate and plan with one policy for the lifetime of this device.
+        let rt_mode = rt_host::Mode::requested();
+        let rt = if tiled_final { rt_host::request(adapter, &limits, required_features, rt_mode) } else { None };
         let (device, queue) = match rt {
             Some(pair) => pair,
             None => pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -734,7 +736,7 @@ impl Device {
             threaded_conversions: AtomicU64::new(0),
             sparse_tail,
             tiled_final,
-            rt_mode: rt_host::Mode::requested(),
+            rt_mode,
             threaded_bvh: std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_THREADED_BVH").is_some_and(|v| v == "1"),
             importance_lights: false,
             occlusion_hint: false,
