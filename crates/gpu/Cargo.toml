@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
-experimental-hdr-reconstruction = ["solidcraft-render/experimental-hdr-reconstruction"]
+experimental-hdr-reconstruction = []
 
 [dependencies]
 solidcraft-viewport-gpu = { workspace = true }

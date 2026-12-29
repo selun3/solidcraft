@@ -9,7 +9,6 @@ license.workspace = true
 workspace = true
 
 [features]
-experimental-hdr-reconstruction = []
 default = []
 raytrace-cpu = ["dep:rayon"]
 # `CpuHost::for_platform_with_own_memory_ledger`, for other crates' tests that check exact
